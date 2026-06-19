@@ -198,7 +198,6 @@ from ocs_ci.utility.utils import (
     ceph_health_check,
     get_default_if_keyval_empty,
     get_ocs_build_number,
-    get_ocs_version_from_image,
     get_openshift_client,
     get_random_str,
     get_testrun_name,
@@ -2102,9 +2101,7 @@ def polarion_testsuite_properties(record_testsuite_property, pytestconfig):
 @pytest.fixture(scope="session", autouse=True)
 def additional_testsuite_properties(record_testsuite_property, pytestconfig):
     """
-    Configures additional custom testsuite properties for junit xml.
-    After all tests complete, updates version-related properties to reflect
-    post-upgrade values if an upgrade was performed.
+    Configures additional custom testsuite properties for junit xml
     """
     # add logs url
     logs_url = ocsci_config.RUN.get("logs_url")
@@ -2139,102 +2136,6 @@ def additional_testsuite_properties(record_testsuite_property, pytestconfig):
     dr_operator_versions = utils.get_dr_operator_versions()
     for dr_operator_name, dr_operator_version in dr_operator_versions.items():
         record_testsuite_property(f"rp_{dr_operator_name}", dr_operator_version)
-
-    yield
-
-    _update_testsuite_properties_after_upgrade(pytestconfig)
-
-
-def _update_testsuite_properties_after_upgrade(pytestconfig):
-    """
-    After all tests complete, update JUnit XML testsuite properties to reflect
-    post-upgrade versions. Without this, upgrade runs (e.g. 4.21 -> 4.22) report
-    the source version in the XML, causing the Regression Analysis app to file
-    results under the wrong release tab.
-
-    Updates: rp_ocs_version, rp_ocp_version, rp_ocs_build, rp_launch_name,
-    and polarion-testrun-id.
-    """
-    from _pytest.junitxml import xml_key, bin_xml_escape
-
-    upgrade_ocs_registry_image = ocsci_config.UPGRADE.get("upgrade_ocs_registry_image")
-    upgrade_ocs_version = ocsci_config.UPGRADE.get("upgrade_ocs_version")
-    if not upgrade_ocs_registry_image and not upgrade_ocs_version:
-        return
-
-    xml = pytestconfig._store.get(xml_key, None)
-    if xml is None:
-        return
-
-    if upgrade_ocs_registry_image:
-        try:
-            new_ocs_version = get_ocs_version_from_image(upgrade_ocs_registry_image)
-        except ValueError:
-            log.warning(
-                "Failed to parse OCS version from upgrade registry image: "
-                f"{upgrade_ocs_registry_image}"
-            )
-            new_ocs_version = upgrade_ocs_version
-    else:
-        new_ocs_version = upgrade_ocs_version
-
-    try:
-        from ocs_ci.ocs.version import get_ocp_version
-
-        new_ocp_version = get_ocp_version()
-    except Exception:
-        log.warning(
-            "Failed to get post-upgrade OCP version from cluster, "
-            "keeping original value"
-        )
-        new_ocp_version = None
-
-    try:
-        new_ocs_build = get_ocs_build_number()
-    except Exception:
-        log.warning(
-            "Failed to get post-upgrade OCS build number, " "keeping original value"
-        )
-        new_ocs_build = None
-
-    updates = {}
-    if new_ocs_version:
-        updates["rp_ocs_version"] = new_ocs_version
-    if new_ocp_version:
-        updates["rp_ocp_version"] = new_ocp_version
-    if new_ocs_build:
-        updates["rp_ocs_build"] = str(new_ocs_build)
-
-    if new_ocs_version or new_ocp_version:
-        if new_ocs_version:
-            ocsci_config.ENV_DATA["ocs_version"] = new_ocs_version
-        if new_ocp_version:
-            ocsci_config.DEPLOYMENT["installer_version"] = new_ocp_version
-        updates["rp_launch_name"] = reporting.get_rp_launch_name()
-        updates["polarion-testrun-id"] = get_testrun_name()
-
-    if not updates:
-        return
-
-    log.info(
-        "Updating JUnit XML testsuite properties with post-upgrade versions: "
-        f"{updates}"
-    )
-
-    for i, (name, value) in enumerate(xml.global_properties):
-        str_name = str(name)
-        if str_name in updates:
-            new_value = bin_xml_escape(updates[str_name])
-            log.info(
-                f"Updated testsuite property '{str_name}': "
-                f"'{value}' -> '{new_value}'"
-            )
-            xml.global_properties[i] = (name, new_value)
-            del updates[str_name]
-
-    for name, value in updates.items():
-        xml.global_properties.append((name, bin_xml_escape(value)))
-        log.info(f"Added testsuite property '{name}': '{value}'")
 
 
 @pytest.fixture(scope="session")
@@ -6705,11 +6606,6 @@ def cephblockpool_factory_ui_fixture(request, setup_ui):
                     f"Could not delete block pool {instance.name} from UI."
                     " Deleted from CLI"
                 )
-            cbp_ocp = OCP(
-                kind=constants.CEPHBLOCKPOOL,
-                namespace=config.ENV_DATA["cluster_namespace"],
-            )
-            cbp_ocp.wait_for_delete(resource_name=instance.name, timeout=300)
 
     request.addfinalizer(finalizer)
     return factory
@@ -7321,7 +7217,6 @@ def revert_noobaa_endpoint_scc_class(request):
     return revert_noobaa_endpoint_scc_fixture(request)
 
 
-@config.run_with_provider_context_if_available
 def revert_noobaa_endpoint_scc_fixture(request):
     """
     This fixture reverts the noobaa-endpoint SCC back to the way it was before ODF 4.12.
@@ -7340,7 +7235,6 @@ def revert_noobaa_endpoint_scc_fixture(request):
     if scc_dict["seLinuxContext"]["type"] == "MustRunAs" or scc_dict["users"]:
         return
 
-    @config.run_with_provider_context_if_available
     def revert_endpoint_scc_implementation():
         """
         1. Modify the noobaa-endpoint scc via oc patch
@@ -7368,7 +7262,6 @@ def revert_noobaa_endpoint_scc_fixture(request):
             constants.NOOBAA_ENDPOINT_SERVICE_ACCOUNT in scc_dict["users"]
         ), "The noobaa-endpoint SA wasn't added to the noobaa-endpoint SCC"
 
-    @config.run_with_provider_context_if_available
     def finalizer():
         """
         1. Restore the noobaa-endpoint SCC back to its default values
@@ -7966,6 +7859,7 @@ def create_workload_factory():
         appset_model=None,
         pvc_interface=constants.CEPHBLOCKPOOL,
         switch_ctx=None,
+        skip_replication_resources=False,
     ):
         """
         Args:
@@ -7976,6 +7870,9 @@ def create_workload_factory():
             pvc_interface (str): 'CephBlockPool' or 'CephFileSystem'.
                 This decides whether a RBD based or CephFS based resource is created. RBD is default.
             switch_ctx (int): The cluster index by the cluster name
+            skip_replication_resources (bool): If True, skip VGR/VR checks during
+                workload deployment verification. Required for agnostic DR where
+                replication resources are created after the migration script.
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -8017,9 +7914,15 @@ def create_workload_factory():
             workload.deploy_workload()
 
         for index in range(num_of_appset):
-            workload_key = "dr_workload_appset"
-            if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
-                workload_key += f"_{interface}"
+            agnostic_dr = any(
+                c.ENV_DATA.get("agnostic_dr", False) for c in ocsci_config.clusters
+            )
+            if agnostic_dr:
+                workload_key = "dr_workload_appset_agnostic_dr"
+            elif ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
+                workload_key = f"dr_workload_appset_{interface}"
+            else:
+                workload_key = "dr_workload_appset"
             workload_details = ocsci_config.ENV_DATA[workload_key][index]
             workload = BusyBox_AppSet(
                 workload_dir=workload_details["workload_dir"],
@@ -8037,10 +7940,16 @@ def create_workload_factory():
             )
             instances.append(workload)
             total_pvc_count += workload_details["pvc_count"]
-            workload.deploy_workload()
+            workload.deploy_workload(
+                skip_replication_resources=skip_replication_resources
+            )
+        agnostic_dr_mode = any(
+            c.ENV_DATA.get("agnostic_dr", False) for c in ocsci_config.clusters
+        )
         if (
             ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
             and pvc_interface == constants.CEPHBLOCKPOOL
+            and not agnostic_dr_mode
         ):
             dr_helpers.wait_for_mirroring_status_ok(replaying_images=total_pvc_count)
         return instances
@@ -8053,10 +7962,118 @@ def create_workload_factory():
             except ResourceNotDeleted:
                 failed_to_delete.append(instance.workload_namespace)
 
+        agnostic_dr_mode = any(
+            c.ENV_DATA.get("agnostic_dr", False) for c in ocsci_config.clusters
+        )
+        if agnostic_dr_mode:
+            from ocs_ci.helpers.storage_agnostic_dr_helpers import (
+                cleanup_agnostic_dr_workload,
+            )
+
+            for instance in instances:
+                try:
+                    cleanup_agnostic_dr_workload(instance.workload_namespace)
+                except Exception:
+                    log.exception(
+                        "Failed to cleanup agnostic DR workload namespace" " '%s'",
+                        instance.workload_namespace,
+                    )
+            _cleanup_local_pvs()
+
         if failed_to_delete:
             raise ResourceNotDeleted(
                 f"Deletion failed for the workload in following namespaces: {failed_to_delete}"
             )
+
+    def _cleanup_local_pvs():
+        """
+        Cleanup Released local PVs across all managed clusters: unmount
+        stale mounts, wipe the disk filesystem, delete and recreate the
+        PV so it can be reused by subsequent test runs.
+        """
+        from ocs_ci.ocs.utils import get_non_acm_cluster_config
+
+        restore_index = ocsci_config.cur_index
+        for cluster in get_non_acm_cluster_config():
+            cluster_index = cluster.MULTICLUSTER["multicluster_index"]
+            ocsci_config.switch_ctx(cluster_index)
+            cluster_name = cluster.ENV_DATA.get(
+                "cluster_name", f"cluster-{cluster_index}"
+            )
+            pv_obj = ocp.OCP(kind=constants.PV)
+            pv_list = pv_obj.get(dont_raise=True) or {}
+            for pv in pv_list.get("items", []):
+                pv_name = pv["metadata"]["name"]
+                pv_phase = pv.get("status", {}).get("phase", "")
+                if pv_phase not in ("Released", "Failed"):
+                    continue
+
+                disk_path = pv.get("spec", {}).get("local", {}).get("path", "")
+                node_name = (
+                    pv.get("spec", {})
+                    .get("nodeAffinity", {})
+                    .get("required", {})
+                    .get("nodeSelectorTerms", [{}])[0]
+                    .get("matchExpressions", [{}])[0]
+                    .get("values", [""])[0]
+                )
+
+                if not disk_path or not node_name:
+                    log.warning(
+                        "Skipping PV '%s' — missing disk_path or node_name",
+                        pv_name,
+                    )
+                    continue
+
+                import shlex
+
+                log.info(
+                    "Wiping disk '%s' on node '%s' for PV '%s' on cluster '%s'",
+                    disk_path,
+                    node_name,
+                    pv_name,
+                    cluster_name,
+                )
+                wipe_ok = True
+                try:
+                    mount_path = (
+                        "/var/lib/kubelet/plugins/kubernetes.io"
+                        f"/local-volume/mounts/{shlex.quote(pv_name)}"
+                    )
+                    run_cmd(
+                        f"oc debug node/{shlex.quote(node_name)} -- chroot /host"
+                        f" bash -c '"
+                        f"umount {mount_path} 2>/dev/null;"
+                        f" rm -rf {mount_path};"
+                        f" wipefs -a {shlex.quote(disk_path)};"
+                        f" mkfs.ext4 -F {shlex.quote(disk_path)}'",
+                        timeout=300,
+                    )
+                except Exception:
+                    log.warning(
+                        "Failed to wipe disk for PV '%s', skipping recovery",
+                        pv_name,
+                    )
+                    wipe_ok = False
+
+                if wipe_ok:
+                    log.info(
+                        "Recovering PV '%s' (%s) on cluster '%s'",
+                        pv_name,
+                        pv_phase,
+                        cluster_name,
+                    )
+                    pv_obj.patch(
+                        resource_name=pv_name,
+                        params='{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}',
+                        format_type="merge",
+                    )
+                    pv_obj.patch(
+                        resource_name=pv_name,
+                        params='[{"op": "remove", "path": "/spec/claimRef"}]',
+                        format_type="json",
+                    )
+        ocsci_config.switch_ctx(restore_index)
 
     def factory(
         num_of_subscription=1,
@@ -8064,9 +8081,15 @@ def create_workload_factory():
         appset_model=None,
         pvc_interface=constants.CEPHBLOCKPOOL,
         switch_ctx=None,
+        skip_replication_resources=False,
     ):
         return _create_resources(
-            num_of_subscription, num_of_appset, appset_model, pvc_interface, switch_ctx
+            num_of_subscription,
+            num_of_appset,
+            appset_model,
+            pvc_interface,
+            switch_ctx,
+            skip_replication_resources,
         )
 
     return factory, _teardown
@@ -8237,6 +8260,9 @@ def cnv_dr_workload(request):
 
         """
         total_pvc_count = 0
+        agnostic_dr = any(
+            c.ENV_DATA.get("agnostic_dr", False) for c in ocsci_config.clusters
+        )
         workload_types = {
             constants.VM_VOLUME_PVC: [
                 (constants.SUBSCRIPTION, "dr_cnv_workload_sub", num_of_vm_subscription),
@@ -8247,7 +8273,11 @@ def cnv_dr_workload(request):
                 ),
                 (
                     constants.APPLICATION_SET,
-                    "dr_cnv_workload_appset_pull",
+                    (
+                        "dr_cnv_workload_appset_agnostic_dr"
+                        if agnostic_dr
+                        else "dr_cnv_workload_appset_pull"
+                    ),
                     num_of_vm_appset_pull,
                 ),
             ],
@@ -8315,7 +8345,10 @@ def cnv_dr_workload(request):
                 total_pvc_count += workload_details["pvc_count"]
                 workload.deploy_workload()
 
-        if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
+        if (
+            ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
+            and not agnostic_dr
+        ):
             dr_helpers.wait_for_mirroring_status_ok(replaying_images=total_pvc_count)
 
         return instances
