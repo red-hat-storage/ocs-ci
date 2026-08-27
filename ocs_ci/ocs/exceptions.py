@@ -898,6 +898,8 @@ class FlashSystemError(Exception):
     """
     Raised when a FlashSystem (Spectrum Virtualize) CLI command returns an error.
     """
+class ConfigMapDataNotAvailable(Exception):
+    """Raised when a ConfigMap exists but required data keys are not yet populated."""
 
     pass
 
@@ -916,5 +918,7 @@ class FlashSystemScopeError(FlashSystemError):
     Raised when a volume is not a member of the configured PBHA storage
     partition, so operating on it would reach outside the test's blast radius.
     """
+class LokiEmptyResultError(Exception):
+    """Raised when a Loki query returns no results (transient; safe to retry)."""
 
     pass
