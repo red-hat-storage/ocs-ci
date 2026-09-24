@@ -24,7 +24,6 @@ def test_acm_import():
         index = cluster.MULTICLUSTER["multicluster_index"]
         cluster_name = cluster.MULTICLUSTER.get("name", f"Cluster-{index}")
         with config.RunWithConfigContext(index):
-            config.switch_ctx(index)
             idms_obj = OCP(
                 kind=constants.IMAGEDIGESTMIRRORSET, resource_name="acm-idms"
             )
