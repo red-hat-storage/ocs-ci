@@ -444,27 +444,24 @@ def wait_for_workload_pods(labels, namespace, expected_count=None, timeout=600):
         labels (list): Labels of the workloads to wait for
         namespace (str): Namespace of the workloads
         expected_count (int): Number of pods each workload is expected to have.
-            Defaults to 1 when None.
+            When given, the pods are waited for to be recreated first. Needed
+            after a node failure, where the replicas of the failed nodes are
+            gone and waiting only on the surviving pods would pass instantly
         timeout (int): Time in seconds to wait for the pods to be running
 
     Raises:
-        UnexpectedBehaviour: If a workload does not reach expected pods count
+        UnexpectedBehaviour: If a workload does not reach 'expected_count' pods
 
     """
-    count = expected_count if expected_count is not None else 1
     for label in labels:
-        logger.info(
-            f"Waiting for {count} pod(s) of workload {label} to exist in "
-            f"{namespace}"
-        )
-        if not wait_for_pods_by_label_count(
+        if expected_count is not None and not wait_for_pods_by_label_count(
             label=label,
-            expected_count=count,
+            expected_count=expected_count,
             namespace=namespace,
             timeout=timeout,
         ):
             raise UnexpectedBehaviour(
-                f"Workload {label} did not reach {count} pods within "
+                f"Workload {label} did not reach {expected_count} pods within "
                 f"{timeout} seconds"
             )
 
