@@ -46,6 +46,7 @@ from ocs_ci.utility.utils import (
     check_timeout_reached,
     TimeoutSampler,
     exec_cmd,
+    should_probe_cluster,
 )
 from ocs_ci.utility.utils import check_if_executable_in_path
 from ocs_ci.utility.retry import retry
@@ -883,6 +884,12 @@ def get_ceph_tools_pod(
         namespace = cluster_namespace or config.ENV_DATA["cluster_namespace"]
     else:
         namespace = namespace or config.ENV_DATA["cluster_namespace"]
+
+    # Fresh OCP deploy: kubeconfig does not exist yet — do not call oc
+    if not should_probe_cluster(cluster_kubeconfig or None):
+        raise CephToolBoxNotFoundException(
+            "ceph tools unavailable: kubeconfig not present during fresh OCP deploy"
+        )
 
     ocp_pod_obj = OCP(
         kind=constants.POD,
