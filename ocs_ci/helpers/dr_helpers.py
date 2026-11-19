@@ -1297,8 +1297,7 @@ def wait_for_replication_resources_deletion(
     if (
         not check_state
         or (ocs_version <= version.VERSION_4_17 and "cephfs" not in namespace)
-        and not skip_vrg_check
-    ):
+    ) and not skip_vrg_check:
         wait_for_resource_existence(
             kind=constants.VOLUME_REPLICATION_GROUP,
             namespace=vrg_namespace,
@@ -3334,7 +3333,7 @@ def do_discovered_apps_cleanup_multi_ns(
         workload_namespace = workload_instance_index.workload_namespace
         workload_path = constants.DR_WORKLOAD_REPO_BASE_DIR + "/" + workload_dir
         run_cmd(
-            f"oc delete -k {workload_path} -n {workload_namespace} --wait=false --force "
+            f"oc delete -k {workload_path} -n {workload_namespace} --wait=false --ignore-not-found --force "
         )
     if not skip_resource_deletion_verification:
         for workload_instance_index in workload_instance:
@@ -3618,7 +3617,7 @@ def wait_for_vrg_state(vrg_state, vrg_namespace, resource_name, timeout=900):
 
 
 def wait_for_drpc_progression_completed(
-    namespace, resource_name, timeout=600, sleep=10
+    namespace, resource_name, timeout=900, sleep=10
 ):
     """
     Wait until the given DRPC reaches Completed progression.
@@ -3626,7 +3625,7 @@ def wait_for_drpc_progression_completed(
     Args:
         namespace (str): Namespace of the DRPC
         resource_name (str): DRPC resource name
-        timeout (int): Time in seconds to wait (default: 600)
+        timeout (int): Time in seconds to wait (default: 900)
         sleep (int): Seconds between polls (default: 10)
 
     Raises:
@@ -3897,6 +3896,36 @@ def mdr_post_failover_check(namespace, timeout=1200):
         timeout (int): time in seconds to wait for resource deletion
 
     """
+
+    def _check_vm_terminating_or_deleted(ocp_obj, resource_name):
+        try:
+            status = ocp_obj.get_resource(resource_name, "STATUS")
+            return status == constants.STATUS_TERMINATING
+        except CommandFailed as e:
+            if "notfound" in str(e).lower():
+                return True
+            raise
+
+    try:
+        vm_obj = ocp.OCP(kind=constants.VIRTUAL_MACHINE, namespace=namespace)
+        vm_items = vm_obj.get().get("items", [])
+    except CommandFailed as exc:
+        if "the server doesn't have a resource type" in str(exc):
+            vm_items = []
+        else:
+            raise
+    for vm_item in vm_items:
+        vm_name = vm_item["metadata"]["name"]
+        logger.info(
+            f"Waiting for VirtualMachine {vm_name} in namespace {namespace} "
+            f"to reach {constants.STATUS_TERMINATING} or be deleted"
+        )
+        for sample in TimeoutSampler(
+            timeout, 3, _check_vm_terminating_or_deleted, vm_obj, vm_name
+        ):
+            if sample:
+                break
+
     logger.info("Waiting for all pods to be deleted")
     all_pods = get_all_pods(namespace=namespace)
     for pod_obj in all_pods:

@@ -3293,16 +3293,28 @@ def gracefully_reboot_nodes(disable_eviction=False):
     waiting_time = 30
     for node in node_objs:
         node_name = node.name
-        unschedule_nodes([node_name])
-        drain_nodes(node_names=[node_name], disable_eviction=disable_eviction)
-        nodes.restart_nodes([node], wait=False)
-        log.info(f"Waiting for {waiting_time} seconds")
-        time.sleep(waiting_time)
-        wait_for_nodes_status(
-            node_names=[node_name],
-            status=constants.NODE_READY_SCHEDULING_DISABLED,
-            timeout=1800,
-        )
+        try:
+            unschedule_nodes([node_name])
+            drain_nodes(node_names=[node_name], disable_eviction=disable_eviction)
+            nodes.restart_nodes([node], wait=False)
+            log.info(f"Waiting for {waiting_time} seconds")
+            time.sleep(waiting_time)
+            wait_for_nodes_status(
+                node_names=[node_name],
+                status=constants.NODE_READY_SCHEDULING_DISABLED,
+                timeout=1800,
+            )
+        except Exception:
+            log.exception(
+                f"Graceful reboot of node {node_name} failed, making it schedulable again"
+            )
+            try:
+                schedule_nodes([node_name])
+            except Exception:
+                log.warning(
+                    f"Failed to make node {node_name} schedulable", exc_info=True
+                )
+            raise
         schedule_nodes([node_name])
         wait_for_nodes_status(
             node_names=[node_name], status=constants.NODE_READY, timeout=1800
