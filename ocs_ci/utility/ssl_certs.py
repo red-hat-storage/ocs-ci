@@ -10,6 +10,13 @@ import requests
 import tempfile
 import yaml
 
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from OpenSSL import crypto
 
 from ocs_ci.framework import config
@@ -1106,6 +1113,31 @@ def get_service_ca_certificate():
     )
 
 
+def get_provider_server_cert_sans(namespace):
+    """
+    Get the DNS SANs of the ocs-provider-server serving certificate.
+
+    Must be called within the provider config context.
+
+    Args:
+        namespace (str): Namespace where the provider server runs
+
+    Returns:
+        list: DNS Subject Alternative Names in the serving certificate
+
+    """
+    secret = ocp.OCP(kind="Secret", namespace=namespace).get(
+        resource_name=f"{constants.MANAGED_PROVIDER_SERVER_SECRET}-cert"
+    )
+    cert_pem = base64.b64decode(secret["data"]["tls.crt"])
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    try:
+        san_ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    except x509.ExtensionNotFound:
+        return []
+    return san_ext.value.get_values_for_type(x509.DNSName)
+
+
 def setup_client_ca_cert_secret(
     ca_cert,
     secret_name,
@@ -1175,6 +1207,43 @@ def setup_client_ca_cert_secret(
             os.remove(cert_file)
 
 
+def create_ca_configmap(name, namespace, ca_pem, key="ca.crt"):
+    """
+    Create or update a ConfigMap holding a PEM-encoded CA certificate.
+
+    Used to share the client CA with the provider (StorageConsumer
+    clientCAConfigMap) and the provider server CA with the client
+    (StorageClient serverCAConfigMap). Must be called within the config
+    context of the cluster where the ConfigMap should live.
+
+    Args:
+        name (str): Name of the ConfigMap
+        namespace (str): Namespace where to create/update the ConfigMap
+        ca_pem (str): CA certificate in PEM format
+        key (str): Key name within the ConfigMap data (default "ca.crt")
+
+    """
+    configmap_data = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": name, "namespace": namespace},
+        "data": {key: ca_pem},
+    }
+    configmap_file = tempfile.NamedTemporaryFile(
+        mode="w+", prefix="ca_configmap", suffix=".yaml", delete=False
+    )
+    try:
+        yaml.safe_dump(configmap_data, configmap_file)
+        configmap_file.flush()
+        ocp.OCP(kind="ConfigMap", namespace=namespace).exec_oc_cmd(
+            f"apply -f {configmap_file.name}"
+        )
+        logger.info(f"Applied CA ConfigMap '{name}' in namespace '{namespace}'")
+    finally:
+        configmap_file.close()
+        os.remove(configmap_file.name)
+
+
 def setup_object_browser_ca_cert_on_client(ca_cert):
     """
     Setup CA certificate on client cluster for NooBaa object browser.
@@ -1220,6 +1289,165 @@ def setup_object_browser_ca_cert_on_client(ca_cert):
     # Use generic helper to create/update the secret
     setup_client_ca_cert_secret(ca_cert, secret_name, cert_key, client_namespace)
     logger.info("Object browser CA certificate setup completed on client cluster")
+
+
+@dataclass
+class ClientMTLSMaterial:
+    """
+    Container for client mTLS certificate material.
+    """
+
+    #: PEM-encoded client CA certificate
+    ca_pem: str
+    #: PEM-encoded client (leaf) certificate, signed by the CA
+    cert_pem: str
+    #: PEM-encoded client private key
+    key_pem: str
+    #: DNS Subject Alternative Name embedded in the leaf certificate
+    san: str
+
+
+class SelfSignedCA:
+    """
+    A self-signed Ed25519 certificate authority able to sign leaf certificates.
+
+    Args:
+        cn (str): Common Name of the CA
+
+    """
+
+    def __init__(self, cn):
+        self.cn = cn
+        self._key = ed25519.Ed25519PrivateKey.generate()
+        self._cert = self._build_ca_cert()
+
+    def _build_ca_cert(self):
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, self.cn)])
+        now = datetime.now(timezone.utc)
+        return (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(self._key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(seconds=300))
+            .not_valid_after(now + timedelta(days=10 * 365))
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=None), critical=True
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .sign(self._key, None)
+        )
+
+    @property
+    def ca_pem(self):
+        return self._cert.public_bytes(serialization.Encoding.PEM).decode()
+
+    def sign_leaf(self, public_key, common_name, san, valid_days=365):
+        """
+        Sign a leaf certificate for the given public key with this CA.
+
+        Args:
+            public_key: the leaf subject's public key
+            common_name (str): Common Name of the leaf certificate
+            san (str): DNS Subject Alternative Name of the leaf certificate
+            valid_days (int): validity period of the leaf certificate in days
+
+        Returns:
+            str: PEM-encoded leaf certificate
+
+        """
+        now = datetime.now(timezone.utc)
+        return (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+            )
+            .issuer_name(self._cert.subject)
+            .public_key(public_key)
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(seconds=300))
+            .not_valid_after(now + timedelta(days=valid_days))
+            .add_extension(
+                x509.SubjectAlternativeName([x509.DNSName(san)]), critical=False
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),
+                critical=False,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            # Ed25519 does not use a separate hash algorithm.
+            .sign(self._key, None)
+            .public_bytes(serialization.Encoding.PEM)
+            .decode()
+        )
+
+
+def generate_client_mtls_material(san, common_name="ocs-client", valid_days=365):
+    """
+    Generate self-signed client mTLS material: a client CA and a client leaf
+    certificate (with the given SAN and clientAuth extended key usage) signed
+    by that CA.
+
+    Args:
+        san (str): DNS Subject Alternative Name for the client leaf certificate
+        common_name (str): Common Name for the client leaf certificate
+        valid_days (int): validity period of the leaf certificate in days
+
+    Returns:
+        ClientMTLSMaterial: generated CA, leaf cert, key and SAN (PEM strings)
+
+    Raises:
+        ValueError: if san is empty
+
+    """
+    if not san:
+        raise ValueError("san is required to generate client mTLS material")
+
+    ca = SelfSignedCA(cn=f"{common_name}-ca")
+
+    client_key = ed25519.Ed25519PrivateKey.generate()
+    cert_pem = ca.sign_leaf(
+        client_key.public_key(), common_name, san, valid_days=valid_days
+    )
+    key_pem = client_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+
+    return ClientMTLSMaterial(
+        ca_pem=ca.ca_pem,
+        cert_pem=cert_pem,
+        key_pem=key_pem,
+        san=san,
+    )
 
 
 if __name__ == "__main__":
