@@ -16,7 +16,7 @@ service is already running on the hub cluster when executed.
 """
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -920,10 +920,8 @@ class TestOLSRecipeFailoverAndRelocate:
         sleep(wait_time * 60)
 
         logger.info("Checking for lastKubeObjectProtectionTime after failover")
-        kubeobject_time_before_relocate = (
-            dr_helpers.verify_last_kubeobject_protection_time(
-                drpc_obj, workload.kubeobject_capture_interval_int
-            )
+        dr_helpers.verify_last_kubeobject_protection_time(
+            drpc_obj, workload.kubeobject_capture_interval_int
         )
 
         logger.info("Checking for lastGroupSyncTime after failover")
@@ -933,6 +931,9 @@ class TestOLSRecipeFailoverAndRelocate:
         # Step 9: Relocate back to primary                                    #
         # ------------------------------------------------------------------ #
         logger.info(f"Starting relocate back to {primary_cluster}")
+        # Relocation start point (UTC, second resolution like the DRPC timestamp);
+        # a capture made during relocate() still counts as long as it follows this.
+        relocate_start_dt = datetime.utcnow().replace(microsecond=0)
         dr_helpers.relocate(
             preferred_cluster=primary_cluster,
             namespace=workload.workload_namespace,
@@ -975,9 +976,12 @@ class TestOLSRecipeFailoverAndRelocate:
 
         logger.info("Checking for lastKubeObjectProtectionTime after relocate")
         time_format = "%Y-%m-%dT%H:%M:%SZ"
-        before_dt = datetime.strptime(kubeobject_time_before_relocate, time_format)
-        # The timestamp must advance past the pre-relocate value; poll for up to
-        # two capture intervals since the controller updates it periodically.
+        # The hub stamps the capture time, so allow for test-host/hub clock skew
+        # when comparing it with the locally recorded relocation start.
+        clock_skew_tolerance = timedelta(seconds=30)
+        earliest_valid_dt = relocate_start_dt - clock_skew_tolerance
+        # The capture must follow the relocation start; poll for up to two
+        # capture intervals since the controller updates it periodically.
         capture_interval_sec = workload.kubeobject_capture_interval_int * 60
         try:
             for latest_time in TimeoutSampler(
@@ -987,12 +991,12 @@ class TestOLSRecipeFailoverAndRelocate:
                 drpc_obj=drpc_obj,
                 kubeobject_sync_interval=workload.kubeobject_capture_interval_int,
             ):
-                if datetime.strptime(latest_time, time_format) > before_dt:
+                if datetime.strptime(latest_time, time_format) >= earliest_valid_dt:
                     break
         except TimeoutExpiredError:
             pytest.fail(
-                "lastKubeObjectProtectionTime did not advance after relocate; "
-                f"value before relocate: {kubeobject_time_before_relocate}"
+                "lastKubeObjectProtectionTime was not updated after relocate "
+                f"started; relocate start (UTC): {relocate_start_dt}"
             )
 
         logger.info(

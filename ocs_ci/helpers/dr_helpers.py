@@ -5398,9 +5398,21 @@ def generate_and_apply_ols_recipe(workload, ols_client):
         f"OLS Recipe must declare only the '{expected_hook_name}' hook, "
         f"got: {[h.get('name') for h in all_hooks]}"
     )
-    assert expected_chk_name in [c.get("name") for c in all_hooks[0].get("chks", [])], (
+    selected_chk = next(
+        (c for c in all_hooks[0].get("chks", []) if c.get("name") == expected_chk_name),
+        None,
+    )
+    assert selected_chk is not None, (
         f"Hook '{expected_hook_name}' must declare a check named "
         f"'{expected_chk_name}', got: {all_hooks[0].get('chks')!r}"
+    )
+    expected_condition = "{$.spec.replicas} == {$.status.readyReplicas}"
+    actual_condition = selected_chk.get("condition")
+    assert isinstance(actual_condition, str) and "".join(
+        actual_condition.split()
+    ) == "".join(expected_condition.split()), (
+        f"Check '{expected_chk_name}' condition must be '{expected_condition}', "
+        f"got: {actual_condition!r}"
     )
     # Resource groups that target the workload namespace.
     workload_groups = {
