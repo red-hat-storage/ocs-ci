@@ -271,7 +271,7 @@ def create_local_pvs():
     existing_sc = sc_obj.get(dont_raise=True) or {}
     sc_names = [s["metadata"]["name"] for s in existing_sc.get("items", [])]
     if sc_name not in sc_names:
-        logger.info("Creating StorageClass '%s'", sc_name)
+        logger.info(f"Creating StorageClass '{sc_name}'")
         sc_data = {
             "apiVersion": "storage.k8s.io/v1",
             "kind": constants.STORAGECLASS,
@@ -302,7 +302,7 @@ def create_local_pvs():
 
     total_pvs = 0
     for worker in worker_names:
-        logger.info("Discovering disk paths on node %s", worker)
+        logger.info(f"Discovering disk paths on node {worker}")
         out = _get_disk_by_id(worker)
         matching = [
             line
@@ -318,9 +318,7 @@ def create_local_pvs():
             disk_id = [part for part in disk_line.split() if pattern in part][0]
             disk_path = "/dev/disk/by-id/" + disk_id
             pv_name = f"local-pv-disk-{worker}-{idx}"
-            logger.info(
-                "Node %s disk %d: path=%s pv=%s", worker, idx, disk_path, pv_name
-            )
+            logger.info(f"Node {worker} disk {idx}: path={disk_path} pv={pv_name}")
 
             pv_data = templating.load_yaml(constants.LOCAL_PV_DISK_YAML)
             pv_data["metadata"]["name"] = pv_name
@@ -335,7 +333,7 @@ def create_local_pvs():
                 mode="w+", prefix=f"local_pv_disk_{worker}_{idx}_", delete=False
             )
             templating.dump_data_to_temp_yaml(pv_data, pv_yaml.name)
-            logger.info("Creating PV %s", pv_name)
+            logger.info(f"Creating PV {pv_name}")
             run_cmd(f"oc apply -f {pv_yaml.name}")
             total_pvs += 1
 
