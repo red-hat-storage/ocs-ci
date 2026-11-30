@@ -79,12 +79,13 @@ class TestCephfsWithChunkIo(E2ETest):
         assert (
             "MDS_CLIENT_LATE_RELEASE" not in ceph_health_detail
         ), f"Found warning in ceph health: {ceph_health_detail}"
-        since_seconds = int(time.time() - test_start_time)
         mds_0_log = pod.get_pod_logs(
-            pod_name=mds_obj[0].name, since=f"{since_seconds}s"
+            pod_name=mds_obj[0].name,
+            since=f"{int(time.time() - test_start_time)}s",
         )
         mds_1_log = pod.get_pod_logs(
-            pod_name=mds_obj[1].name, since=f"{since_seconds}s"
+            pod_name=mds_obj[1].name,
+            since=f"{int(time.time() - test_start_time)}s",
         )
         combined_logs = mds_0_log + mds_1_log
         errors_found = [err for err in err_msgs if err in combined_logs]
