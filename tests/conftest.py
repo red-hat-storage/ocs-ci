@@ -81,6 +81,7 @@ from ocs_ci.ocs.dr.dr_workload import (
     CnvWorkload,
     BusyboxDiscoveredApps,
     CnvWorkloadDiscoveredApps,
+    is_agnostic_dr,
 )
 from ocs_ci.ocs.exceptions import (
     CommandFailed,
@@ -7991,6 +7992,8 @@ def create_workload_factory():
         pvc_interface=constants.CEPHBLOCKPOOL,
         switch_ctx=None,
         skip_replication_resources=False,
+        skip_mirroring_validation=False,
+        custom_sc=False,
     ):
         """
         Args:
@@ -8004,6 +8007,8 @@ def create_workload_factory():
             skip_replication_resources (bool): If True, skip VGR/VR checks during
                 workload deployment verification. Required for agnostic DR where
                 replication resources are created after the migration script.
+            skip_mirroring_validation (bool): Deprecated alias for skip_replication_resources.
+            custom_sc (bool): If True, create and use a custom Pool and StorageClass.
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -8043,12 +8048,14 @@ def create_workload_factory():
             instances.append(workload)
             total_pvc_count += workload_details["pvc_count"]
             workload.deploy_workload()
+            if not is_agnostic_dr():
+                dr_helpers.validate_application_odf_cli(
+                    drpc_name=f"{workload.sub_placement_name}-drpc",
+                    namespace=workload.workload_namespace,
+                )
 
         for index in range(num_of_appset):
-            agnostic_dr = any(
-                c.ENV_DATA.get("agnostic_dr", False) for c in ocsci_config.clusters
-            )
-            if agnostic_dr:
+            if is_agnostic_dr():
                 workload_key = "dr_workload_appset_agnostic_dr"
             elif ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
                 workload_key = f"dr_workload_appset_{interface}"
@@ -8074,13 +8081,10 @@ def create_workload_factory():
             workload.deploy_workload(
                 skip_replication_resources=skip_replication_resources
             )
-        agnostic_dr_mode = any(
-            c.ENV_DATA.get("agnostic_dr", False) for c in ocsci_config.clusters
-        )
         if (
             ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
             and pvc_interface == constants.CEPHBLOCKPOOL
-            and not agnostic_dr_mode
+            and not is_agnostic_dr()
         ):
             dr_helpers.wait_for_mirroring_status_ok(replaying_images=total_pvc_count)
         return instances
@@ -8105,6 +8109,8 @@ def create_workload_factory():
         pvc_interface=constants.CEPHBLOCKPOOL,
         switch_ctx=None,
         skip_replication_resources=False,
+        skip_mirroring_validation=False,
+        custom_sc=False,
     ):
         return _create_resources(
             num_of_subscription,
@@ -8112,7 +8118,8 @@ def create_workload_factory():
             appset_model,
             pvc_interface,
             switch_ctx,
-            skip_replication_resources,
+            skip_replication_resources or skip_mirroring_validation,
+            custom_sc=custom_sc,
         )
 
     return factory, _teardown
@@ -8283,9 +8290,6 @@ def cnv_dr_workload(request):
 
         """
         total_pvc_count = 0
-        agnostic_dr = any(
-            c.ENV_DATA.get("agnostic_dr", False) for c in ocsci_config.clusters
-        )
         workload_types = {
             constants.VM_VOLUME_PVC: [
                 (constants.SUBSCRIPTION, "dr_cnv_workload_sub", num_of_vm_subscription),
@@ -8298,7 +8302,7 @@ def cnv_dr_workload(request):
                     constants.APPLICATION_SET,
                     (
                         "dr_cnv_workload_appset_agnostic_dr"
-                        if agnostic_dr
+                        if is_agnostic_dr()
                         else "dr_cnv_workload_appset_pull"
                     ),
                     num_of_vm_appset_pull,
@@ -8344,7 +8348,7 @@ def cnv_dr_workload(request):
             for index in range(num_of_vm):
                 workload_details = ocsci_config.ENV_DATA[data_key][index]
                 placement_name = workload_details["dr_workload_app_placement_name"]
-                if agnostic_dr:
+                if is_agnostic_dr():
                     run_id = str(ocsci_config.RUN["run_id"])[-6:]
                     placement_name = f"{placement_name}-{run_id}"
                 workload = CnvWorkload(
@@ -8372,17 +8376,14 @@ def cnv_dr_workload(request):
 
         if (
             ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
-            and not agnostic_dr
+            and not is_agnostic_dr()
         ):
             dr_helpers.wait_for_mirroring_status_ok(replaying_images=total_pvc_count)
 
         return instances
 
     def teardown():
-        agnostic_dr_skip = any(
-            c.ENV_DATA.get("agnostic_dr", False) for c in ocsci_config.clusters
-        )
-        if agnostic_dr_skip:
+        if is_agnostic_dr():
             log.info("Skipping CNV workload teardown for agnostic DR")
             return
         for instance in instances:
@@ -8409,6 +8410,7 @@ def discovered_apps_dr_workload(request):
         pvc_interface=constants.CEPHBLOCKPOOL,
         multi_ns=False,
         workloads=None,
+        custom_sc=False,
     ):
         """
         Args:
@@ -8417,6 +8419,7 @@ def discovered_apps_dr_workload(request):
             pvc_interface (str): 'CephBlockPool' or 'CephFileSystem'.
                 This decides whether a RBD based or CephFS based resource is created. RBD is default.
             multi_ns (bool): True for Multi Namespace
+            custom_sc (bool): If True, create and use custom Pool and StorageClass.
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -8432,7 +8435,10 @@ def discovered_apps_dr_workload(request):
         if multi_ns and kubeobject <= 1:
             raise UnsupportedWorkloadError("kubeobject count should be more than 2")
         if pvc_interface == constants.CEPHFILESYSTEM:
-            workload_key = "dr_workload_discovered_apps_cephfs"
+            if custom_sc:
+                workload_key = "dr_workload_discovered_apps_cephfs_custom_pool_and_sc"
+            else:
+                workload_key = "dr_workload_discovered_apps_cephfs"
         if workloads == "filebrowser":
             if pvc_interface == constants.CEPHFILESYSTEM:
                 workload_key = "dr_workload_discovered_apps_filebrowser_cephfs"
@@ -8490,6 +8496,11 @@ def discovered_apps_dr_workload(request):
                 instances.append(workload)
                 total_pvc_count += workload_details["pvc_count"]
                 workload.deploy_workload(recipe=False)
+                if not multi_ns and not is_agnostic_dr():
+                    dr_helpers.validate_application_odf_cli(
+                        drpc_name=workload.discovered_apps_placement_name,
+                        namespace=constants.DR_OPS_NAMESPACE,
+                    )
 
         if multi_ns:
             if pvc_interface == constants.CEPHBLOCKPOOL:
@@ -8517,6 +8528,11 @@ def discovered_apps_dr_workload(request):
             )
             for index in range(kubeobject):
                 instances[index].verify_workload_deployment(vrg_name=drpc_name)
+            if not is_agnostic_dr():
+                dr_helpers.validate_application_odf_cli(
+                    drpc_name=drpc_name,
+                    namespace=constants.DR_OPS_NAMESPACE,
+                )
 
         if bool(recipe):
             for index in range(recipe):
@@ -8567,6 +8583,11 @@ def discovered_apps_dr_workload(request):
                 instances.append(workload)
                 total_pvc_count += workload_details["pvc_count"]
                 workload.deploy_workload(recipe=True)
+                if not is_agnostic_dr():
+                    dr_helpers.validate_application_odf_cli(
+                        drpc_name=workload.discovered_apps_placement_name,
+                        namespace=constants.DR_OPS_NAMESPACE,
+                    )
 
         return instances
 
@@ -8678,6 +8699,11 @@ def discovered_apps_dr_workload_cnv(request):
             workload.deploy_workload(
                 dr_protect=dr_protect, shared_drpc_protection=shared_drpc_protection
             )
+            if dr_protect and not is_agnostic_dr():
+                dr_helpers.validate_application_odf_cli(
+                    drpc_name=workload.discovered_apps_placement_name,
+                    namespace=constants.DR_OPS_NAMESPACE,
+                )
 
         return instances
 

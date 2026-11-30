@@ -791,9 +791,8 @@ class Deployment(object):
                         og_items = (existing_ogs or {}).get("items", [])
                         if og_items:
                             logger.info(
-                                "OperatorGroup already exists in %s, "
-                                "skipping to avoid multiple OperatorGroups conflict",
-                                constants.OADP_NAMESPACE,
+                                f"OperatorGroup already exists in {constants.OADP_NAMESPACE},"
+                                " skipping to avoid multiple OperatorGroups conflict"
                             )
                             run_cmd(
                                 f"oc create namespace {constants.OADP_NAMESPACE}"
@@ -941,13 +940,10 @@ class Deployment(object):
             cluster_name = config.ENV_DATA.get(
                 "cluster_name", f"cluster-{cluster_index}"
             )
-            logger.info(
-                "Setting up local storage and PVs on cluster '%s'", cluster_name
-            )
+            logger.info(f"Setting up local storage and PVs on cluster '{cluster_name}'")
             if lso_operator_installed():
                 logger.info(
-                    "LSO already installed on cluster '%s', skipping",
-                    cluster_name,
+                    f"LSO already installed on cluster '{cluster_name}', skipping"
                 )
             else:
                 setup_local_storage(storageclass=constants.DEFAULT_STORAGECLASS_LSO)
@@ -983,9 +979,8 @@ class Deployment(object):
                     "cluster_name", f"cluster-{cluster_index}"
                 )
                 logger.info(
-                    "Updating redhat-operators catalog source and"
-                    " applying IDMS on managed cluster '%s'",
-                    cluster_name,
+                    f"Updating redhat-operators catalog source and"
+                    f" applying IDMS on managed cluster '{cluster_name}'"
                 )
                 create_catalog_source()
             config.switch_ctx(restore_index)
@@ -1017,8 +1012,7 @@ class Deployment(object):
                 "cluster_name", f"cluster-{cluster_index}"
             )
             logger.info(
-                "Creating DataProtectionApplication on cluster '%s'",
-                cluster_name,
+                f"Creating DataProtectionApplication on cluster '{cluster_name}'"
             )
             run_cmd(
                 f"oc apply -f {constants.DPA_DISCOVERED_APPS_PATH}",

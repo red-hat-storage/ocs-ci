@@ -54,6 +54,11 @@ from ocs_ci.utility.utils import (
 log = logging.getLogger(__name__)
 
 
+def is_agnostic_dr():
+    """Return True when any cluster in the run has agnostic_dr enabled."""
+    return any(c.ENV_DATA.get("agnostic_dr", False) for c in config.clusters)
+
+
 class DRWorkload(object):
     """
     Base class for all DR workload classes
@@ -838,9 +843,7 @@ class BusyBox_AppSet(DRWorkload):
 
         self.appset_pvc_selector = kwargs.get("workload_pvc_selector")
         self.appset_model = kwargs.get("appset_model")
-        self.agnostic_dr = any(
-            c.ENV_DATA.get("agnostic_dr", False) for c in config.clusters
-        )
+        self.agnostic_dr = is_agnostic_dr()
 
     def deploy_workload(self, skip_replication_resources=False):
         """
@@ -860,10 +863,7 @@ class BusyBox_AppSet(DRWorkload):
                 pvc_type = constants.RBD_INTERFACE
             elif self.pvc_interface == constants.CEPHFILESYSTEM:
                 pvc_type = constants.CEPHFS_INTERFACE
-            agnostic_dr = any(
-                c.ENV_DATA.get("agnostic_dr", False) for c in config.clusters
-            )
-            if agnostic_dr:
+            if is_agnostic_dr():
                 self.workload_namespace = create_unique_resource_name(
                     "workload-offload", "appset"
                 )[:25]
@@ -1030,9 +1030,6 @@ class BusyBox_AppSet(DRWorkload):
         """
         self.check_pod_pvc_status(skip_replication_resources=skip_replication_resources)
         config.switch_acm_ctx()
-        appset_resource_name = (
-            self._get_applicationset_name() + "-" + self.preferred_primary_cluster
-        )
 
         if self.appset_model == "pull":
             config.switch_to_cluster_by_name(self.preferred_primary_cluster)
@@ -1522,7 +1519,7 @@ class CnvWorkload(DRWorkload):
         Verify cnv workload deployment
 
         """
-        agnostic_dr = any(c.ENV_DATA.get("agnostic_dr", False) for c in config.clusters)
+        agnostic_dr = is_agnostic_dr()
         self.check_pod_pvc_status(skip_replication_resources=agnostic_dr)
         dr_helpers.wait_for_drpc_progression_completed(
             namespace=(
@@ -1848,7 +1845,7 @@ class BusyboxDiscoveredApps(DRWorkload):
             vrg_name (str): Name of vrg
 
         """
-        agnostic_dr = any(c.ENV_DATA.get("agnostic_dr", False) for c in config.clusters)
+        agnostic_dr = is_agnostic_dr()
         config.switch_to_cluster_by_name(self.preferred_primary_cluster)
         drpc_name = vrg_name or self.discovered_apps_placement_name
         dr_helpers.wait_for_all_resources_creation(
@@ -2452,7 +2449,7 @@ class CnvWorkloadDiscoveredApps(DRWorkload):
         Verify cnv workload deployment
 
         """
-        agnostic_dr = any(c.ENV_DATA.get("agnostic_dr", False) for c in config.clusters)
+        agnostic_dr = is_agnostic_dr()
         self.check_pod_pvc_status(skip_replication_resources=agnostic_dr)
         dr_helpers.wait_for_drpc_progression_completed(
             namespace=constants.DR_OPS_NAMESPACE,
