@@ -4,6 +4,7 @@ import pytest
 
 import time
 
+from itertools import combinations
 from subprocess import TimeoutExpired
 
 from ocs_ci.ocs.exceptions import (
@@ -349,15 +350,14 @@ class TestNodesMaintenance(ManageTest):
         - Verify that a disruption budget blocks the drain of the two nodes
         - Uncordon the nodes and verify cluster and Ceph recovery
 
-        Keep the first node as the maintenance target and select the second
-        based on the current NooBaa pod placement.
+        Select the first pair that leaves a Ready pod for each required
+        NooBaa component outside the drain targets.
         """
         typed_nodes = get_nodes(node_type=nodes_type)
         if len(typed_nodes) < 2:
             raise UnexpectedDeploymentConfiguration(
                 f"Expected two {nodes_type} nodes, found {len(typed_nodes)}"
             )
-        first_node, *second_nodes = typed_nodes
         self.sanity_helpers.health_check()
 
         namespace = config.ENV_DATA["cluster_namespace"]
@@ -390,6 +390,7 @@ class TestNodesMaintenance(ManageTest):
                         "Missing the internal NooBaa database cluster"
                     )
 
+        ready_nodes_by_component = {}
         if db_cluster:
             instances = db_cluster["spec"]["instances"]
             if instances < 2:
@@ -418,21 +419,21 @@ class TestNodesMaintenance(ManageTest):
                         f"Expected {required} Ready NooBaa {component} pod(s), "
                         f"found {len(ready_nodes)}. Ready pod placement: {ready_nodes}"
                     )
-                ready_node_names = set(ready_nodes)
-                second_nodes = [
-                    node
-                    for node in second_nodes
-                    if ready_node_names.difference((first_node.name, node.name))
-                ]
-                if not second_nodes:
-                    raise UnexpectedDeploymentConfiguration(
-                        f"No second {nodes_type} node for {first_node.name} leaves a "
-                        f"Ready NooBaa {component} pod outside both drain targets. "
-                        f"Ready pod placement: {ready_nodes}"
-                    )
+                ready_nodes_by_component[component] = set(ready_nodes)
 
-        typed_nodes = [first_node, second_nodes[0]]
-        typed_node_names = [node.name for node in typed_nodes]
+        for node_pair in combinations(typed_nodes, 2):
+            typed_node_names = [node.name for node in node_pair]
+            if all(
+                nodes.difference(typed_node_names)
+                for nodes in ready_nodes_by_component.values()
+            ):
+                break
+        else:
+            raise UnexpectedDeploymentConfiguration(
+                f"No pair of {nodes_type} nodes leaves a Ready pod for each NooBaa component "
+                f"outside the drain targets. Candidates: {[node.name for node in typed_nodes]}. "
+                f"Ready pod placement: {ready_nodes_by_component}"
+            )
         log.info("Selected %s drain targets: %s", nodes_type, typed_node_names)
 
         protected_pods = [
@@ -444,7 +445,7 @@ class TestNodesMaintenance(ManageTest):
         control_plane = any(
             {constants.MASTER_LABEL, "node-role.kubernetes.io/control-plane"}
             & node.data["metadata"]["labels"].keys()
-            for node in typed_nodes
+            for node in node_pair
         )
         if control_plane:
             protected_pods.extend(
