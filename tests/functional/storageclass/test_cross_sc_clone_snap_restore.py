@@ -2,7 +2,10 @@ import pytest
 import logging
 from ocs_ci.helpers import helpers
 from ocs_ci.ocs import constants
-from ocs_ci.framework.pytest_customization.marks import green_squad
+from ocs_ci.framework.pytest_customization.marks import (
+    green_squad,
+    skipif_stretch_cluster,
+)
 from ocs_ci.framework.testlib import (
     ManageTest,
     tier2,
@@ -171,13 +174,39 @@ class TestCrossScCloneSnapRestore(ManageTest):
     @pytest.mark.parametrize(
         argnames=["interface_type", "sc1_replica", "sc_replica2", "sc2_compression"],
         argvalues=[
-            pytest.param(*[constants.CEPHBLOCKPOOL], "", "", False),
+            # Stretch/arbiter requires CephBlockPool replica size 4. These
+            # params create size 2/3 (or default 3) pools via new_rbd_pool.
+            pytest.param(
+                *[constants.CEPHBLOCKPOOL],
+                "",
+                "",
+                False,
+                marks=skipif_stretch_cluster,
+            ),
             pytest.param(*[constants.CEPHFILESYSTEM], "", "", False),
-            pytest.param(*[constants.CEPHBLOCKPOOL], "", "", True),
+            pytest.param(
+                *[constants.CEPHBLOCKPOOL],
+                "",
+                "",
+                True,
+                marks=skipif_stretch_cluster,
+            ),
             pytest.param(*[constants.CEPHFILESYSTEM], "", "", True),
-            pytest.param(*[constants.CEPHBLOCKPOOL], 3, 2, False),
+            pytest.param(
+                *[constants.CEPHBLOCKPOOL],
+                3,
+                2,
+                False,
+                marks=skipif_stretch_cluster,
+            ),
             pytest.param(*[constants.CEPHFILESYSTEM], 3, 2, False),
-            pytest.param(*[constants.CEPHBLOCKPOOL], 2, 3, False),
+            pytest.param(
+                *[constants.CEPHBLOCKPOOL],
+                2,
+                3,
+                False,
+                marks=skipif_stretch_cluster,
+            ),
             pytest.param(*[constants.CEPHFILESYSTEM], 2, 3, False),
         ],
     )
