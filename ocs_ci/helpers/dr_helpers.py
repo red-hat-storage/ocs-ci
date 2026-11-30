@@ -4621,22 +4621,22 @@ def validate_application_odf_cli(
     Returns:
         str or None: The stdout output from the command,
             or None if any cluster in the multicluster config is a hosted
-            cluster, or if gather failed, or if
+            cluster, or if gather failed, or if the action is ``validate`` and
             ``skip_odf_cli_validation`` is set in ENV_DATA, or if the action
             is ``gather`` and ``skip_odf_cli_gather`` is set in ENV_DATA.
 
     Note:
         Returns None immediately (without running any command) when any
-        cluster in ``config.clusters`` has ``is_hosted=True``, or when
-        ``skip_odf_cli_validation`` is ``True`` in ``config.ENV_DATA``.
-        For the ``gather`` action it also returns None when
-        ``skip_odf_cli_gather`` is ``True`` in ``config.ENV_DATA``; this flag
-        defaults to ``False``, so the gather bundle is collected unless a run
-        explicitly sets ``skip_odf_cli_gather: true``.
+        cluster in ``config.clusters`` has ``is_hosted=True``.
+        ``skip_odf_cli_validation`` suppresses only the ``validate`` action; it
+        has no effect on ``gather``. The ``gather`` action is suppressed only
+        when ``skip_odf_cli_gather`` is ``True`` in ``config.ENV_DATA``; this
+        flag defaults to ``False``, so the gather bundle is collected unless a
+        run explicitly sets ``skip_odf_cli_gather: true``.
         Skips the test on validation failure.
 
     """
-    if config.ENV_DATA.get("skip_odf_cli_validation", False):
+    if action != "gather" and config.ENV_DATA.get("skip_odf_cli_validation", False):
         logger.info(
             f"Skipping ODF CLI DR {action} for DRPC '{drpc_name}': "
             f"'skip_odf_cli_validation' is set in ENV_DATA"
