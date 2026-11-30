@@ -297,10 +297,22 @@ class FusionAccessStorage(object):
         auth_b64 = base64.b64encode(
             f"{quay_username}:{quay_password}".encode()
         ).decode()
+
+        # Use a unique registry key to avoid KMM credential conflicts. When the
+        # secret has just 'quay.io' as the key, it clashes with Red Hat's default
+        # credentials that also target 'quay.io', and one overwrites the other
+        # during KMM's secret merge. Using the robot namespace (extracted from the
+        # username) as part of the key makes it unique.
+        # E.g., 'rhceph-dev+cnsa_qe_robot' → key 'quay.io/rhceph-dev'
+        robot_namespace = (
+            quay_username.split("+")[0] if "+" in quay_username else "default"
+        )
+        registry_key = f"{quay_server}/{robot_namespace}"
+
         self.apply_dockerconfig_secret(
             constants.IBM_QUAYIO_SECRET_NAME,
             {
-                quay_server: {
+                registry_key: {
                     "username": quay_username,
                     "password": quay_password,  # pragma: allowlist secret
                     "email": quay_email,
