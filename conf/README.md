@@ -154,10 +154,12 @@ version.
 * `disconnected_false_gateway` - false gateway used to make cluster effectively disconnected
 * `disconnected_z_minus_n` - install the ODF build which is N positions behind the latest one
   available in the catalog for the target minor version (z-N pinning), for example `2` installs
-  the third newest build. `0` pins to the latest build. Applies to fresh disconnected installs
-  and can also be used for disconnected upgrades. Forces `subscription_plan_approval=Manual`
+  the third newest build. `0` pins to the latest build. Applies to fresh disconnected installs.
+  Forces `subscription_plan_approval=Manual`
   to prevent OLM from auto-upgrading beyond the pinned version. If N exceeds the number of available
-  builds, the oldest available build is used and a warning is logged.
+  builds, the oldest available build is used and a warning is logged. Setting it also marks a
+  subsequent disconnected upgrade as pinned, so the installed build is mirrored as the OLM graph
+  anchor, but it does not set the upgrade target — use `upgrade_disconnected_z_minus_n` for that.
 * `upgrade_disconnected_z_minus_n` - target build N positions behind latest for disconnected upgrade
   (defaults to `0` / latest build in the target minor if not specified).
 * `upgrade_pinned_from_channel`, `upgrade_pinned_from_version` - explicit channel and version for the
