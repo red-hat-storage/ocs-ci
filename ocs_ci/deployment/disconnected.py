@@ -1729,14 +1729,16 @@ def prepare_disconnected_ocs_deployment(upgrade=False):
             upgrade_pinned_to_ver = config.UPGRADE.get("upgrade_pinned_to_version")
             upgrade_pinned_to_chan = config.UPGRADE.get("upgrade_pinned_to_channel")
             upgrade_z_minus_n = config.UPGRADE.get("upgrade_disconnected_z_minus_n")
-            if upgrade_z_minus_n is None:
-                upgrade_z_minus_n = config.DEPLOYMENT.get("disconnected_z_minus_n")
 
-            # If user explicitly configured pinned upgrade or if z_minus_n is set
+            # A deploy-time pin (DEPLOYMENT.disconnected_z_minus_n) implies the upgrade
+            # must also be pinned, so the installed build is mirrored as the OLM graph
+            # anchor. It must not define the upgrade *target*: leaving upgrade_z_minus_n
+            # unset resolves the target to the latest build in the target minor (z-0).
             is_pinned_upgrade = (
                 upgrade_pinned_to_ver is not None
                 or upgrade_pinned_from_ver is not None
                 or upgrade_z_minus_n is not None
+                or config.DEPLOYMENT.get("disconnected_z_minus_n") is not None
                 or config.UPGRADE.get("pinned_upgrade", False)
             )
 
