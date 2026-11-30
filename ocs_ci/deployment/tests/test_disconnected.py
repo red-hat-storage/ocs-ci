@@ -821,7 +821,9 @@ class TestPrepareDisconnectedOcsDeploymentUpgrade:
     """
 
     @staticmethod
-    def _run_upgrade_prepare(upgrade_overrides, deployment_overrides=None):
+    def _run_upgrade_prepare(
+        upgrade_overrides, deployment_overrides=None, catalog=None
+    ):
         import unittest.mock as mock
         from ocs_ci.deployment import disconnected
 
@@ -838,7 +840,7 @@ class TestPrepareDisconnectedOcsDeploymentUpgrade:
         if upgrade_overrides:
             upg_dict.update(upgrade_overrides)
 
-        fake_catalog = {
+        fake_catalog = catalog or {
             "odf-operator": {
                 "versions": {
                     "4.20.10-rhodf": {"stable-4.20"},
@@ -947,3 +949,48 @@ class TestPrepareDisconnectedOcsDeploymentUpgrade:
         assert pins is not None
         assert pins["odf-operator"]["to"]["version"] == "4.21.11-rhodf"
         assert approval == "Manual"
+
+    MULTI_BUILD_CATALOG = {
+        "odf-operator": {
+            "versions": {
+                "4.20.10-rhodf": {"stable-4.20"},
+                "4.21.9-rhodf": {"stable-4.21"},
+                "4.21.10-rhodf": {"stable-4.21"},
+                "4.21.11-rhodf": {"stable-4.21"},
+            },
+            "default_channel": "stable-4.21",
+        }
+    }
+
+    def test_deploy_pin_does_not_set_upgrade_target(self):
+        """
+        DEPLOYMENT.disconnected_z_minus_n must mark the upgrade as pinned without
+        becoming the upgrade target: the target stays at the latest build (z-0).
+        """
+        kwargs, approval = self._run_upgrade_prepare(
+            upgrade_overrides={
+                "upgrade_ocs_version": "4.21",
+                "upgrade_pinned_from_version": "4.20.10-rhodf",
+            },
+            deployment_overrides={"disconnected_z_minus_n": 1},
+            catalog=self.MULTI_BUILD_CATALOG,
+        )
+        pins = kwargs.get("pinned_versions")
+        assert pins is not None, "deploy-time pin must still trigger a pinned upgrade"
+        assert pins["odf-operator"]["to"]["version"] == "4.21.11-rhodf"
+        assert approval == "Manual"
+
+    def test_explicit_upgrade_z_minus_n_overrides_deploy_pin(self):
+        """UPGRADE.upgrade_disconnected_z_minus_n wins over the deploy-time pin."""
+        kwargs, _ = self._run_upgrade_prepare(
+            upgrade_overrides={
+                "upgrade_disconnected_z_minus_n": 2,
+                "upgrade_ocs_version": "4.21",
+                "upgrade_pinned_from_version": "4.20.10-rhodf",
+            },
+            deployment_overrides={"disconnected_z_minus_n": 1},
+            catalog=self.MULTI_BUILD_CATALOG,
+        )
+        pins = kwargs.get("pinned_versions")
+        assert pins is not None
+        assert pins["odf-operator"]["to"]["version"] == "4.21.9-rhodf"
