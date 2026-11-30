@@ -8735,9 +8735,9 @@ def discovered_apps_dr_workload(request):
                     discovered_apps_pod_selector_value=workload_details[
                         "dr_workload_app_pod_selector_value"
                     ],
-                    workload_placement_name=workload_details[
-                        "dr_workload_app_placement_name"
-                    ],
+                    # Unique per workload: reusing the configured Placement
+                    # name would collide across OLS workloads.
+                    workload_placement_name=workload_namespace,
                     discovered_apps_name_selector_value=workload_details.get(
                         "dr_workload_app_recipe_name_selector_value"
                     ),

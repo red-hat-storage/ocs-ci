@@ -5066,6 +5066,27 @@ def assert_recipe_structure(recipe_yaml):
     assert "groups" in spec, "Recipe spec must contain 'groups'"
     assert "workflows" in spec, "Recipe spec must contain 'workflows'"
 
+    def _assert_included_namespaces(entry, path):
+        # includedNamespaces is optional here; when present it must be a list
+        # of strings so callers can safely test namespace membership.
+        if "includedNamespaces" not in entry:
+            return
+        namespaces = entry["includedNamespaces"]
+        assert isinstance(namespaces, list) and all(
+            isinstance(ns, str) for ns in namespaces
+        ), f"Recipe {path}.includedNamespaces must be a list of strings, got: {namespaces!r}"
+
+    groups = spec["groups"]
+    assert isinstance(
+        groups, list
+    ), f"Recipe spec.groups must be a list, got: {type(groups).__name__!r}"
+    for gi, group in enumerate(groups):
+        assert isinstance(group, dict), (
+            f"Recipe spec.groups[{gi}] must be a mapping, got: "
+            f"{type(group).__name__!r}"
+        )
+        _assert_included_namespaces(group, f"spec.groups[{gi}]")
+
     workflows = spec["workflows"]
     assert isinstance(
         workflows, list
@@ -5094,11 +5115,16 @@ def assert_recipe_structure(recipe_yaml):
             "Generated an invalid volumes structure: "
             f"{type(spec['volumes']).__name__!r}"
         )
+        _assert_included_namespaces(spec["volumes"], "spec.volumes")
 
     # Validate spec.hooks per hook type:
     #   - type: exec / scale  -> 'ops' list; command must be a string
     #   - type: check         -> 'chks' list; condition must be a string
-    for hi, hook in enumerate(spec.get("hooks", [])):
+    hooks = spec.get("hooks", [])
+    assert isinstance(
+        hooks, list
+    ), f"Recipe spec.hooks must be a list, got: {type(hooks).__name__!r}"
+    for hi, hook in enumerate(hooks):
         assert isinstance(hook, dict), (
             f"Recipe spec.hooks[{hi}] must be a mapping, got: "
             f"{type(hook).__name__!r}"
@@ -5143,7 +5169,11 @@ def assert_recipe_structure(recipe_yaml):
                 )
         else:
             # exec / scale hooks use 'ops'; command must be a string
-            for oi, op in enumerate(hook.get("ops", [])):
+            ops = hook.get("ops", [])
+            assert isinstance(
+                ops, list
+            ), f"Recipe spec.hooks[{hi}].ops must be a list, got: {type(ops).__name__!r}"
+            for oi, op in enumerate(ops):
                 assert isinstance(
                     op, dict
                 ), f"Recipe spec.hooks[{hi}].ops[{oi}] must be a mapping"
@@ -5161,8 +5191,17 @@ def assert_recipe_structure(recipe_yaml):
 
     # Validate workflow sequence entries use slash notation for hook references
     # (hook: <hook-name>/<op-or-chk-name>) — required by the Recipe CRD.
-    for workflow in spec.get("workflows", []):
-        for step in workflow.get("sequence", []):
+    for wi, workflow in enumerate(workflows):
+        sequence = workflow.get("sequence", [])
+        assert isinstance(sequence, list), (
+            f"Recipe spec.workflows[{wi}].sequence must be a list, got: "
+            f"{type(sequence).__name__!r}"
+        )
+        for si, step in enumerate(sequence):
+            assert isinstance(step, dict), (
+                f"Recipe spec.workflows[{wi}].sequence[{si}] must be a mapping, "
+                f"got: {type(step).__name__!r}"
+            )
             if "hook" in step:
                 hook_ref = step["hook"]
                 if "/" not in str(hook_ref):
@@ -5283,12 +5322,15 @@ def generate_and_apply_ols_recipe(workload, ols_client):
 
     # Validate that OLS returned a legal k8s name (RFC-1123 label) for both
     # the Recipe name and its namespace before we use them in oc commands.
-    _k8s_name_re = re.compile(r"^[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?$")
+    _k8s_name_re = re.compile(r"[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?")
     for field, value in (
         ("metadata.name", recipe_name),
         ("metadata.namespace", recipe_namespace),
     ):
-        assert _k8s_name_re.match(value), (
+        assert isinstance(
+            value, str
+        ), f"OLS Recipe field '{field}' must be a string, got: {value!r}"
+        assert _k8s_name_re.fullmatch(value), (
             f"OLS Recipe field '{field}' is not a valid Kubernetes identifier: "
             f"{value!r}. Must match [a-z0-9][a-z0-9-]{{0,61}}[a-z0-9]."
         )
@@ -5333,9 +5375,9 @@ def generate_and_apply_ols_recipe(workload, ols_client):
     check_hooks = [h for h in spec.get("hooks", []) if h.get("type") == "check"]
     assert check_hooks, "OLS Recipe must contain at least one check hook"
     for ch in check_hooks:
-        assert "selectResource" in ch, (
-            f"Check hook '{ch.get('name')}' must have 'selectResource', "
-            f"got keys: {list(ch.keys())}"
+        assert ch.get("selectResource") == "deployment", (
+            f"Check hook '{ch.get('name')}' must have selectResource 'deployment', "
+            f"got: {ch.get('selectResource')!r}"
         )
         assert "nameSelector" in ch, (
             f"Check hook '{ch.get('name')}' must have 'nameSelector', "
@@ -5345,6 +5387,57 @@ def generate_and_apply_ols_recipe(workload, ols_client):
             f"Check hook '{ch.get('name')}' nameSelector must be "
             f"'{name_selector}', got: {ch['nameSelector']!r}"
         )
+
+    # Live apply path only: the Recipe may contain nothing but the requested
+    # readiness hook, and every workflow hook step must reference it.
+    expected_hook_name = f"check-{app_name}-ready"
+    expected_chk_name = "check-deployment-ready"
+    expected_hook_ref = f"{expected_hook_name}/{expected_chk_name}"
+    all_hooks = spec.get("hooks", [])
+    assert [h.get("name") for h in all_hooks] == [expected_hook_name], (
+        f"OLS Recipe must declare only the '{expected_hook_name}' hook, "
+        f"got: {[h.get('name') for h in all_hooks]}"
+    )
+    assert expected_chk_name in [c.get("name") for c in all_hooks[0].get("chks", [])], (
+        f"Hook '{expected_hook_name}' must declare a check named "
+        f"'{expected_chk_name}', got: {all_hooks[0].get('chks')!r}"
+    )
+    # Resource groups that target the workload namespace.
+    workload_groups = {
+        g.get("name") for g in groups if namespace in g.get("includedNamespaces", [])
+    }
+    workflows_by_name = {w["name"]: w.get("sequence", []) for w in spec["workflows"]}
+    for wf_name, sequence in workflows_by_name.items():
+        for step in sequence:
+            if "hook" in step:
+                assert step["hook"] == expected_hook_ref, (
+                    f"Workflow '{wf_name}' may only reference hook "
+                    f"'{expected_hook_ref}', got: {step['hook']!r}"
+                )
+    for wf_name in ("backup", "restore"):
+        sequence = workflows_by_name[wf_name]
+        hook_idx = [i for i, s in enumerate(sequence) if "hook" in s]
+        group_idx = [
+            i for i, s in enumerate(sequence) if s.get("group") in workload_groups
+        ]
+        assert hook_idx, (
+            f"Workflow '{wf_name}' must reference hook '{expected_hook_ref}', "
+            f"got sequence: {sequence}"
+        )
+        assert group_idx, (
+            f"Workflow '{wf_name}' must reference a group targeting namespace "
+            f"'{namespace}', got sequence: {sequence}"
+        )
+        if wf_name == "backup":
+            assert max(hook_idx) < min(group_idx), (
+                f"In the backup workflow '{expected_hook_ref}' must run before "
+                f"the resource group, got sequence: {sequence}"
+            )
+        else:
+            assert min(hook_idx) > max(group_idx), (
+                f"In the restore workflow '{expected_hook_ref}' must run after "
+                f"the resource group, got sequence: {sequence}"
+            )
 
     # Serialise Recipe to a temp file — namespace is now set in the manifest.
     recipe_yaml_str = yaml.dump(recipe)

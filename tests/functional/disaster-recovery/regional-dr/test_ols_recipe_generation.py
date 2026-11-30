@@ -7,16 +7,18 @@ These tests verify that the OLS service, configured with the DR recipe RAG
 content image, can generate syntactically correct ODF Disaster Recovery
 Recipes from natural-language prompts.
 
-OLS is deployed automatically as part of the RDR deployment flow
+OLS can be deployed as part of the RDR deployment flow
 (``RDRMultiClusterDROperatorsDeploy.deploy()`` in ``deployment.py``) for
-ODF >= 4.23.  These tests assume the service is already running on the hub
-cluster when executed.
+ODF >= 4.23, but ODF 4.23+ alone does not enable it: set
+``ENV_DATA.skip_ols_deployment`` to ``false`` (and provide the LLM API token)
+or provide an existing OLS installation on the hub.  These tests assume the
+service is already running on the hub cluster when executed.
 """
 
 import logging
+from datetime import datetime
 
 import pytest
-from semantic_version import Version
 
 from ocs_ci.framework.pytest_customization.marks import rdr, turquoise_squad
 from ocs_ci.framework.testlib import acceptance, tier1, skipif_ocs_version
@@ -32,11 +34,111 @@ from ocs_ci.ocs.openshift_lightspeed import (
     extract_yaml_from_ols_response,
     is_ols_available,
 )
+from ocs_ci.ocs.exceptions import TimeoutExpiredError
 from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
-from ocs_ci.utility.utils import ceph_health_check
-from ocs_ci.utility.version import get_semantic_ocs_version_from_config
+from ocs_ci.utility.utils import TimeoutSampler, ceph_health_check
 
 logger = logging.getLogger(__name__)
+
+
+def _query_with_cleanup(ols_client, request, prompt, **kwargs):
+    """
+    Send a one-turn OLS query and register deletion of the conversation it
+    created, so history is cleaned up even if later assertions fail.
+
+    Args:
+        ols_client (OpenShiftLightspeed): Authenticated OLS client.
+        request (FixtureRequest): pytest request used to register the finalizer.
+        prompt (str): Prompt to send.
+        **kwargs: Extra arguments forwarded to ``ols_client.query``.
+
+    Returns:
+        dict: The OLS query result.
+    """
+    result = ols_client.query(prompt, **kwargs)
+    conversation_id = result.get("conversation_id")
+    if conversation_id:
+
+        def _delete_conversation():
+            try:
+                ols_client.delete_conversation(conversation_id)
+            except Exception as exc:
+                logger.warning(
+                    f"Failed to delete conversation {conversation_id}: {exc}"
+                )
+
+        request.addfinalizer(_delete_conversation)
+    return result
+
+
+def _resolve_hook_step(spec, hook_ref):
+    """
+    Resolve a workflow ``hook: <hook-name>/<op-or-chk-name>`` reference to the
+    declared hook and its op / check entry.
+
+    Args:
+        spec (dict): Recipe ``spec``.
+        hook_ref (str): Workflow hook reference in slash notation.
+
+    Returns:
+        tuple: ``(hook, entry)`` dicts, or ``(None, None)`` if unresolved.
+    """
+    hook_name, _, entry_name = str(hook_ref).partition("/")
+    for hook in spec.get("hooks", []):
+        if hook.get("name") != hook_name:
+            continue
+        key = "chks" if hook.get("type") == "check" else "ops"
+        for entry in hook.get(key, []):
+            if entry.get("name") == entry_name:
+                return hook, entry
+    return None, None
+
+
+def _assert_hook_position(spec, workflow_name, hook_type, before_group):
+    """
+    Assert that ``workflow_name`` runs an op/check of a ``hook_type`` hook
+    before (or after) its resource group steps, resolving each hook reference
+    to a declared entry.
+
+    Args:
+        spec (dict): Recipe ``spec``.
+        workflow_name (str): ``backup`` or ``restore``.
+        hook_type (str): Hook ``type`` to look for (exec, scale or check).
+        before_group (bool): True if the hook must precede the group steps,
+            False if it must follow them.
+
+    Returns:
+        list: ``(hook, entry)`` tuples for the matching hook steps.
+    """
+    workflow = next(w for w in spec["workflows"] if w["name"] == workflow_name)
+    sequence = workflow.get("sequence", [])
+    group_idx = [i for i, s in enumerate(sequence) if "group" in s]
+    assert group_idx, f"{workflow_name} workflow must reference a group: {sequence}"
+    matches = []
+    hook_idx = []
+    for i, step in enumerate(sequence):
+        if "hook" not in step:
+            continue
+        hook, entry = _resolve_hook_step(spec, step["hook"])
+        if hook is not None and hook.get("type") == hook_type:
+            matches.append((hook, entry))
+            hook_idx.append(i)
+    assert hook_idx, (
+        f"{workflow_name} workflow must reference a declared '{hook_type}' hook "
+        f"op/check, got sequence: {sequence}"
+    )
+    if before_group:
+        assert min(hook_idx) < min(group_idx), (
+            f"{workflow_name} workflow must run the '{hook_type}' hook before the "
+            f"resource group, got sequence: {sequence}"
+        )
+    else:
+        assert max(hook_idx) > max(group_idx), (
+            f"{workflow_name} workflow must run the '{hook_type}' hook after the "
+            f"resource group, got sequence: {sequence}"
+        )
+    return matches
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -137,7 +239,7 @@ class TestOLSRecipeGeneration:
         # This test documents the requirement explicitly.
         logger.info("OLS authorization verified via fixture")
 
-    def test_recipe_simple_deployment_no_pvc(self, ols_client):
+    def test_recipe_simple_deployment_no_pvc(self, ols_client, request):
         """
         OLS generates a valid Recipe for a Deployment with no PVCs.
 
@@ -155,7 +257,7 @@ class TestOLSRecipeGeneration:
             "one Deployment labeled app: web-app and does not use any "
             "PersistentVolumeClaims. Generate the complete Recipe."
         )
-        result = ols_client.query(prompt)
+        result = _query_with_cleanup(ols_client, request, prompt)
         response_text = result.get("response", "")
         logger.info(f"OLS response:\n{response_text}")
 
@@ -174,7 +276,7 @@ class TestOLSRecipeGeneration:
             g.get("includedNamespaces", []) == ["web"] for g in groups
         ), "At least one group must target the 'web' namespace"
 
-    def test_recipe_deployment_with_pvc(self, ols_client):
+    def test_recipe_deployment_with_pvc(self, ols_client, request):
         """
         OLS generates a valid Recipe for a Deployment with one PVC.
 
@@ -192,7 +294,7 @@ class TestOLSRecipeGeneration:
             "my-app, and the PVC is also labeled app: my-app. Generate the "
             "complete Recipe."
         )
-        result = ols_client.query(prompt)
+        result = _query_with_cleanup(ols_client, request, prompt)
         response_text = result.get("response", "")
         logger.info(f"OLS response:\n{response_text}")
 
@@ -222,7 +324,7 @@ class TestOLSRecipeGeneration:
             "my-app" in volumes["includedNamespaces"]
         ), "Volumes section must include the 'my-app' namespace"
 
-    def test_recipe_exec_hook_before_backup(self, ols_client):
+    def test_recipe_exec_hook_before_backup(self, ols_client, request):
         """
         OLS generates a Recipe with an exec hook that runs before backup.
 
@@ -243,7 +345,7 @@ class TestOLSRecipeGeneration:
             "'psql -U postgres -c CHECKPOINT' as a plain string. "
             "The Deployment name is postgres-deployment. Generate the complete Recipe."
         )
-        result = ols_client.query(prompt)
+        result = _query_with_cleanup(ols_client, request, prompt)
         response_text = result.get("response", "")
         logger.info(f"OLS response:\n{response_text}")
 
@@ -256,16 +358,25 @@ class TestOLSRecipeGeneration:
         exec_hooks = [h for h in hooks if h.get("type") == "exec"]
         assert exec_hooks, "At least one hook must have type 'exec'"
 
-        # The backup workflow sequence must reference the hook before the group
+        # The backup workflow must run a declared exec op before the group,
+        # and that op must run the requested checkpoint command.
         backup_workflow = next(w for w in spec["workflows"] if w["name"] == "backup")
         sequence = backup_workflow.get("sequence", [])
         assert sequence, "Backup workflow must have a non-empty sequence"
-        first_step = sequence[0]
         assert (
-            "hook" in first_step
+            "hook" in sequence[0]
         ), "First step of backup workflow must be a hook (pre-backup exec)"
+        hook, op = _resolve_hook_step(spec, sequence[0]["hook"])
+        assert (
+            hook is not None and hook.get("type") == "exec"
+        ), f"First backup step must resolve to a declared exec op: {sequence[0]!r}"
+        assert "CHECKPOINT" in op.get("command", ""), (
+            f"Pre-backup exec op must run the requested checkpoint command, "
+            f"got: {op.get('command')!r}"
+        )
+        _assert_hook_position(spec, "backup", "exec", before_group=True)
 
-    def test_recipe_scale_hook(self, ols_client):
+    def test_recipe_scale_hook(self, ols_client, request):
         """
         OLS generates a Recipe with a scale hook for backup and restore.
 
@@ -284,7 +395,7 @@ class TestOLSRecipeGeneration:
             "count and wait for the scaling operation to complete. "
             "Generate the complete Recipe."
         )
-        result = ols_client.query(prompt)
+        result = _query_with_cleanup(ols_client, request, prompt)
         response_text = result.get("response", "")
         logger.info(f"OLS response:\n{response_text}")
 
@@ -296,7 +407,11 @@ class TestOLSRecipeGeneration:
         scale_hooks = [h for h in spec["hooks"] if h.get("type") == "scale"]
         assert scale_hooks, "At least one hook must have type 'scale'"
 
-    def test_recipe_check_hook_after_restore(self, ols_client):
+        # Backup scales down before the resource group; restore scales up after.
+        _assert_hook_position(spec, "backup", "scale", before_group=True)
+        _assert_hook_position(spec, "restore", "scale", before_group=False)
+
+    def test_recipe_check_hook_after_restore(self, ols_client, request):
         """
         OLS generates a Recipe with a check hook that validates readiness
         after restore, using the correct 'chks' field and slash-notation
@@ -323,7 +438,7 @@ class TestOLSRecipeGeneration:
             "slash notation: hook: check-orders-ready/check-deployment-ready. "
             "Generate the complete Recipe."
         )
-        result = ols_client.query(prompt)
+        result = _query_with_cleanup(ols_client, request, prompt)
         response_text = result.get("response", "")
         logger.info(f"OLS response:\n{response_text}")
 
@@ -351,12 +466,18 @@ class TestOLSRecipeGeneration:
             "hook" in last_step
         ), "Last step of restore workflow must be a hook (post-restore check)"
 
-        # The hook reference must use slash notation (hook-name/chk-name)
+        # The hook reference must be exactly the requested check, and must
+        # resolve to a declared check that runs after the resource group.
         hook_ref = last_step["hook"]
-        assert "/" in str(hook_ref), (
-            f"Restore workflow hook reference must use slash notation "
-            f"'<hook-name>/<chk-name>', got: {hook_ref!r}"
+        assert hook_ref == "check-orders-ready/check-deployment-ready", (
+            f"Restore workflow hook reference must be "
+            f"'check-orders-ready/check-deployment-ready', got: {hook_ref!r}"
         )
+        hook, chk = _resolve_hook_step(spec, hook_ref)
+        assert (
+            hook is not None and hook.get("type") == "check"
+        ), f"Restore hook reference {hook_ref!r} must resolve to a declared check"
+        _assert_hook_position(spec, "restore", "check", before_group=False)
 
     def test_recipe_multi_turn_conversation(self, ols_client, request):
         """
@@ -396,7 +517,8 @@ class TestOLSRecipeGeneration:
         # Turn 2 — add a pre-backup exec hook in the same conversation
         prompt_2 = (
             "Update the Recipe to add a pre-backup exec hook in the finance "
-            'namespace that runs the command ["echo", "pre-backup"] in '
+            "namespace that runs the command 'echo pre-backup' (a single "
+            "quoted YAML string for ops[].command, NOT a YAML list) in "
             "the finance-container container of the Deployment. Show the "
             "complete updated Recipe YAML."
         )
@@ -412,7 +534,25 @@ class TestOLSRecipeGeneration:
             "hooks" in spec
         ), "Updated Recipe must contain a hooks section after the follow-up prompt"
 
-    def test_recipe_attachment_yaml_context(self, ols_client):
+        # The updated Recipe must still target the finance workload ...
+        all_namespaces = []
+        for g in spec["groups"]:
+            all_namespaces.extend(g.get("includedNamespaces", []))
+        assert (
+            "finance" in all_namespaces
+        ), f"Updated Recipe must still target 'finance', got: {all_namespaces}"
+
+        # ... and its backup workflow must run the requested exec op before
+        # the resource group.
+        matches = _assert_hook_position(spec, "backup", "exec", before_group=True)
+        assert any(
+            "echo pre-backup" in str(entry.get("command", "")) for _, entry in matches
+        ), (
+            "Backup workflow must reference an exec op running 'echo pre-backup', "
+            f"got: {[entry for _, entry in matches]}"
+        )
+
+    def test_recipe_attachment_yaml_context(self, ols_client, request):
         """
         OLS uses an attached Kubernetes resource YAML as context to generate
         a tailored Recipe.
@@ -458,7 +598,9 @@ class TestOLSRecipeGeneration:
             "Using the attached Deployment manifest, generate a complete ODF "
             "Disaster Recovery Recipe for this application. The app does not use PVCs."
         )
-        result = ols_client.query(prompt, attachments=attachments)
+        result = _query_with_cleanup(
+            ols_client, request, prompt, attachments=attachments
+        )
         response_text = result.get("response", "")
         logger.info(f"OLS response with attachment:\n{response_text}")
 
@@ -649,7 +791,11 @@ class TestOLSRecipeFailoverAndRelocate:
         try:
             recipe_name = self._generate_and_apply_ols_recipe(workload, ols)
         except _requests.HTTPError as exc:
-            pytest.skip(f"OLS LLM backend unavailable, skipping test: {exc}")
+            # Skip only for a transient 502 from the LLM backend; any other
+            # status (or no response at all) is a real failure.
+            if exc.response is not None and exc.response.status_code == 502:
+                pytest.skip(f"OLS LLM backend unavailable, skipping test: {exc}")
+            raise
 
         # ------------------------------------------------------------------ #
         # Step 4: Create recipe-based DRPC (first and only DRPC for this     #
@@ -774,8 +920,10 @@ class TestOLSRecipeFailoverAndRelocate:
         sleep(wait_time * 60)
 
         logger.info("Checking for lastKubeObjectProtectionTime after failover")
-        dr_helpers.verify_last_kubeobject_protection_time(
-            drpc_obj, workload.kubeobject_capture_interval_int
+        kubeobject_time_before_relocate = (
+            dr_helpers.verify_last_kubeobject_protection_time(
+                drpc_obj, workload.kubeobject_capture_interval_int
+            )
         )
 
         logger.info("Checking for lastGroupSyncTime after failover")
@@ -798,17 +946,8 @@ class TestOLSRecipeFailoverAndRelocate:
             skip_odf_cli_validation=True,
         )
 
-        # Cleanup is required after relocate on OCS 4.22+
-        if get_semantic_ocs_version_from_config() >= Version("4.22", partial=True):
-            logger.info("Doing cleanup operations after relocate")
-            dr_helpers.do_discovered_apps_cleanup(
-                drpc_name=workload.discovered_apps_placement_name,
-                old_primary=secondary_cluster,
-                workload_namespace=workload.workload_namespace,
-                workload_dir=workload.workload_dir,
-                vrg_name=workload.discovered_apps_placement_name,
-            )
-
+        # relocate() already ran discovered-apps cleanup (workload_instance is
+        # passed), so no explicit cleanup is needed here.
         config.switch_to_cluster_by_name(primary_cluster)
         dr_helpers.wait_for_all_resources_creation(
             workload.workload_pvc_count,
@@ -835,9 +974,26 @@ class TestOLSRecipeFailoverAndRelocate:
             )
 
         logger.info("Checking for lastKubeObjectProtectionTime after relocate")
-        dr_helpers.verify_last_kubeobject_protection_time(
-            drpc_obj, workload.kubeobject_capture_interval_int
-        )
+        time_format = "%Y-%m-%dT%H:%M:%SZ"
+        before_dt = datetime.strptime(kubeobject_time_before_relocate, time_format)
+        # The timestamp must advance past the pre-relocate value; poll for up to
+        # two capture intervals since the controller updates it periodically.
+        capture_interval_sec = workload.kubeobject_capture_interval_int * 60
+        try:
+            for latest_time in TimeoutSampler(
+                timeout=2 * capture_interval_sec + 120,
+                sleep=30,
+                func=dr_helpers.verify_last_kubeobject_protection_time,
+                drpc_obj=drpc_obj,
+                kubeobject_sync_interval=workload.kubeobject_capture_interval_int,
+            ):
+                if datetime.strptime(latest_time, time_format) > before_dt:
+                    break
+        except TimeoutExpiredError:
+            pytest.fail(
+                "lastKubeObjectProtectionTime did not advance after relocate; "
+                f"value before relocate: {kubeobject_time_before_relocate}"
+            )
 
         logger.info(
             "Workload running on primary cluster after relocate — "

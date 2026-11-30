@@ -17,16 +17,14 @@ import re
 import time
 
 import requests
-import urllib3
 
+from ocs_ci.framework import config
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import CommandFailed
+from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
 from ocs_ci.ocs.ocp import OCP
+from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
-
-# Disable TLS warnings when verify=False is used in test environments
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 def is_ols_available(namespace=None, route_name=None):
@@ -107,8 +105,72 @@ class OpenShiftLightspeed:
         self.verify_tls = verify_tls
         self._token = None
         self._base_url = None
+        # Cluster context the Route is resolved in; tokens are minted in the
+        # same context.  Bound lazily on first use.
+        self._cluster_index = None
+
+    def _cluster_context(self):
+        """
+        Context manager that runs ``oc`` calls in the cluster this client is
+        bound to, binding it to the current context on first use.
+
+        Returns:
+            config.RunWithConfigContext: Context manager for the bound cluster.
+        """
+        if self._cluster_index is None:
+            self._cluster_index = config.cur_index
+        return config.RunWithConfigContext(self._cluster_index)
 
     def ensure_working_model(self):
+        """
+        Auto-failover: switch OLSConfig ``defaultModel`` to the first healthy
+        model if the current default is unavailable, then wait until OLS
+        serves a successful query again.
+
+        See :meth:`_ensure_working_model` for details.
+        """
+        with self._cluster_context():
+            self._ensure_working_model()
+
+    def _wait_for_ols_serving(self, timeout=600, interval=20):
+        """
+        Wait until the OLS serving path answers a query successfully.
+
+        The OLS operator rolls the app server after an OLSConfig change, so
+        the Route may briefly return errors.  Failures are non-fatal: a
+        warning is logged when the timeout expires.
+
+        Args:
+            timeout (int): Maximum seconds to wait (default 600).
+            interval (int): Seconds between probes (default 20).
+        """
+
+        def _serving():
+            try:
+                result = self.query("ping", max_retries=1)
+            except Exception as exc:
+                logger.info(f"OLS not serving yet: {exc}")
+                return False
+            conversation_id = result.get("conversation_id")
+            if conversation_id:
+                try:
+                    self.delete_conversation(conversation_id)
+                except Exception as exc:
+                    logger.debug(f"Could not delete probe conversation: {exc}")
+            return True
+
+        try:
+            for ready in TimeoutSampler(timeout, interval, _serving):
+                if ready:
+                    logger.info("OLS is serving queries with the replacement model")
+                    return
+        except TimeoutExpiredError:
+            logger.warning(
+                f"OLS did not serve a successful query within {timeout}s after "
+                "the defaultModel change — proceeding anyway"
+            )
+
+    def _ensure_working_model(self):
         """
         Auto-failover: read the live OLSConfig and switch ``defaultModel`` to
         the first healthy model if the current default is unavailable.
@@ -222,6 +284,8 @@ class OpenShiftLightspeed:
                     logger.warning(
                         f"ensure_working_model: failed to patch OLSConfig: {exc}"
                     )
+                    return
+                self._wait_for_ols_serving()
                 return
 
         logger.warning(
@@ -339,27 +403,29 @@ class OpenShiftLightspeed:
             str: Bearer token string.
         """
         if not self._token:
-            from ocs_ci.ocs.exceptions import CommandFailed
-
-            ocp = OCP(namespace=self.namespace)
-            try:
-                self._token = ocp.get_user_token()
-                logger.info("Retrieved OLS bearer token via oc whoami --show-token")
-            except CommandFailed as exc:
-                if "no token is currently in use" not in str(exc):
-                    raise
-                logger.info(
-                    "oc whoami --show-token failed (cert-based kubeconfig) — "
-                    "creating ols-test-user SA and minting a token"
-                )
-                sa_name = self._ensure_test_sa()
-                # Request a 24-hour token so it outlives even the longest test
-                # session (default is ~1 hour which causes 403s mid-session).
-                self._token = ocp.exec_oc_cmd(
-                    f"create token {sa_name} -n {self.namespace} --duration=24h",
-                    out_yaml_format=False,
-                ).strip()
-                logger.info(f"Retrieved OLS bearer token via oc create token {sa_name}")
+            # Mint the token in the same cluster the Route is resolved in.
+            with self._cluster_context():
+                ocp = OCP(namespace=self.namespace)
+                try:
+                    self._token = ocp.get_user_token()
+                    logger.info("Retrieved OLS bearer token via oc whoami --show-token")
+                except CommandFailed as exc:
+                    if "no token is currently in use" not in str(exc):
+                        raise
+                    logger.info(
+                        "oc whoami --show-token failed (cert-based kubeconfig) — "
+                        "creating ols-test-user SA and minting a token"
+                    )
+                    sa_name = self._ensure_test_sa()
+                    # Request a 24-hour token so it outlives even the longest test
+                    # session (default is ~1 hour which causes 403s mid-session).
+                    self._token = ocp.exec_oc_cmd(
+                        f"create token {sa_name} -n {self.namespace} --duration=24h",
+                        out_yaml_format=False,
+                    ).strip()
+                    logger.info(
+                        f"Retrieved OLS bearer token via oc create token {sa_name}"
+                    )
         return self._token
 
     @property
@@ -371,12 +437,13 @@ class OpenShiftLightspeed:
             str: URL in the form ``https://<route-host>``.
         """
         if not self._base_url:
-            route_ocp = OCP(
-                kind=constants.ROUTE,
-                namespace=self.namespace,
-                resource_name=self.route_name,
-            )
-            host = route_ocp.get()["spec"]["host"]
+            with self._cluster_context():
+                route_ocp = OCP(
+                    kind=constants.ROUTE,
+                    namespace=self.namespace,
+                    resource_name=self.route_name,
+                )
+                host = route_ocp.get()["spec"]["host"]
             self._base_url = f"https://{host}"
             logger.info(f"OLS base URL resolved to: {self._base_url}")
         return self._base_url
@@ -419,6 +486,12 @@ class OpenShiftLightspeed:
             f"{response.status_code} {response.text}"
         )
         response.raise_for_status()
+        # A non-error status other than 200 (e.g. 204, 3xx) is not authorization.
+        raise requests.HTTPError(
+            f"Unexpected OLS /authorized status {response.status_code}: "
+            f"{response.text}",
+            response=response,
+        )
 
     def query(
         self,

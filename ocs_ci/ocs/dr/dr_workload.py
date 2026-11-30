@@ -1711,6 +1711,11 @@ class BusyboxDiscoveredApps(DRWorkload):
                     + self.preferred_secondary_cluster
                 )
         self.workload_dir = kwargs.get("workload_dir")
+        # Set once the workload manifests are applied; None until then.
+        self.workload_path = None
+        # multicluster_index of every cluster where the workload namespace was
+        # successfully created, so teardown can clean up partial deployments.
+        self.created_namespace_cluster_indexes = []
 
         self.drpc_yaml_file = os.path.join(constants.DRPC_PATH)
         self.drpc_recipe_yaml_file = os.path.join(constants.DRPC_RECIPE_PATH)
@@ -1772,8 +1777,10 @@ class BusyboxDiscoveredApps(DRWorkload):
         else:
             non_acm_cluster_config = get_non_acm_cluster_config()
         for cluster in non_acm_cluster_config:
-            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+            cluster_index = cluster.MULTICLUSTER["multicluster_index"]
+            config.switch_ctx(cluster_index)
             self.create_namespace()
+            self.created_namespace_cluster_indexes.append(cluster_index)
         config.switch_to_cluster_by_name(self.preferred_primary_cluster)
         self.workload_path = self.target_clone_dir + "/" + self.workload_dir
         run_cmd(f"oc create -k {self.workload_path} -n {self.workload_namespace} ")
@@ -2088,12 +2095,20 @@ class BusyboxDiscoveredApps(DRWorkload):
         else:
             non_acm_cluster_config = get_non_acm_cluster_config()
         for cluster in non_acm_cluster_config:
-            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
-            log.info(f"Deleting workload from {cluster.ENV_DATA['cluster_name']}")
-            run_cmd(
-                f"oc delete -k {self.workload_path} -n {self.workload_namespace}",
-                ignore_error=True,
-            )
+            cluster_index = cluster.MULTICLUSTER["multicluster_index"]
+            if cluster_index not in self.created_namespace_cluster_indexes:
+                log.info(
+                    f"Namespace {self.workload_namespace} was not created on "
+                    f"{cluster.ENV_DATA['cluster_name']} — nothing to clean up"
+                )
+                continue
+            config.switch_ctx(cluster_index)
+            if self.workload_path:
+                log.info(f"Deleting workload from {cluster.ENV_DATA['cluster_name']}")
+                run_cmd(  # IgnoreDeprecation
+                    f"oc delete -k {self.workload_path} -n {self.workload_namespace}",
+                    ignore_error=True,
+                )
             log.info(f"Deleting recipe from {cluster.ENV_DATA['cluster_name']}")
             run_cmd(
                 cmd=f"oc delete recipe --all -n {self.workload_namespace}",
