@@ -64,6 +64,7 @@ class TestCephfsWithChunkIo(E2ETest):
         log.info("mds debug has been set to 25 successfully ")
         log.info("Running chunk file IO on fedora pod ")
         chunk_executor = ThreadPoolExecutor(max_workers=1)
+        test_start_time = time.time()
         self.chunk_thread = chunk_executor.submit(
             pod_obj.exec_sh_cmd_on_pod, command="python3 chunk.py"
         )
@@ -78,8 +79,13 @@ class TestCephfsWithChunkIo(E2ETest):
         assert (
             "MDS_CLIENT_LATE_RELEASE" not in ceph_health_detail
         ), f"Found warning in ceph health: {ceph_health_detail}"
-        mds_0_log = pod.get_pod_logs(pod_name=mds_obj[0].name)
-        mds_1_log = pod.get_pod_logs(pod_name=mds_obj[1].name)
+        since_seconds = int(time.time() - test_start_time)
+        mds_0_log = pod.get_pod_logs(
+            pod_name=mds_obj[0].name, since=f"{since_seconds}s"
+        )
+        mds_1_log = pod.get_pod_logs(
+            pod_name=mds_obj[1].name, since=f"{since_seconds}s"
+        )
         combined_logs = mds_0_log + mds_1_log
         errors_found = [err for err in err_msgs if err in combined_logs]
         assert (
