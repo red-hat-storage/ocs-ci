@@ -9,9 +9,10 @@ from semantic_version import Version
 import yaml
 import json
 
-from ocs_ci.framework import config
+from ocs_ci.framework import Config, config
 from ocs_ci.ocs import defaults
 from ocs_ci.ocs.exceptions import (
+    UnexpectedBehaviour,
     WrongVersionExpression,
     UnsupportedPlatformVersionError,
 )
@@ -291,6 +292,59 @@ def get_ocs_version_from_csv(only_major_minor=False, ignore_pre_release=False):
             return get_semantic_version(
                 item["spec"]["version"], only_major_minor, ignore_pre_release
             )
+
+
+def get_installed_odf_version(cluster_config: Config | None = None) -> Version | None:
+    """Return the installed ODF major and minor version, or None if no ODF CSV exists."""
+    from ocs_ci.ocs.ocp import OCP
+    from ocs_ci.ocs.resources.csv import CSV
+
+    cluster_config = cluster_config or config.cluster_ctx
+    namespace = cluster_config.ENV_DATA["cluster_namespace"]
+    kubeconfig = cluster_config.RUN.get("kubeconfig") or ""
+    csv_resource = CSV(namespace=namespace, cluster_kubeconfig=kubeconfig)
+    operator_csvs = {
+        item["metadata"]["name"]: item
+        for item in csv_resource.get(cluster_config=cluster_config)["items"]
+        if item["metadata"]["name"].startswith(f"{defaults.ODF_OPERATOR_NAME}.")
+    }
+    if not operator_csvs:
+        return None
+
+    succeeded_csvs = {
+        name: item
+        for name, item in operator_csvs.items()
+        if item.get("status", {}).get("phase") == constants.STATUS_SUCCEED
+    }
+    if not succeeded_csvs:
+        phases = ", ".join(
+            f"{name}={item.get('status', {}).get('phase') or 'Unknown'}"
+            for name, item in operator_csvs.items()
+        )
+        raise UnexpectedBehaviour(f"No ODF CSV in {namespace} has succeeded: {phases}")
+
+    if len(succeeded_csvs) == 1:
+        csv = next(iter(succeeded_csvs.values()))
+        return get_semantic_version(csv["spec"]["version"], only_major_minor=True)
+
+    subscriptions = OCP(
+        kind=constants.SUBSCRIPTION_WITH_ACM,
+        namespace=namespace,
+        cluster_kubeconfig=kubeconfig,
+    )
+    installed_csvs = {
+        item.get("status", {}).get("installedCSV")
+        for item in subscriptions.get(cluster_config=cluster_config)["items"]
+        if item["spec"]["name"] == defaults.ODF_OPERATOR_NAME
+    }
+    matching_csvs = succeeded_csvs.keys() & installed_csvs
+    if len(matching_csvs) != 1:
+        raise UnexpectedBehaviour(
+            f"Cannot identify the installed ODF CSV in {namespace}. "
+            f"Succeeded CSVs: {', '.join(succeeded_csvs)}"
+        )
+    csv = succeeded_csvs[matching_csvs.pop()]
+    return get_semantic_version(csv["spec"]["version"], only_major_minor=True)
 
 
 def compare_versions(expression):
