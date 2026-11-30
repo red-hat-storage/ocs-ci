@@ -87,6 +87,187 @@ from ocs_ci.helpers import helpers
 
 log = logging.getLogger(__name__)
 
+_PDB_DENIAL = "would violate the pod's disruption budget"
+
+
+def _get_noobaa_db_cluster(storage_api):
+    """Return the internal NooBaa database cluster when the deployment requires one."""
+    if config.COMPONENTS["disable_noobaa"] or config.ENV_DATA.get(
+        "noobaa_external_pgsql"
+    ):
+        return None
+    if storage_api.exec_oc_cmd(
+        "get crd clusters.postgresql.cnpg.noobaa.io --ignore-not-found -o name",
+        out_yaml_format=False,
+    ):
+        db_cluster = storage_api.exec_oc_cmd(
+            f"get {constants.CNPG_CLUSTER_KIND} {constants.NB_DB_CNPG_CLUSTER_NAME} --ignore-not-found -o yaml"
+        )
+        if db_cluster:
+            return db_cluster
+    if is_managed_service_cluster() or is_hci_client_cluster():
+        return None
+    odf_version = version.get_ocs_version_from_csv(only_major_minor=True)
+    if odf_version < version.VERSION_4_19:
+        return None
+    # Early 4.19 builds can still declare the legacy PostgreSQL StatefulSet.
+    if odf_version == version.VERSION_4_19 and storage_api.exec_oc_cmd(
+        f"get statefulset {constants.NOOBAA_DB_STATEFULSET} --ignore-not-found -o name",
+        out_yaml_format=False,
+    ):
+        return None
+    raise UnexpectedDeploymentConfiguration(
+        "Missing the internal NooBaa database cluster"
+    )
+
+
+def _get_ready_noobaa_nodes(component, selector, required, namespace):
+    """Check Ready pod counts for one component and return their node names."""
+    ready_nodes = []
+    for item in get_pods_having_label(selector, namespace=namespace):
+        if item["metadata"].get("deletionTimestamp"):
+            continue
+        if not any(
+            condition["type"] == "Ready" and condition["status"] == "True"
+            for condition in item.get("status", {}).get("conditions", [])
+        ):
+            raise UnexpectedDeploymentConfiguration(
+                f"NooBaa maintenance prerequisite is not Ready: {item['metadata']['name']}"
+            )
+        ready_nodes.append(item["spec"]["nodeName"])
+    if len(ready_nodes) < required:
+        raise UnexpectedDeploymentConfiguration(
+            f"Expected {required} Ready NooBaa {component} pod(s), "
+            f"found {len(ready_nodes)}. Ready pod placement: {ready_nodes}"
+        )
+    return set(ready_nodes)
+
+
+def _select_maintenance_node_pair(typed_nodes, nodes_type, storage_api):
+    """Choose the first pair that leaves each required NooBaa component available."""
+    db_cluster = _get_noobaa_db_cluster(storage_api)
+    ready_nodes_by_component = {}
+    if db_cluster:
+        instances = db_cluster["spec"]["instances"]
+        if instances < 2:
+            raise UnexpectedDeploymentConfiguration(
+                f"NooBaa maintenance requires two DB instances, configured {instances}"
+            )
+        db_selector = f"{constants.NOOBAA_DB_LABEL_419_AND_ABOVE},{constants.CNPG_POD_ROLE_INSTANCE_LABEL}"
+        for component, selector, required in (
+            ("database", db_selector, instances),
+            ("CNPG operator", constants.NOOBAA_CNPG_POD_LABEL, 1),
+        ):
+            ready_nodes_by_component[component] = _get_ready_noobaa_nodes(
+                component, selector, required, storage_api.namespace
+            )
+
+    for node_pair in combinations(typed_nodes, 2):
+        node_names = [node.name for node in node_pair]
+        if all(
+            nodes.difference(node_names) for nodes in ready_nodes_by_component.values()
+        ):
+            return node_pair
+    raise UnexpectedDeploymentConfiguration(
+        f"No pair of {nodes_type} nodes leaves a Ready pod for each NooBaa component "
+        f"outside the drain targets. Candidates: {[node.name for node in typed_nodes]}. "
+        f"Ready pod placement: {ready_nodes_by_component}"
+    )
+
+
+def _get_maintenance_pods(node_pair, namespace):
+    """Find Ceph, etcd guard, and platform pods to check during the drain."""
+    target_names = {node.name for node in node_pair}
+    protected_pods = [
+        item
+        for selector in (constants.MON_APP_LABEL, constants.OSD_APP_LABEL)
+        for item in get_pods_having_label(selector, namespace=namespace)
+        if item["spec"].get("nodeName") in target_names
+    ]
+    control_plane_nodes = {
+        node.name
+        for node in node_pair
+        if {constants.MASTER_LABEL, "node-role.kubernetes.io/control-plane"}
+        & node.data["metadata"]["labels"].keys()
+    }
+    if control_plane_nodes:
+        protected_pods.extend(
+            item
+            for item in get_pods_having_label(label="", namespace="openshift-etcd")
+            if item["metadata"]["name"].startswith("etcd-guard-")
+            and item["spec"].get("nodeName") in control_plane_nodes
+        )
+    platform_nodes = target_names.difference(
+        control_plane_nodes, (item["spec"]["nodeName"] for item in protected_pods)
+    )
+    if platform_nodes:
+        # Dedicated workers can be protected by an OpenShift platform workload.
+        pods_api = ocp.OCP(kind=constants.POD)
+        for name in sorted(platform_nodes):
+            node_pods = pods_api.get(
+                all_namespaces=True, field_selector=f"spec.nodeName={name}"
+            )["items"]
+            protected_pods.extend(
+                item
+                for item in node_pods
+                if item["metadata"]["namespace"].startswith("openshift-")
+                and item["metadata"]["namespace"] != namespace
+            )
+    return protected_pods
+
+
+def _get_pdb_denied_pods(drain_error, protected_pods):
+    """Return metadata for the candidate pods whose eviction the drain reported as blocked."""
+    stderr = (drain_error.stderr or b"").decode(errors="replace")
+    denial_lines = {line for line in stderr.splitlines() if _PDB_DENIAL in line}
+    candidates = []
+    for item in protected_pods:
+        meta = item["metadata"]
+        identity = 'pods/"{}" -n "{}"'.format(meta["name"], meta["namespace"])
+        if any(identity in line for line in denial_lines):
+            candidates.append(meta)
+    assert (
+        candidates
+    ), f"Drain did not report an expected PDB blocking eviction: {stderr[-4000:]}"
+    return candidates
+
+
+def _verify_eviction_still_blocked(candidates, node_names, storage_api):
+    """Confirm a dry-run eviction is still denied for a pod with its original UID."""
+    # Use the eviction API version advertised by the cluster, as oc adm drain does.
+    resources = storage_api.exec_oc_cmd("get --raw /api/v1")["resources"]
+    eviction = next(
+        resource for resource in resources if resource["name"] == "pods/eviction"
+    )
+    for meta in candidates:
+        name = meta["name"]
+        pod_namespace = meta["namespace"]
+        pod_api = ocp.OCP(kind=constants.POD, namespace=pod_namespace)
+        body = {
+            "apiVersion": f"{eviction['group']}/{eviction['version']}",
+            "kind": "Eviction",
+            "metadata": {"name": name, "namespace": pod_namespace},
+        }
+        try:
+            pod_api.exec_oc_cmd(
+                f"create --raw /api/v1/namespaces/{pod_namespace}/pods/{name}/eviction?dryRun=All -f -",
+                input=json.dumps(body).encode(),
+            )
+        except CommandFailed as ex:
+            if "(NotFound)" in str(ex):
+                continue
+            if _PDB_DENIAL not in str(ex):
+                raise
+            # The same UID proves that the denied pod is still on the original target.
+            uid = pod_api.exec_oc_cmd(
+                f"get pod {name} --ignore-not-found -o jsonpath={{.metadata.uid}}",
+                out_yaml_format=False,
+            )
+            if uid == meta["uid"]:
+                log.info("PDB still blocks eviction of %s/%s", pod_namespace, name)
+                return
+    pytest.fail(f"No previously denied pod on {node_names} is still blocked by its PDB")
+
 
 @pytest.fixture(autouse=True)
 def teardown(request):
@@ -362,167 +543,20 @@ class TestNodesMaintenance(ManageTest):
 
         namespace = config.ENV_DATA["cluster_namespace"]
         storage_api = ocp.OCP(namespace=namespace)
-        db_cluster = None
-        if not (
-            config.COMPONENTS["disable_noobaa"]
-            or config.ENV_DATA.get("noobaa_external_pgsql")
-        ):
-            if storage_api.exec_oc_cmd(
-                "get crd clusters.postgresql.cnpg.noobaa.io --ignore-not-found -o name",
-                out_yaml_format=False,
-            ):
-                db_cluster = storage_api.exec_oc_cmd(
-                    f"get {constants.CNPG_CLUSTER_KIND} {constants.NB_DB_CNPG_CLUSTER_NAME} --ignore-not-found -o yaml"
-                )
-            if not db_cluster and not (
-                is_managed_service_cluster() or is_hci_client_cluster()
-            ):
-                odf_version = version.get_ocs_version_from_csv(only_major_minor=True)
-                # Early 4.19 builds can still declare the legacy PostgreSQL StatefulSet.
-                if odf_version >= version.VERSION_4_19 and not (
-                    odf_version == version.VERSION_4_19
-                    and storage_api.exec_oc_cmd(
-                        f"get statefulset {constants.NOOBAA_DB_STATEFULSET} --ignore-not-found -o name",
-                        out_yaml_format=False,
-                    )
-                ):
-                    raise UnexpectedDeploymentConfiguration(
-                        "Missing the internal NooBaa database cluster"
-                    )
-
-        ready_nodes_by_component = {}
-        if db_cluster:
-            instances = db_cluster["spec"]["instances"]
-            if instances < 2:
-                raise UnexpectedDeploymentConfiguration(
-                    f"NooBaa maintenance requires two DB instances, configured {instances}"
-                )
-            db_selector = f"{constants.NOOBAA_DB_LABEL_419_AND_ABOVE},{constants.CNPG_POD_ROLE_INSTANCE_LABEL}"
-            for component, selector, required in (
-                ("database", db_selector, instances),
-                ("CNPG operator", constants.NOOBAA_CNPG_POD_LABEL, 1),
-            ):
-                ready_nodes = []
-                for item in get_pods_having_label(selector, namespace=namespace):
-                    if item["metadata"].get("deletionTimestamp"):
-                        continue
-                    if not any(
-                        condition["type"] == "Ready" and condition["status"] == "True"
-                        for condition in item.get("status", {}).get("conditions", [])
-                    ):
-                        raise UnexpectedDeploymentConfiguration(
-                            f"NooBaa maintenance prerequisite is not Ready: {item['metadata']['name']}"
-                        )
-                    ready_nodes.append(item["spec"]["nodeName"])
-                if len(ready_nodes) < required:
-                    raise UnexpectedDeploymentConfiguration(
-                        f"Expected {required} Ready NooBaa {component} pod(s), "
-                        f"found {len(ready_nodes)}. Ready pod placement: {ready_nodes}"
-                    )
-                ready_nodes_by_component[component] = set(ready_nodes)
-
-        for node_pair in combinations(typed_nodes, 2):
-            typed_node_names = [node.name for node in node_pair]
-            if all(
-                nodes.difference(typed_node_names)
-                for nodes in ready_nodes_by_component.values()
-            ):
-                break
-        else:
-            raise UnexpectedDeploymentConfiguration(
-                f"No pair of {nodes_type} nodes leaves a Ready pod for each NooBaa component "
-                f"outside the drain targets. Candidates: {[node.name for node in typed_nodes]}. "
-                f"Ready pod placement: {ready_nodes_by_component}"
-            )
-        log.info("Selected %s drain targets: %s", nodes_type, typed_node_names)
-
-        protected_pods = [
-            item
-            for selector in (constants.MON_APP_LABEL, constants.OSD_APP_LABEL)
-            for item in get_pods_having_label(selector, namespace=namespace)
-            if item["spec"].get("nodeName") in typed_node_names
-        ]
-        control_plane = any(
-            {constants.MASTER_LABEL, "node-role.kubernetes.io/control-plane"}
-            & node.data["metadata"]["labels"].keys()
-            for node in node_pair
-        )
-        if control_plane:
-            protected_pods.extend(
-                item
-                for item in get_pods_having_label(label="", namespace="openshift-etcd")
-                if item["metadata"]["name"].startswith("etcd-guard-")
-                and item["spec"].get("nodeName") in typed_node_names
-            )
-        elif not protected_pods:
-            # Dedicated workers can be protected by an OpenShift platform workload.
-            pods_api = ocp.OCP(kind=constants.POD)
-            for name in typed_node_names:
-                node_pods = pods_api.get(
-                    all_namespaces=True, field_selector=f"spec.nodeName={name}"
-                )["items"]
-                protected_pods.extend(
-                    item
-                    for item in node_pods
-                    if item["metadata"]["namespace"].startswith("openshift-")
-                    and item["metadata"]["namespace"] != namespace
-                )
+        node_pair = _select_maintenance_node_pair(typed_nodes, nodes_type, storage_api)
+        node_names = [node.name for node in node_pair]
+        log.info("Selected %s drain targets: %s", nodes_type, node_names)
+        protected_pods = _get_maintenance_pods(node_pair, namespace)
 
         drain_error = None
         try:
-            drain_nodes_with_recovery(typed_node_names)
+            drain_nodes_with_recovery(node_names)
         except TimeoutExpired as ex:
             drain_error = ex
 
         assert drain_error is not None, "Draining both nodes unexpectedly succeeded"
-        stderr = (drain_error.stderr or b"").decode(errors="replace")
-        pdb_denial = "would violate the pod's disruption budget"
-        denial_lines = {line for line in stderr.splitlines() if pdb_denial in line}
-        candidates = []
-        for item in protected_pods:
-            meta = item["metadata"]
-            identity = 'pods/"{}" -n "{}"'.format(meta["name"], meta["namespace"])
-            if any(identity in line for line in denial_lines):
-                candidates.append(meta)
-        assert (
-            candidates
-        ), f"Drain did not report an expected PDB blocking eviction: {stderr[-4000:]}"
-
-        # Use the eviction API version advertised by the cluster, as oc adm drain does.
-        resources = storage_api.exec_oc_cmd("get --raw /api/v1")["resources"]
-        eviction = next(
-            resource for resource in resources if resource["name"] == "pods/eviction"
-        )
-        for meta in candidates:
-            name = meta["name"]
-            pod_namespace = meta["namespace"]
-            pod_api = ocp.OCP(kind=constants.POD, namespace=pod_namespace)
-            body = {
-                "apiVersion": f"{eviction['group']}/{eviction['version']}",
-                "kind": "Eviction",
-                "metadata": {"name": name, "namespace": pod_namespace},
-            }
-            try:
-                pod_api.exec_oc_cmd(
-                    f"create --raw /api/v1/namespaces/{pod_namespace}/pods/{name}/eviction?dryRun=All -f -",
-                    input=json.dumps(body).encode(),
-                )
-            except CommandFailed as ex:
-                if "(NotFound)" in str(ex):
-                    continue
-                if pdb_denial not in str(ex):
-                    raise
-                # The same UID proves that the denied pod is still on the original target.
-                uid = pod_api.exec_oc_cmd(
-                    f"get pod {name} --ignore-not-found -o jsonpath={{.metadata.uid}}",
-                    out_yaml_format=False,
-                )
-                if uid == meta["uid"]:
-                    log.info("PDB still blocks eviction of %s/%s", pod_namespace, name)
-                    return
-        pytest.fail(
-            f"No previously denied pod on {typed_node_names} is still blocked by its PDB"
-        )
+        candidates = _get_pdb_denied_pods(drain_error, protected_pods)
+        _verify_eviction_still_blocked(candidates, node_names, storage_api)
 
     @tier2
     @pytest.mark.polarion_id("OCS-1274")
