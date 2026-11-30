@@ -4296,3 +4296,42 @@ def restore_archived_object(
         if 'ongoing-request="false"' in restore_header:
             logger.info(f"Restore of '{object_key}' completed: {restore_header!r}")
             return restore_header
+
+
+def wait_for_mcg_bucket_reclaim(mcg_obj, bucketname, timeout=300, interval=10):
+    """
+    Wait until an MCG bucket reports zero objects via the management API.
+
+    ``num_objects`` counts objects that are deleted but not yet reclaimed, so it
+    reaches zero only once NooBaa has finished reclaiming every object in the
+    bucket.
+
+    Args:
+        mcg_obj (MCG): An MCG object with management API (RPC) access
+        bucketname (str): Name of the bucket to wait on
+        timeout (int): Maximum time to wait, in seconds
+        interval (int): Polling interval, in seconds
+
+    Raises:
+        TimeoutExpiredError: If the bucket is not fully reclaimed within timeout
+
+    """
+
+    def _num_objects():
+        try:
+            resp = mcg_obj.send_rpc_query(
+                "bucket_api", "read_bucket", params={"name": bucketname}
+            )
+        except CommandFailed as ex:
+            # A fully reclaimed bucket is removed and read_bucket reports it gone
+            if "NO_SUCH_BUCKET" in str(ex) or "No such bucket" in str(ex):
+                return 0
+            raise
+        return resp.json()["reply"]["num_objects"]["value"]
+
+    logger.info(f"Waiting for bucket '{bucketname}' objects to be reclaimed")
+    for num_objects in TimeoutSampler(timeout, interval, _num_objects):
+        logger.info(f"Bucket '{bucketname}' num_objects={num_objects}")
+        if num_objects == 0:
+            logger.info(f"Bucket '{bucketname}' objects fully reclaimed")
+            return

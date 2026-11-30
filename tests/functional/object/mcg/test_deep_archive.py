@@ -21,6 +21,7 @@ from ocs_ci.ocs.bucket_utils import (
     s3_head_object,
     s3_delete_object,
     s3_list_objects_v2,
+    wait_for_mcg_bucket_reclaim,
 )
 from ocs_ci.ocs.resources.mcg_params import NSFS
 from ocs_ci.ocs.resources.objectbucket import OBC
@@ -75,9 +76,14 @@ class TestDeepArchive(MCGTest):
         )
 
     @pytest.fixture()
-    def archive_bucket(self, nsfs_bucket_factory, bucket_factory):
+    def archive_bucket(
+        self, request, mcg_obj_session, nsfs_bucket_factory, bucket_factory
+    ):
         """
         Create an archive OBC backed by an NSFS archive target.
+
+        A finalizer drains the bucket and waits for reclaim before the backing
+        account and archive NamespaceStore are torn down.
 
         Returns:
             tuple: (OBC, NSFS) - the archive bucket and its NSFS backend
@@ -103,8 +109,25 @@ class TestDeepArchive(MCGTest):
             },
         )[0]
         logger.info(f"Archive OBC bound: {bucket.name}")
+        obc = OBC(bucket.name)
 
-        return OBC(bucket.name), nsfs_obj
+        def _drain_and_reclaim_before_account_teardown():
+            """
+            Drain the bucket and wait for reclaim before the account and
+            NamespaceStore finalizers run.
+
+            Deep-archive copies are reclaimed asynchronously using the archive
+            account's credentials; if the account is deleted first the reclaim
+            fails forever (InvalidAccessKeyId) and the bucket is stuck
+            'deleting'. The empty bucket is deleted later by bucket_factory.
+            """
+            for obj in s3_list_objects_v2(obc, obc.bucket_name).get("Contents", []):
+                s3_delete_object(obc, obc.bucket_name, obj["Key"])
+            wait_for_mcg_bucket_reclaim(mcg_obj_session, obc.bucket_name)
+
+        request.addfinalizer(_drain_and_reclaim_before_account_teardown)
+
+        return obc, nsfs_obj
 
     @tier1
     @pytest.mark.polarion_id("OCS-8226")
