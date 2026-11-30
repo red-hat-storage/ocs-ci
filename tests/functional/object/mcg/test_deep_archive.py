@@ -51,6 +51,10 @@ class TestDeepArchive(MCGTest):
         NSFS_GLACIER_ENABLED - enables Glacier storage class in RestoreWorker
         ARCHIVE_TARGET_BUCKET_CHECK_ENABLED - bypasses IBM Deep Archive validation on the archive NSS
         RESTORE_WORKER_EMPTY_DELAY - reduces the RestoreWorker polling interval from 15min to 30s
+            (used once archive buckets exist but no restore is ongoing)
+        RESTORE_WORKER_INACTIVE_DELAY - reduces the RestoreWorker idle interval from 1h to 30s
+            (used while no archive-policy bucket exists yet; without this the worker can stay
+            asleep for up to an hour and the first restore never completes in time)
 
         On endpoint:
         NSFS_GLACIER_ENABLED - enables Glacier storage class for S3 data path (PutObject, RestoreObject)
@@ -61,6 +65,7 @@ class TestDeepArchive(MCGTest):
                 (constants.NSFS_GLACIER_ENABLED, "true"),
                 (constants.ARCHIVE_TARGET_BUCKET_CHECK_ENABLED, "false"),
                 (constants.RESTORE_WORKER_EMPTY_DELAY, 30 * 1000),
+                (constants.RESTORE_WORKER_INACTIVE_DELAY, 30 * 1000),
             ]
         )
         add_env_vars_to_noobaa_endpoint_class(
