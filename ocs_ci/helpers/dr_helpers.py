@@ -5255,11 +5255,23 @@ def generate_and_apply_ols_recipe(workload, ols_client):
         f"Generate the complete Recipe."
     )
 
-    result = ols_client.query(prompt)
-    response_text = result.get("response", "")
-    logger.info(f"OLS response:\n{response_text}")
-
-    recipe = extract_yaml_from_ols_response(response_text)
+    # The LLM occasionally answers with prose / tool-call chatter instead of a
+    # YAML block.  Re-query a few times before declaring the response invalid.
+    max_yaml_attempts = 3
+    recipe = None
+    for attempt in range(1, max_yaml_attempts + 1):
+        result = ols_client.query(prompt)
+        response_text = result.get("response", "")
+        logger.info(
+            f"OLS response (attempt {attempt}/{max_yaml_attempts}):\n{response_text}"
+        )
+        recipe = extract_yaml_from_ols_response(response_text)
+        if recipe is not None:
+            break
+        logger.warning(
+            f"OLS response did not contain valid YAML "
+            f"(attempt {attempt}/{max_yaml_attempts})"
+        )
     assert_recipe_structure(recipe)
 
     spec = recipe["spec"]
