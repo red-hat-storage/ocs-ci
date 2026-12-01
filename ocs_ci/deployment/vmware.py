@@ -2591,7 +2591,7 @@ def modify_haproxyservice():
     ):
         replace_content_in_file(
             constants.TERRAFORM_HAPROXY_SERVICE,
-            "quay.io/openshift/origin-haproxy-router",
+            constants.HAPROXY_ROUTER_IMAGE,
             config.DEPLOYMENT["haproxy_router_image"],
         )
         replace_content_in_file(
@@ -2603,6 +2603,26 @@ def modify_haproxyservice():
                 f"{config.DEPLOYMENT['mirror_registry_password']}"
             ),
         )
+    elif not config.DEPLOYMENT.get("disconnected"):
+        # The terraform template references the haproxy router image without a
+        # tag, which resolves to ':latest'. That floating tag is rebuilt
+        # upstream and has shipped without the haproxy binary at
+        # /usr/sbin/haproxy, which makes haproxy.service fail with exit code
+        # 127 on the load balancer VM. With no load balancer, the control plane
+        # nodes cannot fetch their ignition config from api-int:22623 and
+        # bootstrap never completes. Pin the image to the OCP release tag.
+        tagged_image = f"{constants.HAPROXY_ROUTER_IMAGE}:{get_ocp_version()}"
+        with open(constants.TERRAFORM_HAPROXY_SERVICE) as fd:
+            haproxy_service_content = fd.read()
+        if tagged_image in haproxy_service_content:
+            logger.info(f"haproxy router image is already pinned to {tagged_image}")
+        else:
+            logger.info(f"Pinning haproxy router image to {tagged_image}")
+            replace_content_in_file(
+                constants.TERRAFORM_HAPROXY_SERVICE,
+                constants.HAPROXY_ROUTER_IMAGE,
+                tagged_image,
+            )
 
 
 def assign_ips(num_of_vips=None, hosts=None):
