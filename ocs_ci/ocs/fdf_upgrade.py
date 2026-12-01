@@ -264,19 +264,14 @@ class FDFUpgrade(BaseUpgrade):
         parsed_versions = self.get_parsed_versions()
         self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
 
-    def verify_required_csvs(self):
+    def verify_fusion_access_csvs(self):
         """
-        Verify required CSVs after upgrade.
+        Verify required CSVs for Fusion Access clusters after upgrade.
 
-        On Fusion Access clusters, Ceph operators (rook-ceph-operator,
-        cephcsi-operator) are excluded because those clusters have no
-        CephCluster. Standard FDF deployments verify the full required
-        CSV list from the base implementation.
+        Excludes Ceph-related operators (e.g. cephcsi-operator) because
+        Fusion Access clusters have no CephCluster.
 
         """
-        if not config.DEPLOYMENT.get("fusion_access"):
-            return super().verify_required_csvs()
-
         skip_operators = {
             defaults.CEPHCSI_OPERATOR,
         }
@@ -301,6 +296,19 @@ class FDFUpgrade(BaseUpgrade):
             csv_name = package_manifest.get_current_csv(channel=channel)
             csv = CSV(resource_name=csv_name, namespace=self.namespace)
             csv.wait_for_phase("Succeeded", timeout=720)
+
+    def verify_required_csvs(self):
+        """
+        Verify required CSVs after upgrade.
+
+        Dispatches to Fusion Access-specific verification when
+        ``DEPLOYMENT.fusion_access`` is set; otherwise uses the base
+        implementation for standard FDF deployments.
+
+        """
+        if config.DEPLOYMENT.get("fusion_access"):
+            return self.verify_fusion_access_csvs()
+        return super().verify_required_csvs()
 
     def run_upgrade(self):
         """
