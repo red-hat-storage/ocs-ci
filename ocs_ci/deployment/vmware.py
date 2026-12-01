@@ -3287,6 +3287,7 @@ def modify_haproxyservice():
                 f'Environment="http_proxy={http_proxy}"\n'
                 f'Environment="https_proxy={https_proxy}"'
             ),
+            fail_if_not_found=True,
         )
 
     if config.DEPLOYMENT.get("disconnected"):
@@ -3319,6 +3320,7 @@ def modify_haproxyservice():
             constants.TERRAFORM_HAPROXY_SERVICE,
             haproxy_image,
             mirrored_haproxy_image,
+            fail_if_not_found=True,
         )
         replace_content_in_file(
             constants.TERRAFORM_HAPROXY_SERVICE,
@@ -3328,6 +3330,7 @@ def modify_haproxyservice():
                 f"--creds {config.DEPLOYMENT['mirror_registry_user']}:"
                 f"{config.DEPLOYMENT['mirror_registry_password']}"
             ),
+            fail_if_not_found=True,
         )
 
 
