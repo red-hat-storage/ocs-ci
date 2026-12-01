@@ -8284,7 +8284,14 @@ def create_workload_factory():
     def _teardown():
         if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
             for instance in instances:
-                instance.gather_application_odf_cli()
+                try:
+                    instance.gather_application_odf_cli()
+                except Exception as gather_ex:
+                    log.warning(
+                        "ODF CLI gather failed for a workload instance; "
+                        "continuing with teardown so delete_workload still runs. "
+                        f"Error: {gather_ex}"
+                    )
         failed_to_delete = []
         for instance in instances:
             try:
@@ -8570,7 +8577,14 @@ def cnv_dr_workload(request):
     def teardown():
         if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
             for instance in instances:
-                instance.gather_application_odf_cli()
+                try:
+                    instance.gather_application_odf_cli()
+                except Exception as gather_ex:
+                    log.warning(
+                        "ODF CLI gather failed for a workload instance; "
+                        "continuing with teardown so delete_workload still runs. "
+                        f"Error: {gather_ex}"
+                    )
         for instance in instances:
             try:
                 instance.delete_workload()
@@ -8785,7 +8799,14 @@ def discovered_apps_dr_workload(request):
                 if drpc_name in gathered_drpcs:
                     continue
                 gathered_drpcs.add(drpc_name)
-                instance.gather_application_odf_cli()
+                try:
+                    instance.gather_application_odf_cli()
+                except Exception as gather_ex:
+                    log.warning(
+                        "ODF CLI gather failed for a workload instance; "
+                        "continuing with teardown so delete_workload still runs. "
+                        f"Error: {gather_ex}"
+                    )
         for index, instance in enumerate(instances):
             try:
                 log.info(instance.__dict__)
@@ -8911,7 +8932,14 @@ def discovered_apps_dr_workload_cnv(request):
                 if drpc_name in gathered_drpcs:
                     continue
                 gathered_drpcs.add(drpc_name)
-                instance.gather_application_odf_cli()
+                try:
+                    instance.gather_application_odf_cli()
+                except Exception as gather_ex:
+                    log.warning(
+                        "ODF CLI gather failed for a workload instance; "
+                        "continuing with teardown so delete_workload still runs. "
+                        f"Error: {gather_ex}"
+                    )
         if "shared" in request.node.nodeid:
             instances[0].delete_workload(skip_resource_deletion_verification=True)
             instances[1].delete_workload(shared_drpc_protection=True)

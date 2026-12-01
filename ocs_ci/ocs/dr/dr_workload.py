@@ -81,6 +81,9 @@ class DRWorkload(object):
     def delete_workload(self):
         raise NotImplementedError("Method not implemented")
 
+    def gather_application_odf_cli(self):
+        raise NotImplementedError("Method not implemented")
+
 
 class BusyBox(DRWorkload):
     """
@@ -767,7 +770,11 @@ class BusyBox(DRWorkload):
 
         """
         dr_helpers.validate_application_odf_cli(
-            drpc_name=f"{self.sub_placement_name}-drpc",
+            drpc_name=(
+                f"{self.sub_placement_name}-drpc"
+                if self.is_placement
+                else templating.load_yaml(self.drpc_yaml_file)["metadata"]["name"]
+            ),
             namespace=self.workload_namespace,
             action="gather",
             dr_action="app-gather",
