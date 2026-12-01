@@ -336,6 +336,12 @@ higher priority).
 * `submariner_release_type` - Released OR Unreleased submariner build
 * `enable_globalnet` - enable or disable globalnet for submariner, default: true
 * `submariner_unreleased_channel` - submariner channel for unreleased downstream build
+* `run_ramenctl_e2e` - Run ramendr e2e tests using ramenctl tool after RDR deployment.
+    Set to true to automatically execute ramenctl e2e tests after DR policy deployment.
+    Test results are saved to a temporary directory and logged. E2E test failures do not fail the
+    deployment - they only log errors for investigation.
+* `ramenctl_dr_policy_interval` - Scheduling interval (in minutes) for the dedicated DRPolicy
+    created for the ramenctl e2e run (Default: 1). Only used when `run_ramenctl_e2e` is true.
 * `enable_hw_virtualization` - enable hardware virtualization for vSphere platform.
 * `performance_profile` - performance profile to be used (balanced, lean, performance).
 * `noobaa_external_pgsql` - Set to True if external PgSQL server for noobaa should be used.
@@ -479,10 +485,6 @@ example: <brew_registry_url>/rh-osbs/iib:565330
 * `custom_ramen_image` - Replace the downstream Ramen image for DR testing.
     Set to true to use the default upstream image (quay.io/ramendr/ramen-operator:canary),
     or set to a specific image URL to use that instead.
-* `run_ramenctl_e2e` - Run ramendr e2e tests using ramenctl tool after RDR deployment.
-    Set to true to automatically execute ramenctl e2e tests after DR policy deployment.
-    Test results are saved to a temporary directory and logged. E2E test failures do not fail the
-    deployment - they only log errors for investigation.
 
 #### AUTH
 
