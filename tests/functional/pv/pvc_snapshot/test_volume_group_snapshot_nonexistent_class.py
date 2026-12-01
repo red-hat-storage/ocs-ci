@@ -6,7 +6,7 @@ import yaml
 from ocs_ci.ocs import constants, ocp
 from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.exceptions import TimeoutExpiredError
-from ocs_ci.framework.pytest_customization.marks import green_squad
+from ocs_ci.framework.pytest_customization.marks import green_squad, polarion_id
 from ocs_ci.framework.testlib import (
     skipif_ocs_version,
     skipif_ocp_version,
@@ -31,8 +31,9 @@ NOT_READY_TIMEOUT = 60
 
 @green_squad
 @tier3
-@skipif_ocs_version("<5.0")
-@skipif_ocp_version("<5.0")
+@skipif_ocs_version("<4.23")
+@skipif_ocp_version("<4.23")
+@polarion_id("OCS-XXXX")
 class TestVolumeGroupSnapshotNonexistentClass(ManageTest):
     """
     Negative test to verify VolumeGroupSnapshot behavior when it references a
