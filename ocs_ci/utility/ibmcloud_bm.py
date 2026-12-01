@@ -12,7 +12,7 @@ import requests
 
 from ocs_ci.framework import config
 from ocs_ci.ocs.exceptions import CommandFailed, ResourceNotFoundError
-from ocs_ci.utility.utils import exec_cmd, run_cmd  # IgnoreDeprecation
+from ocs_ci.utility.utils import exec_cmd, mask_secrets, run_cmd  # IgnoreDeprecation
 from ocs_ci.utility.retry import retry
 
 
@@ -47,7 +47,13 @@ class IBMCloudBM(object):
         """
         login_cmd = f"ibmcloud login --apikey {self.api_key} -c {self.account_id} -r {self.region}"
         logger.info("Logging to IBM cloud")
-        run_cmd(login_cmd, secrets=[self.api_key])
+        try:
+            run_cmd(login_cmd, secrets=[self.api_key])  # IgnoreDeprecation
+        finally:
+            # Scrub the plaintext API key from this frame's locals so a
+            # failure traceback (e.g. pytest --showlocals) can never expose
+            # it, even though it is already masked in the log messages above.
+            login_cmd = mask_secrets(login_cmd, [self.api_key])
         logger.info("Successfully logged in to IBM cloud")
 
     @retry(
