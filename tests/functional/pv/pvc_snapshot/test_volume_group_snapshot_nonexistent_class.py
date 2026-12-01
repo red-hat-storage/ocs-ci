@@ -33,7 +33,7 @@ NOT_READY_TIMEOUT = 60
 @tier3
 @skipif_ocs_version("<4.23")
 @skipif_ocp_version("<4.23")
-@polarion_id("OCS-XXXX")
+@polarion_id("OCS-8466")
 class TestVolumeGroupSnapshotNonexistentClass(ManageTest):
     """
     Negative test to verify VolumeGroupSnapshot behavior when it references a
