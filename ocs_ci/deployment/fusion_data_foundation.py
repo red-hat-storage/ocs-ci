@@ -373,13 +373,17 @@ class FusionDataFoundationDeployment:
         self.get_installed_version()
         logger.info("FDF successfully installed")
 
-    def ensure_install_plan_approval(self):
+    def ensure_install_plan_approval(self, timeout=300):
         """
         Wait for install plan and approve once available.
+
+        Args:
+            timeout (int): Timeout in seconds to wait for the install plan.
+
         """
         try:
             wait_for_install_plan_and_approve(
-                constants.OPENSHIFT_STORAGE_NAMESPACE, 5 * 60
+                constants.OPENSHIFT_STORAGE_NAMESPACE, timeout
             )
         except TimeoutExpiredError:
             logger.warning(
