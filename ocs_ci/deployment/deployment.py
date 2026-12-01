@@ -5716,7 +5716,7 @@ class RDRMultiClusterDROperatorsDeploy(MultiClusterDROperatorsDeploy):
             validate_storage_cluster_peer_state()
             verify_volsync()
 
-        if odf_running_version >= version.VERSION_5_0:
+        if odf_running_version >= version.VERSION_4_23:
             logger.info(
                 "Validating VolumeGroupSnapshotClass apiVersion on managed clusters"
             )
