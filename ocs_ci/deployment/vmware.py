@@ -67,6 +67,7 @@ from ocs_ci.utility.utils import (
     clone_repo,
     convert_yaml2tfvars,
     create_directory_path,
+    mirror_image,
     read_file_as_str,
     replace_content_in_file,
     run_cmd,
@@ -2588,13 +2589,36 @@ def modify_haproxyservice():
             ),
         )
 
-    if config.DEPLOYMENT.get("disconnected") and config.DEPLOYMENT.get(
-        "haproxy_router_image"
-    ):
+    if config.DEPLOYMENT.get("disconnected"):
+        haproxy_service_content = read_file_as_str(constants.TERRAFORM_HAPROXY_SERVICE)
+        if constants.HAPROXY_LB_IMAGE in haproxy_service_content:
+            # OCP >= 4.18: standalone image, not part of the release payload,
+            # has to be mirrored separately
+            haproxy_image = constants.HAPROXY_LB_IMAGE
+            mirrored_haproxy_image = mirror_image(haproxy_image)
+        elif constants.HAPROXY_LB_IMAGE_LEGACY in haproxy_service_content:
+            # OCP <= 4.17: part of the release payload, already mirrored by
+            # mirror_ocp_release_images()
+            haproxy_image = constants.HAPROXY_LB_IMAGE_LEGACY
+            mirrored_haproxy_image = config.DEPLOYMENT.get("haproxy_router_image")
+        else:
+            raise UnexpectedDeploymentConfiguration(
+                f"Unable to find a known haproxy image reference "
+                f"('{constants.HAPROXY_LB_IMAGE_LEGACY}' or "
+                f"'{constants.HAPROXY_LB_IMAGE}') in "
+                f"{constants.TERRAFORM_HAPROXY_SERVICE}. The openshift-installer "
+                f"haproxy.service template has likely changed again - update "
+                f"modify_haproxyservice() to handle the new image reference."
+            )
+        if not mirrored_haproxy_image:
+            raise UnexpectedDeploymentConfiguration(
+                f"Disconnected deployment requires a mirrored haproxy image "
+                f"for '{haproxy_image}', but none is available."
+            )
         replace_content_in_file(
             constants.TERRAFORM_HAPROXY_SERVICE,
-            "quay.io/openshift/origin-haproxy-router",
-            config.DEPLOYMENT["haproxy_router_image"],
+            haproxy_image,
+            mirrored_haproxy_image,
         )
         replace_content_in_file(
             constants.TERRAFORM_HAPROXY_SERVICE,
