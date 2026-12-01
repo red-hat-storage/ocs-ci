@@ -28,11 +28,7 @@ from ocs_ci.ocs.acm.acm_constants import (
 )
 from ocs_ci.ocs.ocp import OCP, get_ocp_url
 from ocs_ci.framework import config
-from ocs_ci.ocs.resources.pod import (
-    get_all_pods,
-    wait_for_pods_to_be_running,
-    wait_for_pods_by_label_count,
-)
+from ocs_ci.ocs.resources.pod import wait_for_pods_by_label_count
 from ocs_ci.ocs.ui.helpers_ui import format_locator
 from ocs_ci.ocs.utils import (
     get_non_acm_cluster_config,
@@ -1224,37 +1220,38 @@ def _finalize_cluster_import(cluster_name):
     log.info("Waiting for addon pods to be in running state")
     config.switch_to_cluster_by_name(cluster_name)
 
-    # Bound the whole addon readiness check (pods appearing + Running) to 300s
-    addon_timeout = 300
-    start_time = time.time()
+    def _addon_pods_ready():
+        # Evaluate a single observation: ready only if at least one pod is Running
+        # and every non-Completed (Succeeded) pod is Running.
+        try:
+            items = (
+                OCP(kind=constants.POD, namespace=constants.ACM_ADDONS_NAMESPACE)
+                .get()
+                .get("items", [])
+            )
+        except CommandFailed as ex:
+            log.warning(f"Failed to list addon pods: {ex}")
+            return False
+        phases = [
+            item.get("status", {}).get("phase")
+            for item in items
+            if item.get("status", {}).get("phase") != "Succeeded"
+        ]
+        return bool(phases) and all(phase == "Running" for phase in phases)
+
     try:
-        for pods in TimeoutSampler(
-            timeout=addon_timeout,
-            sleep=15,
-            func=get_all_pods,
-            namespace=constants.ACM_ADDONS_NAMESPACE,
-        ):
-            if pods:
-                break
-    except TimeoutExpiredError as ex:
-        raise ACMClusterImportException(
-            f"No pods found in namespace '{constants.ACM_ADDONS_NAMESPACE}' of cluster "
-            f"'{cluster_name}' after {addon_timeout} seconds"
-        ) from ex
+        try:
+            for ready in TimeoutSampler(timeout=300, sleep=15, func=_addon_pods_ready):
+                if ready:
+                    break
+        except TimeoutExpiredError as ex:
+            raise ACMClusterImportException(
+                f"Addon pods in namespace '{constants.ACM_ADDONS_NAMESPACE}' of cluster "
+                f"'{cluster_name}' did not reach Running state within 300 seconds"
+            ) from ex
+    finally:
+        config.switch_acm_ctx()
 
-    remaining = max(int(addon_timeout - (time.time() - start_time)), 15)
-    if not wait_for_pods_to_be_running(
-        namespace=constants.ACM_ADDONS_NAMESPACE,
-        timeout=remaining,
-        sleep=15,
-        skip_for_status=[constants.STATUS_COMPLETED],
-    ):
-        raise ACMClusterImportException(
-            f"Addon pods in namespace '{constants.ACM_ADDONS_NAMESPACE}' of cluster "
-            f"'{cluster_name}' did not reach Running state"
-        )
-
-    config.switch_acm_ctx()
     ocp_obj.wait_for_resource(
         timeout=1200,
         condition="true",

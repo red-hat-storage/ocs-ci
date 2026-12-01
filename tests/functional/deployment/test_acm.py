@@ -1,4 +1,8 @@
 from ocs_ci.ocs import constants
+from ocs_ci.deployment.helpers.hypershift_base import (
+    is_hosted_cluster,
+    wait_for_hosted_cluster_available,
+)
 from ocs_ci.ocs.acm.acm import import_clusters_with_acm
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.framework.pytest_customization.marks import purple_squad, polarion_id
@@ -50,6 +54,14 @@ def test_acm_import():
         index = cluster.MULTICLUSTER["multicluster_index"]
         cluster_name = cluster.MULTICLUSTER.get("name", f"Cluster-{index}")
         with config.RunWithConfigContext(index):
+            hosted_name = cluster.ENV_DATA["cluster_name"]
+            if is_hosted_cluster(hosted_name):
+                # Hosted clusters have no MachineConfigPool; check HostedCluster availability
+                logger.info(
+                    f"[{cluster_name}] Hosted cluster, waiting for HostedCluster to be available"
+                )
+                wait_for_hosted_cluster_available(hosted_name)
+                return
             logger.info(f"[{cluster_name}] Waiting for MachineConfigPool to be updated")
             wait_for_machineconfigpool_status(node_type="all")
 
