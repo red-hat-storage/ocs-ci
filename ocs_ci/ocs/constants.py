@@ -2298,6 +2298,16 @@ VM_DEFAULT_NETWORK = "VM Network"
 # terraform haproxy service
 TERRAFORM_HAPROXY_SERVICE = os.path.join(VSPHERE_DIR, "lb/haproxy.service")
 
+# haproxy image used by the openshift-installer for the vSphere UPI load
+# balancer unit (upi/vsphere/lb/haproxy.service). Used up to OCP 4.17, it is
+# part of the OCP release payload (mirrored together with other release
+# images via `oc adm release mirror`).
+HAPROXY_LB_IMAGE_LEGACY = "quay.io/openshift/origin-haproxy-router"
+# Used from OCP 4.18 onwards (backported across all active release branches
+# around 2026-11-17). It is a standalone image, not part of the OCP release
+# payload, so for disconnected deployments it has to be mirrored separately.
+HAPROXY_LB_IMAGE = "registry.access.redhat.com/hi/haproxy:latest"
+
 # vSphere IPI related constants
 NUM_OF_VIPS = 2
 
