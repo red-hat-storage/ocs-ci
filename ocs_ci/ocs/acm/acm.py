@@ -29,6 +29,7 @@ from ocs_ci.ocs.acm.acm_constants import (
 from ocs_ci.ocs.ocp import OCP, get_ocp_url
 from ocs_ci.framework import config
 from ocs_ci.ocs.resources.pod import (
+    get_all_pods,
     wait_for_pods_to_be_running,
     wait_for_pods_by_label_count,
 )
@@ -58,6 +59,7 @@ from ocs_ci.utility.version import compare_versions
 from ocs_ci.utility import version
 from ocs_ci.ocs.exceptions import (
     ACMClusterImportException,
+    TimeoutExpiredError,
     UnexpectedDeploymentConfiguration,
     ResourceNotFoundError,
     CommandFailed,
@@ -1222,12 +1224,35 @@ def _finalize_cluster_import(cluster_name):
     log.info("Waiting for addon pods to be in running state")
     config.switch_to_cluster_by_name(cluster_name)
 
-    wait_for_pods_to_be_running(
+    # Bound the whole addon readiness check (pods appearing + Running) to 300s
+    addon_timeout = 300
+    start_time = time.time()
+    try:
+        for pods in TimeoutSampler(
+            timeout=addon_timeout,
+            sleep=15,
+            func=get_all_pods,
+            namespace=constants.ACM_ADDONS_NAMESPACE,
+        ):
+            if pods:
+                break
+    except TimeoutExpiredError as ex:
+        raise ACMClusterImportException(
+            f"No pods found in namespace '{constants.ACM_ADDONS_NAMESPACE}' of cluster "
+            f"'{cluster_name}' after {addon_timeout} seconds"
+        ) from ex
+
+    remaining = max(int(addon_timeout - (time.time() - start_time)), 15)
+    if not wait_for_pods_to_be_running(
         namespace=constants.ACM_ADDONS_NAMESPACE,
-        timeout=300,
+        timeout=remaining,
         sleep=15,
         skip_for_status=[constants.STATUS_COMPLETED],
-    )
+    ):
+        raise ACMClusterImportException(
+            f"Addon pods in namespace '{constants.ACM_ADDONS_NAMESPACE}' of cluster "
+            f"'{cluster_name}' did not reach Running state"
+        )
 
     config.switch_acm_ctx()
     ocp_obj.wait_for_resource(

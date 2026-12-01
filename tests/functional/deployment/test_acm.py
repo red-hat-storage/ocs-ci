@@ -1,7 +1,7 @@
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.acm.acm import import_clusters_with_acm
 from ocs_ci.ocs.ocp import OCP
-from ocs_ci.framework.pytest_customization.marks import purple_squad
+from ocs_ci.framework.pytest_customization.marks import purple_squad, polarion_id
 from ocs_ci.framework.testlib import acm_import
 from ocs_ci.framework import config
 import logging
@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 @purple_squad
 @acm_import
+@polarion_id("OCS-0000")  # TODO: replace with the real Polarion ID
 def test_acm_import():
     def apply_idms(cluster):
         """Apply acm-idms to the cluster if not already present.
@@ -80,5 +81,6 @@ def test_acm_import():
                 logger.error(
                     f"Error waiting for MCP on cluster index {cluster.MULTICLUSTER['multicluster_index']}: {e}"
                 )
+                raise
     with config.RunWithAcmConfigContext():
         import_clusters_with_acm()
