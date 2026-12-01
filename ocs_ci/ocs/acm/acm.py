@@ -1199,6 +1199,19 @@ def _import_single_cluster_cli(cluster_name, kubeconfig, klusterletconfig_name=N
             log.info(f"Cluster '{cluster_name}' is Joined and Available")
             break
 
+    _finalize_cluster_import(cluster_name)
+
+
+def _finalize_cluster_import(cluster_name):
+    """
+    Create the KlusterletAddonConfig (idempotent) and wait for the addon pods
+    and HUB ACCEPTED readiness of an imported cluster.
+
+    Args:
+        cluster_name (str): Name of the imported cluster
+
+    """
+    ocp_obj = OCP(kind=constants.ACM_MANAGEDCLUSTER)
     log.info("Creating klusterlet addon configuration")
     klusterlet_config = templating.load_yaml(constants.ACM_HUB_KLUSTERLET_YAML)
     klusterlet_config["metadata"]["name"] = cluster_name
@@ -1303,11 +1316,13 @@ def import_clusters_via_cli(clusters):
     for cluster in clusters:
         cluster_name, kubeconfig = cluster[0], cluster[1]
 
-        # Check if cluster is already imported
+        # Skip only the import steps if already imported; still complete remaining setup
         if is_cluster_already_imported(cluster_name):
             log.info(
-                f"ManagedCluster '{cluster_name}' is already imported and available, skipping import"
+                f"ManagedCluster '{cluster_name}' is already imported and available, "
+                f"skipping import steps"
             )
+            _finalize_cluster_import(cluster_name)
             continue
 
         log.info(f"Attempting to import cluster '{cluster_name}'")
@@ -1455,6 +1470,7 @@ def import_clusters_with_acm():
                 log.info(
                     f"ManagedCluster '{cluster_name}' is already imported and available, skipping UI import"
                 )
+                _finalize_cluster_import(cluster_name)
             else:
                 acm_nav.import_cluster(
                     cluster_name=cluster_name,
