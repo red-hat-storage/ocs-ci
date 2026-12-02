@@ -195,6 +195,21 @@ class TestFailoverAndRelocate:
             )
         logger.info("Verified lastGroupSyncTime before failover.")
 
+        # For RBD Consistency Group (CG) workloads on ODF 5.0+, validate that the
+        # VolumeGroupReplicationContent on the current primary cluster has the expected
+        # number of destinationVolumeHandle entries (one per PVC) before failover.
+        if (
+            pvc_interface == constants.CEPHBLOCKPOOL
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_5_0
+            and dr_helpers.is_cg_enabled()
+        ):
+            config.switch_to_cluster_by_name(primary_cluster_name)
+            for wl in workloads:
+                dr_helpers.validate_vgrc_destination_volume_handle(
+                    namespace=wl.workload_namespace,
+                    pvc_count=wl.workload_pvc_count,
+                )
+
         if via_ui:
             logger.info("Start the process of Failover from ACM UI")
             config.switch_acm_ctx()
