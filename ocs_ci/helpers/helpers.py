@@ -3513,8 +3513,17 @@ def wait_for_pv_delete(pv_objs, timeout=180):
 
     """
     for pv_obj in pv_objs:
+        # The cached data of a PV that is already gone has no spec, so there is
+        # no reclaim policy to act on. wait_for_delete below still runs and
+        # returns immediately for a PV that no longer exists.
+        pv_spec = (pv_obj.data or {}).get("spec") or {}
+        if not pv_spec:
+            logger.debug(
+                f"PV {pv_obj.name} has no spec in its cached data. Skipping "
+                f"reclaim policy handling and waiting for its deletion only."
+            )
         if (
-            pv_obj.data.get("spec").get("persistentVolumeReclaimPolicy")
+            pv_spec.get("persistentVolumeReclaimPolicy")
             == constants.RECLAIM_POLICY_RETAIN
         ):
             wait_for_resource_state(pv_obj, constants.STATUS_RELEASED)
