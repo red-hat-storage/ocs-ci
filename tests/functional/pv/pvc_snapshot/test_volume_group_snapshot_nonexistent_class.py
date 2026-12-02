@@ -15,6 +15,7 @@ from ocs_ci.framework.testlib import (
 )
 from ocs_ci.helpers import helpers
 from ocs_ci.utility import templating
+from ocs_ci.utility.utils import TimeoutSampler
 
 log = logging.getLogger(__name__)
 
@@ -159,6 +160,36 @@ class TestVolumeGroupSnapshotNonexistentClass(ManageTest):
             f"{yaml.safe_dump(vgs_yaml, default_flow_style=False)}"
         )
         log.info(f"VolumeGroupSnapshot status: {vgs_yaml.get('status')}")
+
+        log.info(
+            f"Verifying VolumeGroupSnapshot {vgs_name} reports the expected "
+            f"missing-class error referencing {dummy_class}"
+        )
+        expected_substrings = [
+            "failed to get group snapshot class",
+            dummy_class,
+            "not found",
+        ]
+        last_message = ""
+        try:
+            for status in TimeoutSampler(
+                timeout=NOT_READY_TIMEOUT,
+                sleep=5,
+                func=lambda: vgs_obj.get().get("status") or {},
+            ):
+                last_message = (status.get("error") or {}).get("message", "")
+                if all(sub in last_message for sub in expected_substrings):
+                    log.info(
+                        f"VolumeGroupSnapshot {vgs_name} reported expected error: "
+                        f"{last_message!r}"
+                    )
+                    break
+        except TimeoutExpiredError:
+            pytest.fail(
+                f"VolumeGroupSnapshot {vgs_name} did not report the expected "
+                f"missing-class error for {dummy_class}. "
+                f"Last status.error.message: {last_message!r}"
+            )
 
         log.info("Verifying no individual VolumeSnapshots were created")
         snap_ocp = ocp.OCP(kind=constants.VOLUMESNAPSHOT, namespace=self.namespace)
