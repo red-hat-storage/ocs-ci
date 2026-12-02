@@ -14,11 +14,23 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install gitleaks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_FALLBACK_VERSION: "v8.30.1"
         run: |
-          GITLEAKS_VERSION=$(curl -s https://api.github.com/repos/gitleaks/gitleaks/releases/latest | jq -r .tag_name)
+          set -euo pipefail
+          # Authenticate the API call to avoid the low unauthenticated rate limit
+          # that otherwise makes tag_name come back empty/null on shared runners.
+          GITLEAKS_VERSION=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
+            https://api.github.com/repos/gitleaks/gitleaks/releases/latest | jq -r .tag_name)
+          if [ -z "${GITLEAKS_VERSION}" ] || [ "${GITLEAKS_VERSION}" = "null" ]; then
+            echo "Could not determine latest gitleaks version from the API; " \
+              "falling back to ${GITLEAKS_FALLBACK_VERSION}"
+            GITLEAKS_VERSION="${GITLEAKS_FALLBACK_VERSION}"
+          fi
           GITLEAKS_VERSION_NUM=${GITLEAKS_VERSION#v}
           echo "Installing gitleaks ${GITLEAKS_VERSION}"
-          wget https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION_NUM}_linux_x64.tar.gz
+          wget -q https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION_NUM}_linux_x64.tar.gz
           tar -xzf gitleaks_${GITLEAKS_VERSION_NUM}_linux_x64.tar.gz
           sudo mv gitleaks /usr/local/bin/
           gitleaks version
