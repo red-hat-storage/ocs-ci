@@ -161,6 +161,16 @@ class TestFailoverAndRelocate:
             workloads[0].workload_namespace
         )
 
+        # Whether to validate the VolumeGroupReplicationContent destinationVolumeHandle.
+        # Applies only to RBD Consistency Group (CG) workloads on ODF 4.23+.
+        # Computed once here (OCS version and CG config are the same on both managed
+        # clusters) and reused at all three validation sites.
+        validate_vgrc = (
+            pvc_interface == constants.CEPHBLOCKPOOL
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23
+            and dr_helpers.is_cg_enabled()
+        )
+
         if pvc_interface == constants.CEPHFILESYSTEM:
             # Verify the creation of ReplicationDestination resources on secondary cluster
             config.switch_to_cluster_by_name(secondary_cluster_name)
@@ -198,11 +208,7 @@ class TestFailoverAndRelocate:
         # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
         # VolumeGroupReplicationContent on the current primary cluster has the expected
         # number of destinationVolumeHandle entries (one per PVC) before failover.
-        if (
-            pvc_interface == constants.CEPHBLOCKPOOL
-            and version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23
-            and dr_helpers.is_cg_enabled()
-        ):
+        if validate_vgrc:
             config.switch_to_cluster_by_name(primary_cluster_name)
             for wl in workloads:
                 dr_helpers.validate_vgrc_destination_volume_handle(
@@ -268,11 +274,11 @@ class TestFailoverAndRelocate:
         # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
         # VolumeGroupReplicationContent on the new primary cluster (failoverCluster)
         # has a non-empty destinationVolumeHandle after failover.
-        if (
-            pvc_interface == constants.CEPHBLOCKPOOL
-            and version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23
-            and dr_helpers.is_cg_enabled()
-        ):
+        if validate_vgrc:
+            # Explicitly switch to the failoverCluster (new primary) so this
+            # validation cannot silently check the wrong cluster if the earlier
+            # context switch is moved or removed by future edits.
+            config.switch_to_cluster_by_name(secondary_cluster_name)
             for wl in workloads:
                 dr_helpers.validate_vgrc_destination_volume_handle(
                     namespace=wl.workload_namespace,
@@ -409,11 +415,11 @@ class TestFailoverAndRelocate:
         # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
         # VolumeGroupReplicationContent on the new primary cluster (preferredCluster)
         # has a non-empty destinationVolumeHandle after relocate.
-        if (
-            pvc_interface == constants.CEPHBLOCKPOOL
-            and version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23
-            and dr_helpers.is_cg_enabled()
-        ):
+        if validate_vgrc:
+            # Explicitly switch to the preferredCluster (new primary) so this
+            # validation cannot silently check the wrong cluster if the earlier
+            # context switch is moved or removed by future edits.
+            config.switch_to_cluster_by_name(primary_cluster_name)
             for wl in workloads:
                 dr_helpers.validate_vgrc_destination_volume_handle(
                     namespace=wl.workload_namespace,
