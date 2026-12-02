@@ -1218,6 +1218,21 @@ def get_noobaa_endpoint_pods():
     return noobaa_endpoint_pods
 
 
+def get_noobaa_bg_workers_pods():
+    """
+    Fetches noobaa bg-workers pod details
+
+    Returns:
+        list: List of NooBaa bg-workers Pod objects
+
+    """
+    bg_workers = get_pods_having_label(
+        label=constants.NOOBAA_BG_WORKERS_POD_LABEL,
+        namespace=config.ENV_DATA["cluster_namespace"],
+    )
+    return [Pod(**pod) for pod in bg_workers]
+
+
 def get_noobaa_pvpool_pods(backingstore_name, namespace=None):
     """
     Fetches the PVPool agent pods for a given NooBaa backingstore.
