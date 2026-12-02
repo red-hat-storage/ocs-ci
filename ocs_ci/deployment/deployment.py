@@ -986,7 +986,7 @@ class Deployment(object):
         """
         Deploy the Fusion Access HA (Stretch Cluster) stack after OCP is up.
 
-        Triggered when ``config.DEPLOYMENT["fusion_access"]`` is True in the
+        Triggered when ``config.DEPLOYMENT["fusion_access_ha_deployment"]`` is True in the
         deployment config (e.g.
         ``conf/deployment/vsphere/upi_2az_rhcos_vsan_lso_vmdk_3m_4w_arbiter_fusion_access.yaml``).
 
@@ -1007,9 +1007,8 @@ class Deployment(object):
         sequence is not idempotent (a second pass would create a second LUN
         group).
         """
-        if (
-            config.DEPLOYMENT.get("fusion_access")
-            and config.ENV_DATA["skip_ocs_deployment"]
+        if config.DEPLOYMENT.get("fusion_access_ha_deployment") and config.ENV_DATA.get(
+            "skip_ocs_deployment"
         ):
             from ocs_ci.deployment.fusion_access_stretch_cluster import (
                 deploy_fusion_access_stretch_cluster,

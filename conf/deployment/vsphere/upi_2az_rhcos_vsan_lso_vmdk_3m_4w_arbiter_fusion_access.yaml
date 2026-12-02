@@ -20,9 +20,8 @@ DEPLOYMENT:
   # fusion_access: true gates the fusion_access_required marker — every test in
   # the Fusion Access HA suite is automatically skipped on clusters without it.
   fusion_access: true
+  fusion_access_ha_deployment: true
   fdf_standalone_deployment: true
-  # iSCSI-based LUN provisioning; LUNs are pre-zoned on the IBM FlashSystem.
-  iscsi_deployment: true
 
   # --- KMM ---
   # Use community-operators catalog until the signed KMM build ships.
@@ -41,16 +40,19 @@ DEPLOYMENT:
 ENV_DATA:
   platform: 'vsphere'
   deployment_type: 'upi'
-  worker_replicas: 4
-  master_replicas: 3
+  skip_ocs_deployment: true
+  worker_replicas: 5
+  master_replicas: 2
 
   # Zone assignments -------------------------------------------------------
-  # One master in the arbiter zone; remaining masters and workers in data zones.
+  # One worker in the arbiter zone; remaining masters and workers in data zones.
   worker_availability_zones:
+    - 'arbiter'
+    - 'data-1'
+    - 'data-2'
     - 'data-1'
     - 'data-2'
   master_availability_zones:
-    - 'arbiter'
     - 'data-1'
     - 'data-2'
 

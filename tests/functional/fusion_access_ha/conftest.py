@@ -50,7 +50,7 @@ def fusion_access_stretch_cluster_setup():
 
     Yields:
         dict:
-            - ``arbiter_node`` (str): arbiter master node name
+            - ``arbiter_node`` (str): arbiter worker node name
             - ``data_zone_1_workers`` (list[str]): worker nodes in data-1
             - ``data_zone_2_workers`` (list[str]): worker nodes in data-2
             - ``all_master_nodes`` (list[str]): all master node names
@@ -81,10 +81,10 @@ def fusion_access_stretch_cluster_setup():
 @pytest.fixture(scope="function")
 def arbiter_node_name(fusion_access_stretch_cluster_setup):
     """
-    Return the arbiter master node name for the current test.
+    Return the arbiter worker node name for the current test.
 
     Returns:
-        str: Arbiter master node name.
+        str: Arbiter worker node name.
     """
     return fusion_access_stretch_cluster_setup["arbiter_node"]
 
