@@ -1110,23 +1110,27 @@ def _find_key_values(obj, key):
     return found
 
 
-def check_vgrc_destination_volume_handle(namespace, vgr_name=""):
+def check_vgrc_destination_volume_handle(namespace, pvc_count, vgr_name=""):
     """
     Check that the VolumeGroupReplicationContent (VGRC) resources associated with the
-    VolumeGroupReplication (VGR) in the given namespace have a non-empty
-    ``destinationVolumeHandle``.
+    VolumeGroupReplication (VGR) in the given namespace have the expected number of
+    non-empty ``destinationVolumeHandle`` entries.
 
-    VGRC is a cluster-scoped resource, so it is resolved by matching each VGRC's
-    ``spec.volumeGroupReplicationRef`` against the VGR(s) present in ``namespace``.
+    The VGRC is a cluster-scoped resource, so its name is read from the
+    ``volumeGroupReplicationContentName`` field of the (namespace-scoped) VGR and then
+    looked up directly in the cluster. The number of ``destinationVolumeHandle`` entries
+    in the VGRC must equal the number of PVCs associated with the application.
 
     Args:
         namespace (str): the namespace of the workload (VGR)
+        pvc_count (int): number of PVCs associated with the application; the VGRC is
+            expected to have exactly this many ``destinationVolumeHandle`` entries
         vgr_name (str): Name of a specific VGR to match. If empty, all VGRs in the
             namespace are considered.
 
     Returns:
-        bool: True if at least one VGRC is matched and every matched VGRC has a
-            non-empty ``destinationVolumeHandle``, False otherwise
+        bool: True if, for every matched VGR, its VGRC exists and has exactly
+            ``pvc_count`` non-empty ``destinationVolumeHandle`` entries, False otherwise
 
     """
     vgr_obj = ocp.OCP(kind=constants.VOLUME_GROUP_REPLICATION, namespace=namespace)
@@ -1136,91 +1140,102 @@ def check_vgrc_destination_volume_handle(namespace, vgr_name=""):
     else:
         vgr_items = (vgr_obj.get(dont_raise=True) or {}).get("items", [])
 
-    vgr_names = {
-        item.get("metadata", {}).get("name")
-        for item in vgr_items
-        if item.get("metadata", {}).get("name")
-    }
-    if not vgr_names:
+    if not vgr_items:
         logger.info(
             f"No {constants.VOLUME_GROUP_REPLICATION} found in namespace {namespace} yet"
         )
         return False
 
-    # VGRC is cluster-scoped; fetch all and filter by the VGR reference
-    vgrc_obj = ocp.OCP(kind=constants.VOLUME_GROUP_REPLICATION_CONTENT)
-    vgrc_items = (vgrc_obj.get(dont_raise=True) or {}).get("items", [])
-
-    matched_vgrc = [
-        item
-        for item in vgrc_items
-        if item.get("spec", {}).get("volumeGroupReplicationRef", {}).get("name")
-        in vgr_names
-        and item.get("spec", {})
-        .get("volumeGroupReplicationRef", {})
-        .get("namespace", namespace)
-        == namespace
-    ]
-
-    if not matched_vgrc:
-        logger.info(
-            f"No {constants.VOLUME_GROUP_REPLICATION_CONTENT} matched VGR(s) "
-            f"{vgr_names} in namespace {namespace} yet"
-        )
-        return False
-
-    for vgrc in matched_vgrc:
-        vgrc_name = vgrc.get("metadata", {}).get("name")
-        handles = [h for h in _find_key_values(vgrc, "destinationVolumeHandle") if h]
-        if not handles:
+    # Collect the VGRC name(s) referenced by the VGR(s). VGRC is cluster-scoped, so it
+    # is resolved by name rather than by namespace.
+    vgrc_names = []
+    for vgr in vgr_items:
+        vgr_meta_name = vgr.get("metadata", {}).get("name")
+        names = [
+            n for n in _find_key_values(vgr, "volumeGroupReplicationContentName") if n
+        ]
+        if not names:
             logger.info(
-                f"{constants.VOLUME_GROUP_REPLICATION_CONTENT} {vgrc_name} does not "
-                f"have a non-empty destinationVolumeHandle yet"
+                f"{constants.VOLUME_GROUP_REPLICATION} {vgr_meta_name} does not "
+                f"reference a volumeGroupReplicationContentName yet"
+            )
+            return False
+        vgrc_names.extend(names)
+
+    # VGRC is cluster-scoped; look it up directly by name.
+    vgrc_obj = ocp.OCP(kind=constants.VOLUME_GROUP_REPLICATION_CONTENT)
+    for vgrc_name in vgrc_names:
+        vgrc = vgrc_obj.get(resource_name=vgrc_name, dont_raise=True)
+        if not vgrc:
+            logger.info(
+                f"{constants.VOLUME_GROUP_REPLICATION_CONTENT} {vgrc_name} "
+                f"not found in the cluster yet"
+            )
+            return False
+
+        handles = [h for h in _find_key_values(vgrc, "destinationVolumeHandle") if h]
+        if len(handles) != pvc_count:
+            logger.info(
+                f"{constants.VOLUME_GROUP_REPLICATION_CONTENT} {vgrc_name} has "
+                f"{len(handles)} non-empty destinationVolumeHandle entrie(s), "
+                f"expected {pvc_count} (one per PVC) yet. Handles: {handles}"
             )
             return False
         logger.info(
             f"{constants.VOLUME_GROUP_REPLICATION_CONTENT} {vgrc_name} has "
-            f"destinationVolumeHandle: {handles}"
+            f"{len(handles)} destinationVolumeHandle entrie(s) matching the "
+            f"{pvc_count} PVC(s): {handles}"
         )
 
     return True
 
 
-def validate_vgrc_destination_volume_handle(namespace, vgr_name="", timeout=900):
+def validate_vgrc_destination_volume_handle(
+    namespace, pvc_count, vgr_name="", timeout=900
+):
     """
     Validate that the VolumeGroupReplicationContent (VGRC) resources of the workload
-    have a non-empty ``destinationVolumeHandle`` after a failover/relocate action.
+    have the expected number of non-empty ``destinationVolumeHandle`` entries after a
+    failover/relocate action.
 
     This is applicable for RBD Consistency Group (CG) workloads on ODF 5.0+, where the
-    destination volume handle is populated on the new primary cluster once the group
-    replication is established.
+    destination volume handles are populated on the new primary cluster once the group
+    replication is established. The VGRC name is read from the VGR's
+    ``volumeGroupReplicationContentName`` field (VGRC is cluster-scoped) and the number
+    of ``destinationVolumeHandle`` entries must equal the number of application PVCs.
 
     Args:
         namespace (str): the namespace of the workload (VGR)
+        pvc_count (int): number of PVCs associated with the application; the VGRC is
+            expected to have exactly this many ``destinationVolumeHandle`` entries
         vgr_name (str): Name of a specific VGR to match. If empty, all VGRs in the
             namespace are considered.
-        timeout (int): time in seconds to wait for the destinationVolumeHandle to be set
+        timeout (int): time in seconds to wait for the destinationVolumeHandle entries
+            to be set
 
     Raises:
-        TimeoutExpiredError: if the destinationVolumeHandle is not populated in time
+        TimeoutExpiredError: if the destinationVolumeHandle entries are not populated as
+            expected in time
 
     """
     logger.info(
         f"Validating destinationVolumeHandle in "
-        f"{constants.VOLUME_GROUP_REPLICATION_CONTENT} for VGR(s) in namespace {namespace}"
+        f"{constants.VOLUME_GROUP_REPLICATION_CONTENT} for VGR(s) in namespace "
+        f"{namespace} (expecting {pvc_count} entrie(s))"
     )
     sample = TimeoutSampler(
         timeout=timeout,
         sleep=10,
         func=check_vgrc_destination_volume_handle,
         namespace=namespace,
+        pvc_count=pvc_count,
         vgr_name=vgr_name,
     )
     if not sample.wait_for_func_status(result=True):
         error_msg = (
-            f"destinationVolumeHandle was not populated in "
-            f"{constants.VOLUME_GROUP_REPLICATION_CONTENT} for VGR(s) in namespace "
-            f"{namespace} within {timeout} seconds."
+            f"destinationVolumeHandle entries were not populated as expected "
+            f"({pvc_count}) in {constants.VOLUME_GROUP_REPLICATION_CONTENT} for VGR(s) "
+            f"in namespace {namespace} within {timeout} seconds."
         )
         logger.error(error_msg)
         raise TimeoutExpiredError(error_msg)
@@ -1331,21 +1346,6 @@ def wait_for_replication_resources_creation(
                     namespace=namespace,
                     timeout=timeout,
                 )
-
-                # After a failover/relocate action, validate that the
-                # VolumeGroupReplicationContent on the new primary cluster has a
-                # non-empty destinationVolumeHandle (ODF 5.0+ RBD CG feature).
-                if (
-                    performed_dr_action
-                    and version.get_semantic_ocs_version_from_config()
-                    >= version.VERSION_5_0
-                ):
-                    # Match all VGRs in the workload namespace (the VRG name is not
-                    # the VGR name, so we scope by namespace rather than by name).
-                    validate_vgrc_destination_volume_handle(
-                        namespace=namespace,
-                        timeout=timeout,
-                    )
 
     if not skip_vrg_check:
         wait_for_resource_state(
