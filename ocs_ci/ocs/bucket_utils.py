@@ -4261,17 +4261,28 @@ def restore_archived_object(
 
     """
     logger.info(f"Restoring archived object '{object_key}' for {days} day(s)")
-    for restore_resp in TimeoutSampler(
-        restore_timeout,
-        15,
-        s3_restore_object,
-        s3_obj=s3_obj,
-        bucketname=bucketname,
-        object_key=object_key,
-        days=days,
-    ):
-        # 202: a restore was initiated; 200: a restore is already active or complete.
-        if restore_resp["ResponseMetadata"]["HTTPStatusCode"] in (200, 202):
+
+    def _initiate_restore():
+        """
+        Call RestoreObject, treating an already-ongoing restore as accepted.
+
+        For a deep-archive object NooBaa raises RestoreAlreadyInProgress (HTTP
+        409) while a restore is ongoing, which means the restore is already
+        running, so proceed to polling. Other errors (for example the archive or
+        transition source data still pending reclaim, which briefly blocks a
+        restore) propagate so the TimeoutSampler retries.
+        """
+        try:
+            resp = s3_restore_object(s3_obj, bucketname, object_key, days=days)
+        except boto3exception.ClientError as ex:
+            if ex.response["Error"]["Code"] == "RestoreAlreadyInProgress":
+                return True
+            raise
+        # 202: restore initiated; 200: object already restored (active copy).
+        return resp["ResponseMetadata"]["HTTPStatusCode"] in (200, 202)
+
+    for accepted in TimeoutSampler(restore_timeout, 15, _initiate_restore):
+        if accepted:
             break
 
     # Wait for the restore to be reported as ongoing before simulating the tape
