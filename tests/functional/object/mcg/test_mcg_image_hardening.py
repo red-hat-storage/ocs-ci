@@ -1,4 +1,5 @@
 import logging
+import re
 import shlex
 import subprocess
 
@@ -13,6 +14,7 @@ from ocs_ci.framework.pytest_customization.marks import (
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
 from ocs_ci.ocs.resources.mcg import MCG
+from ocs_ci.ocs.resources.pod import get_pod_logs
 from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
@@ -20,6 +22,9 @@ logger = logging.getLogger(__name__)
 # Let a transiently non-running replica (e.g. mid rolling update) settle
 DISCOVERY_TIMEOUT = 180
 DISCOVERY_SLEEP = 15
+# Bound the log scan to recent activity so errors from unrelated earlier tests
+# in the same run are not attributed to the hardening
+LOG_SCAN_SINCE = "1h"
 
 
 def run_shell_script_on_container(pod, container, script):
@@ -158,3 +163,89 @@ class TestMCGImageHardening(MCGTest):
         )
 
         logger.info("MCG image hardening verified on all containers")
+
+    @tier2
+    @polarion_id("OCS-8471")
+    def test_mcg_core_logs_free_of_missing_tool_errors(self):
+        """
+        Verify the hardening did not break a runtime code path by removing a tool
+        it invokes. Complements test_mcg_image_hardening: that test checks a
+        curated list of binaries/paths statically, while this one scans the
+        running containers' logs for the error a removed tool produces when it is
+        actually called - so it also catches tools that are not on the
+        required-binaries allow-list (e.g. the segregate script's tr / basename /
+        stat / head).
+
+        1. Discover the running mcg-core containers, retrying so a transient
+           non-running replica settles, and failing if an active replica
+           stays uninspectable (otherwise a crash-looping replica would be
+           skipped while a healthy one's clean logs pass the test)
+        2. Scan each container's recent logs for missing-tool/missing-file errors
+        3. Report every offending or unreadable container in one assertion
+        """
+        # 1. Discover the running mcg-core containers, retrying so a transient
+        #    non-running replica settles; "excluded" holds active replicas that
+        #    stay non-running (Pending / waiting / crash-looping)
+        mcg_core_containers, excluded = [], []
+        try:
+            for mcg_core_containers, excluded in TimeoutSampler(
+                timeout=DISCOVERY_TIMEOUT,
+                sleep=DISCOVERY_SLEEP,
+                func=MCG.get_mcg_core_image_containers,
+            ):
+                if mcg_core_containers and not excluded:
+                    break
+        except TimeoutExpiredError:
+            pass
+
+        assert mcg_core_containers, (
+            "No running container on the "
+            f"'{constants.MCG_CORE_IMAGE_NAME_SUBSTRING}' image was found"
+        )
+        # A replica stuck non-running (e.g. crash-looping on a removed tool) must
+        # not be skipped while a healthy replica's clean logs pass the test
+        assert (
+            not excluded
+        ), f"Active mcg-core containers that could not be inspected: {excluded}"
+
+        # 2. Scan each container's recent logs for missing-tool/missing-file
+        #    errors. No server-side grep, so a failed `oc logs` is recorded as
+        #    unreadable rather than silently swallowed into an empty result.
+        # Narrow on purpose: an unanchored "no such file or directory" matches
+        # benign app file lookups, so only shell/exec "binary not found" forms
+        # are used.
+        error_signatures = [
+            "command not found",  # shell: <bare-bin>: command not found
+            "executable file not found",  # container exec: not found in $PATH
+            "spawn [^ ]+ ENOENT",  # node child_process: spawn <bin> ENOENT
+            # a script calling a removed tool by absolute path, e.g.
+            # "logrotate.sh: line 15: /usr/sbin/logrotate: No such file or directory"
+            r"(/usr/s?bin/|\.sh: line [0-9]+: )[^ ]*: No such file or directory",
+        ]
+        signature_re = re.compile("|".join(error_signatures), re.IGNORECASE)
+        containers_with_errors = {}
+        unreadable = {}
+        for pod, container in mcg_core_containers:
+            name = f"{pod.name}/{container}"
+            try:
+                container_logs = get_pod_logs(
+                    pod.name, container=container, since=LOG_SCAN_SINCE
+                )
+            except (CommandFailed, subprocess.TimeoutExpired) as ex:
+                unreadable[name] = str(ex)
+                continue
+            matching_lines = [
+                line
+                for line in container_logs.splitlines()
+                if signature_re.search(line)
+            ]
+            if matching_lines:
+                containers_with_errors[name] = matching_lines
+
+        # 3. Report every offending or unreadable container in one assertion
+        assert not containers_with_errors and not unreadable, (
+            "MCG core log scan for missing-tool errors failed.\n"
+            f"Findings: {containers_with_errors}\nUnreadable containers: {unreadable}"
+        )
+
+        logger.info("MCG core logs are free of missing-tool errors")
