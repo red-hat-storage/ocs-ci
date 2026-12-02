@@ -2071,6 +2071,79 @@ def validate_vgrc_count():
     return True
 
 
+def validate_volumegroupsnapshotclass_api_version():
+    """
+    Validate that every VolumeGroupSnapshotClass on each managed cluster is served
+    on apiVersion groupsnapshot.storage.k8s.io/v1.
+
+    Raises:
+        AssertionError: if any VolumeGroupSnapshotClass reports an unexpected
+            apiVersion.
+
+    """
+    expected = constants.VOLUME_GROUP_SNAPSHOT_API_VERSION_V1
+    logger.info(
+        f"Validating VolumeGroupSnapshotClass apiVersion is '{expected}' "
+        "on all managed clusters"
+    )
+    restore_index = config.cur_index
+    mismatches = []
+    try:
+        for cluster in get_non_acm_cluster_config():
+            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+            cluster_name = cluster.ENV_DATA["cluster_name"]
+            vgsc_obj = ocp.OCP(kind=constants.VOLUMEGROUPSNAPSHOTCLASS)
+            # Clusters that do not serve the VolumeGroupSnapshotClass API
+            # (e.g. HCI client clusters) make `oc get` fail with "the server
+            # doesn't have a resource type". Treat only that specific case as
+            # "no classes to validate" and skip the cluster. Any other failure
+            # is a genuine error and must fail the validation on both HCI and
+            # non-HCI clusters.
+            try:
+                items = vgsc_obj.get().get("items", [])
+            except CommandFailed as exc:
+                if "the server doesn't have a resource type" in str(exc):
+                    logger.warning(
+                        f"{constants.VOLUMEGROUPSNAPSHOTCLASS} API not served on "
+                        f"{cluster_name}; skipping"
+                    )
+                    continue
+                raise
+            if not items:
+                logger.warning(
+                    f"No {constants.VOLUMEGROUPSNAPSHOTCLASS} found on {cluster_name}"
+                )
+                continue
+            for item in items:
+                name = item["metadata"]["name"]
+                api_version = item.get("apiVersion")
+                if not api_version:
+                    api_version = vgsc_obj.exec_oc_cmd(
+                        f"get {constants.VOLUMEGROUPSNAPSHOTCLASS} {name} "
+                        "-o jsonpath='{.apiVersion}'",
+                        out_yaml_format=False,
+                    ).strip()
+                    api_version = api_version.strip("'")
+                logger.info(f"{cluster_name}/{name} apiVersion={api_version}")
+                if api_version != expected:
+                    mismatches.append((cluster_name, name, api_version))
+    finally:
+        config.switch_ctx(restore_index)
+
+    if mismatches:
+        msg = (
+            f"VolumeGroupSnapshotClass apiVersion mismatch (expected {expected}): "
+            + ", ".join(f"{c}/{n} -> {v}" for c, n, v in mismatches)
+        )
+        logger.error(msg)
+        raise AssertionError(msg)
+
+    logger.info(
+        "All VolumeGroupSnapshotClasses have the expected apiVersion "
+        f"'{expected}' on all managed clusters"
+    )
+
+
 def verify_last_group_sync_time(
     drpc_obj,
     scheduling_interval,
@@ -4621,20 +4694,32 @@ def validate_application_odf_cli(
     Returns:
         str or None: The stdout output from the command,
             or None if any cluster in the multicluster config is a hosted
-            cluster, or if gather failed, or if
-            ``skip_odf_cli_validation`` is set in ENV_DATA.
+            cluster, or if gather failed, or if the action is ``validate`` and
+            ``skip_odf_cli_validation`` is set in ENV_DATA, or if the action
+            is ``gather`` and ``skip_odf_cli_gather`` is set in ENV_DATA.
 
     Note:
         Returns None immediately (without running any command) when any
-        cluster in ``config.clusters`` has ``is_hosted=True``, or when
-        ``skip_odf_cli_validation`` is ``True`` in ``config.ENV_DATA``.
+        cluster in ``config.clusters`` has ``is_hosted=True``.
+        ``skip_odf_cli_validation`` suppresses only the ``validate`` action; it
+        has no effect on ``gather``. The ``gather`` action is suppressed only
+        when ``skip_odf_cli_gather`` is ``True`` in ``config.ENV_DATA``; this
+        flag defaults to ``False``, so the gather bundle is collected unless a
+        run explicitly sets ``skip_odf_cli_gather: true``.
         Skips the test on validation failure.
 
     """
-    if config.ENV_DATA.get("skip_odf_cli_validation", False):
+    if action != "gather" and config.ENV_DATA.get("skip_odf_cli_validation", False):
         logger.info(
             f"Skipping ODF CLI DR {action} for DRPC '{drpc_name}': "
             f"'skip_odf_cli_validation' is set in ENV_DATA"
+        )
+        return None
+
+    if action == "gather" and config.ENV_DATA.get("skip_odf_cli_gather", False):
+        logger.info(
+            f"Skipping ODF CLI DR gather for DRPC '{drpc_name}': "
+            f"'skip_odf_cli_gather' is set in ENV_DATA"
         )
         return None
 

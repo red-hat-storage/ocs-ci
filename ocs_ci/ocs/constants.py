@@ -256,6 +256,7 @@ VOLUMESNAPSHOTCLASS = "VolumeSnapshotClass"
 VOLUMEGROUPSNAPSHOTCLASS = "VolumeGroupSnapshotClass"
 VOLUMEGROUPSNAPSHOT = "VolumeGroupSnapshot"
 VOLUMEGROUPSNAPSHOTCONTENT = "VolumeGroupSnapshotContent"
+VOLUME_GROUP_SNAPSHOT_API_VERSION_V1 = "groupsnapshot.storage.k8s.io/v1"
 HPA = "horizontalpodautoscaler"
 VOLUMESNAPSHOTCONTENT = "VolumeSnapshotContent"
 POD_DISRUPTION_BUDGET = "PodDisruptionBudget"
@@ -325,6 +326,26 @@ L2_ADVERTISEMENT = "L2Advertisement"
 METALLB_INSTANCE = "MetalLB"
 NETWORK_ATTACHMENT_DEFINITION = "NetworkAttachmentDefinition"
 NETWORK_POLICY = "NetworkPolicy"
+
+ODF_CSV_PREFIXES_FOR_NETWORK_POLICY_RBAC = [
+    "odf-operator",
+    "ocs-operator",
+    "mcg-operator",
+    "rook-ceph-operator",
+    "cephcsi-operator",
+]
+
+ODF_OPERATOR_SA_FOR_NETWORK_POLICY = {
+    "rook-ceph-operator": "rook-ceph-system",
+    "cephcsi-operator": "ceph-csi-controller-manager",
+    "mcg-operator": "noobaa",
+    "ocs-operator": "ocs-operator",
+    "odf-operator": "odf-operator-controller-manager",
+}
+
+NETWORK_POLICY_REQUIRED_VERBS = {"create"}
+NETWORK_POLICY_REQUIRED_UPDATE_VERBS = {"update", "patch"}
+
 DAEMONSET = "DaemonSet"
 INGRESSCONTROLLER = "ingresscontroller"
 PROVISIONING = "Provisioning"
@@ -1051,6 +1072,7 @@ NOOBAA_ENDPOINT_DEPLOYMENT = "noobaa-endpoint"
 NOOBAA_DB_STATEFULSET = "noobaa-db-pg"
 NOOBAA_DB_POD = "noobaa-db-pg-0"
 NOOBAA_CORE_STATEFULSET = "noobaa-core"
+NOOBAA_BG_WORKERS_STATEFULSET = "noobaa-bg-workers"
 NOOBAA_CORE_POD = "noobaa-core-0"
 
 # Noobaa db secret
@@ -1927,6 +1949,7 @@ ALERT_APPLICATION_CLEANUP_PENDING_THRESHOLD = 15 * 60  # 15 minutes in seconds
 # OCS Deployment related constants
 OPERATOR_NODE_LABEL = "cluster.ocs.openshift.io/openshift-storage=''"
 INFRA_NODE_LABEL = "node-role.kubernetes.io/infra=''"
+GPU_NODE_LABEL = "gpu.isf.ibm.com=''"
 NODE_SELECTOR_ANNOTATION = "openshift.io/node-selector="
 TOPOLOGY_ROOK_LABEL = "topology.rook.io/rack"
 OPERATOR_NODE_TAINT = "node.ocs.openshift.io/storage=true:NoSchedule"
@@ -2820,6 +2843,9 @@ FLEXY_ENV_FILE_UPDATED_PATH = os.path.join(
 )
 REGISTRY_SVC = "registry.ci.openshift.org/ocp/release"
 REGISTRY_SVC_V5 = "registry.ci.openshift.org/ocp/release-5"
+# GA release repo on quay. Unlike the CI registry (which splits 4.x -> release
+# and 5.x -> release-5), quay hosts both 4.x and 5.x GA payloads in this single
+# repo, tagged with the version + arch suffix (e.g. 4.18.56-x86_64, 5.0.1-x86_64).
 QUAY_REGISTRY_SVC = "quay.io/openshift-release-dev/ocp-release"
 FLEXY_USER_LOCAL_UID = 101000
 
@@ -2996,6 +3022,7 @@ NOOBAA_POD_NAMES = [
     NOOBAA_ENDPOINT_DEPLOYMENT,
     NOOBAA_DB_STATEFULSET,
     NOOBAA_CORE_STATEFULSET,
+    NOOBAA_BG_WORKERS_STATEFULSET,
 ]
 MON_POD_NAMES = "rook-ceph-mon"
 OSD_POD_NAMES = "rook-ceph-osd"
