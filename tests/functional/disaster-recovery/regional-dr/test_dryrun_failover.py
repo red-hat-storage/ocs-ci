@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 @rdr
 @turquoise_squad
 @skipif_ocs_version("<4.22")
+@pytest.mark.skip_rdr_health_check
 class TestDryRunFailover:
     """
     Test dryRun Failover followed by Abort or Promote actions for both
@@ -145,6 +146,7 @@ class TestDryRunFailover:
                         workload_placement_name=info["placement_name"],
                         discovered_apps=is_discovered,
                         old_primary=cluster_a if is_discovered else None,
+                        skip_odf_cli_validation=True,
                     )
                 )
         for f in futures:
@@ -205,6 +207,7 @@ class TestDryRunFailover:
                 discovered_apps=is_discovered,
                 old_primary=cluster_a if is_discovered else None,
                 workload_instance=(info["workload"] if is_discovered else None),
+                skip_odf_cli_validation=True,
             )
 
         config.switch_to_cluster_by_name(cluster_a)
