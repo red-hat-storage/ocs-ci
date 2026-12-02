@@ -2496,6 +2496,12 @@ COMPUTE_MODULE_VM = "module.compute_vm"
 HAPROXY_LOCATION = "/etc/haproxy/haproxy.cfg"
 HAPROXY_SERVICE = "/etc/systemd/system/haproxy.service"
 
+# haproxy router image used by the load balancer VM. The terraform templates
+# reference this image without a tag, which resolves to ':latest'. That floating
+# tag is not guaranteed to ship the haproxy binary at /usr/sbin/haproxy, so the
+# image must always be pinned to a release tag matching the OCP version.
+HAPROXY_ROUTER_IMAGE = "quay.io/openshift/origin-haproxy-router"
+
 # chrony conf
 CHRONY_CONF = "/etc/chrony.conf"
 
