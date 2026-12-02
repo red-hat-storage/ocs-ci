@@ -6,8 +6,8 @@ The base OCP cluster is already installed and zone-labelled by the provisioner;
 this module picks up from there:
 
     1. Apply topology zone labels to master and worker nodes (idempotent).
-    2. Identify the arbiter master node.
-    3. Create LUNs/disks on *all* nodes, masters included, via the iSCSI server.
+    2. Identify the arbiter worker node.
+    3. Create LUNs/disks on all nodes (masters and non-arbiter workers) via the iSCSI server; exclude the arbiter node.
     4. Deploy IBM Fusion components.
     5. Install the standalone FDF service stack only — storage is skipped.
     6. Install the KMM operator.
@@ -25,17 +25,15 @@ confirm:
     - LUN group creation and filesystem health in ibm-spectrum-scale namespace.
 """
 
-import base64
 import logging
 
-from ocs_ci.deployment.fdf_standalone import StandaloneFDFCatalogSource
+from ocs_ci.deployment.fdf_standalone import create_fdf_standalone_catalog_source
 from ocs_ci.deployment.fusion import FusionDeployment
 from ocs_ci.deployment.image_registry import ImageRegistryConfigurator
 from ocs_ci.deployment.kmm import KMMInstaller
 from ocs_ci.deployment.zones import are_zone_labels_present, create_dummy_zone_labels
 from ocs_ci.framework import config
 from ocs_ci.helpers.helpers import (
-    create_custom_secret_for_cnsa_rm,
     create_ibm_entitlement_secret,
     create_unique_resource_name,
 )
@@ -68,9 +66,9 @@ def apply_stretch_cluster_zone_labels():
     Label all cluster nodes with the correct topology zone.
 
     Masters receive zone labels in the order defined by
-    ``ENV_DATA.master_availability_zones`` (arbiter, data-1, data-2).
+    ``ENV_DATA.master_availability_zones`` (data-1, data-2).
     Workers receive zone labels in the order defined by
-    ``ENV_DATA.worker_availability_zones`` (data-1, data-2 interleaved).
+    ``ENV_DATA.worker_availability_zones`` (arbiter, data-1, data-2).
 
     When ``DEPLOYMENT.dummy_zone_node_labels`` is True the generic
     :func:`~ocs_ci.deployment.zones.create_dummy_zone_labels` helper handles
@@ -93,7 +91,7 @@ def apply_stretch_cluster_zone_labels():
 
     logger.info(
         "Applying topology zone labels to all cluster nodes "
-        "(masters: arbiter/data-1/data-2, workers: data-1/data-2)"
+        "(masters: data-1/data-2, workers: arbiter/data-1/data-2)"
     )
     create_dummy_zone_labels()
 
@@ -105,44 +103,46 @@ def apply_stretch_cluster_zone_labels():
 
 def get_arbiter_node_name():
     """
-    Verify and return the arbiter master node name.
+    Verify and return the arbiter worker node name.
 
-    Confirms that exactly one master carries
+    Confirms that exactly one worker node carries
     ``topology.kubernetes.io/zone=arbiter``.
 
     Returns:
-        str: Name of the arbiter master node.
+        str: Name of the arbiter worker node.
 
     Raises:
-        AssertionError: If the number of master nodes carrying the arbiter zone
+        AssertionError: If the number of worker nodes carrying the arbiter zone
             label is not exactly one.
     """
     node_ocp = OCP(kind="node")
     selector = f"{constants.ZONE_LABEL}={ARBITER_ZONE}"
     arbiter_nodes = node_ocp.get(selector=selector).get("items", [])
-    arbiter_master_names = [
+    all_workers = set(get_worker_nodes())
+    arbiter_worker_names = [
         n["metadata"]["name"]
         for n in arbiter_nodes
-        if "node-role.kubernetes.io/master" in n["metadata"].get("labels", {})
+        if n["metadata"]["name"] in all_workers
     ]
-    assert len(arbiter_master_names) == 1, (
-        f"Expected exactly one master with zone label "
-        f"'{constants.ZONE_LABEL}={ARBITER_ZONE}', found: {arbiter_master_names}"
+    assert len(arbiter_worker_names) == 1, (
+        f"Expected exactly one worker with zone label "
+        f"'{constants.ZONE_LABEL}={ARBITER_ZONE}', found: {arbiter_worker_names}"
     )
-    arbiter_name = arbiter_master_names[0]
-    logger.info(f"Arbiter master node: {arbiter_name}")
+    arbiter_name = arbiter_worker_names[0]
+    logger.info(f"Arbiter worker node: {arbiter_name}")
     return arbiter_name
 
 
 def setup_iscsi_luns_on_all_nodes():
     """
-    Create and attach the SAN LUNs on every cluster node, masters included.
+    Create and attach the SAN LUNs across all nodes (masters and non-arbiter
+    workers), excluding the arbiter node, via the iSCSI server.
 
     Delegates to :func:`~ocs_ci.utility.iscsi_config.iscsi_setup`, which
     configures the iSCSI target ACLs, logs the initiators in and validates the
-    resulting sessions and block devices.  ``iscsi_include_masters`` is forced
-    on so that ``get_worker_node_names()`` returns the control-plane nodes too
-    — on a stretch cluster the arbiter master must also see the LUNs.
+    resulting sessions and block devices. ``iscsi_include_masters`` is enabled
+    so that control-plane nodes also attach LUNs, while the arbiter worker
+    node is excluded from disk/LUN attachment.
 
     The ``san_iscsi_*`` keys used by the Fusion Access SAN tests are accepted as
     aliases for the ``iscsi_target_*`` keys ``iscsi_setup`` reads.
@@ -154,15 +154,13 @@ def setup_iscsi_luns_on_all_nodes():
         if iscsi_key not in config.ENV_DATA and san_key in config.ENV_DATA:
             config.ENV_DATA[iscsi_key] = config.ENV_DATA[san_key]
 
-    # Set on the shared config on purpose, not just for this call: every later
-    # stretch-cluster operation that resolves the node list through
-    # get_worker_node_names() — the validations and iscsi_teardown() — must see
-    # the masters too, or it would act on a narrower set of nodes than the one
-    # the LUNs were attached to.
     config.ENV_DATA["iscsi_include_masters"] = True
-    logger.info("Creating iSCSI LUNs on all cluster nodes (masters + workers)")
+    logger.info(
+        "Creating iSCSI LUNs on all nodes (masters + non-arbiter workers), "
+        "excluding the arbiter node"
+    )
     iscsi_setup()
-    logger.info("iSCSI LUNs are available on all cluster nodes")
+    logger.info("iSCSI LUNs are available on all target cluster nodes")
 
 
 def deploy_fusion():
@@ -179,13 +177,13 @@ def deploy_fusion():
 
 def deploy_fdf_service_stack():
     """
-    Install the standalone FDF (Fusion Data Foundation) service stack only.
+    Install the standalone FDF (Fusion Data Foundation) service stack catalog source.
 
-    Creates the IBM-owned ``ibm-operators`` CatalogSource so the FDF operator
-    is installable.  **No StorageCluster is created** — on a Fusion Access HA
-    cluster the storage comes from the SAN LUNs connected later through the
-    Fusion Access wizard, so the ODF storage deployment is deliberately
-    skipped.
+    Delegates to :func:`~ocs_ci.deployment.fdf_standalone.create_fdf_standalone_catalog_source`,
+    which validates the catalog image, applies the IDMS mirror sets, and creates
+    the ``ibm-operators`` CatalogSource. **No StorageCluster is created** — on a
+    Fusion Access HA cluster the storage comes from the SAN LUNs connected later
+    through the Fusion Access wizard.
 
     Raises:
         AssertionError: If FDF standalone deployment is not enabled.
@@ -194,7 +192,7 @@ def deploy_fdf_service_stack():
         "fdf_standalone_deployment", False
     ), "fdf_standalone_deployment must be True for Fusion Access HA deployment"
     logger.info("Creating standalone FDF CatalogSource (ibm-operators)")
-    StandaloneFDFCatalogSource().create_catalog_source()
+    create_fdf_standalone_catalog_source()
     logger.info(
         "Standalone FDF CatalogSource created — skipping StorageCluster creation; "
         "storage is provided by the SAN LUNs"
@@ -440,7 +438,11 @@ def _validate_stretch_cluster_toggle(
         [m for m in all_master_nodes if m != arbiter_node],
         ROLE_CLUSTER_NODE,
     )
-    _assert_node_roles(role_by_name, all_worker_nodes, ROLE_DISK_NODE)
+    _assert_node_roles(
+        role_by_name,
+        [w for w in all_worker_nodes if w != arbiter_node],
+        ROLE_DISK_NODE,
+    )
     logger.info("Stretch cluster toggle verified")
 
 
@@ -527,10 +529,15 @@ def _create_quay_registry_secret():
     Raises:
         ValueError: If any required config key is missing.
     """
-    quay_server = config.ENV_DATA.get("san_quay_server")
-    quay_username = config.ENV_DATA.get("san_quay_username")
-    quay_password = config.ENV_DATA.get("san_quay_password")
-    quay_email = config.ENV_DATA.get("san_quay_email")
+    raw_server = config.ENV_DATA.get("san_quay_server")
+    raw_user = config.ENV_DATA.get("san_quay_username")
+    raw_pass = config.ENV_DATA.get("san_quay_password")
+    raw_email = config.ENV_DATA.get("san_quay_email")
+
+    quay_server = raw_server.strip() if isinstance(raw_server, str) else ""
+    quay_username = raw_user.strip() if isinstance(raw_user, str) else ""
+    quay_password = raw_pass.strip() if isinstance(raw_pass, str) else ""
+    quay_email = raw_email.strip() if isinstance(raw_email, str) else ""
 
     missing = [
         k
@@ -550,29 +557,27 @@ def _create_quay_registry_secret():
 
     secret_name = constants.IBM_QUAYIO_SECRET_NAME
     namespace = constants.IBM_STORAGE_SCALE_NAMESPACE
-    if OCP(kind="Secret", namespace=namespace).is_exist(resource_name=secret_name):
+    secret_ocp = OCP(kind="Secret", namespace=namespace)
+    if secret_ocp.is_exist(resource_name=secret_name):
         logger.info(f"Quay secret '{secret_name}' already exists in '{namespace}'")
         return
     logger.info(
         f"Creating Quay docker-registry secret '{secret_name}' "
         f"in namespace '{namespace}' for external registry access"
     )
-    auth_b64 = base64.b64encode(f"{quay_username}:{quay_password}".encode()).decode()
-    docker_config = {
-        "auths": {
-            quay_server: {
-                "username": quay_username,
-                "password": quay_password,  # pragma: allowlist secret
-                "email": quay_email,
-                "auth": auth_b64,
-            }
-        }
-    }
-    create_custom_secret_for_cnsa_rm(
-        name=secret_name,
-        namespace=namespace,
-        data_dict={".dockerconfigjson": docker_config},
-        secret_type="kubernetes.io/dockerconfigjson",
+    secret_ocp.exec_oc_cmd(
+        f"create secret docker-registry {secret_name} "
+        f"--docker-server='{quay_server}' "
+        f"--docker-username='{quay_username}' "
+        f"--docker-password='{quay_password}' "
+        f"--docker-email='{quay_email}'",
+        secrets=[quay_password, quay_username],
+    )
+    secret_ocp.wait_for_resource(
+        condition="kubernetes.io/dockerconfigjson",
+        resource_name=secret_name,
+        column="TYPE",
+        timeout=60,
     )
     logger.info(f"Quay registry secret '{secret_name}' created successfully")
 
@@ -759,8 +764,8 @@ def deploy_fusion_access_stretch_cluster():
 
     Deployment steps:
         1. Apply topology zone labels (arbiter + data zones).
-        2. Identify the arbiter master node.
-        3. Create the SAN LUNs on all nodes, masters included, over iSCSI.
+        2. Identify the arbiter worker node.
+        3. Create the SAN LUNs on all nodes (masters + non-arbiter workers) over iSCSI.
         4. Deploy IBM Fusion components.
         5. Install the standalone FDF service stack only (storage skipped).
         6. Install the KMM operator.
@@ -782,11 +787,13 @@ def deploy_fusion_access_stretch_cluster():
     logger.info("Step 1 — Apply topology zone labels")
     apply_stretch_cluster_zone_labels()
 
-    logger.info("Step 2 — Identify arbiter master node")
+    logger.info("Step 2 — Identify arbiter worker node")
     arbiter_node = get_arbiter_node_name()
     logger.info(f"Arbiter node confirmed: {arbiter_node}")
 
-    logger.info("Step 3 — Create iSCSI LUNs on all nodes (masters + workers)")
+    logger.info(
+        "Step 3 — Create iSCSI LUNs on all nodes (masters + non-arbiter workers)"
+    )
     setup_iscsi_luns_on_all_nodes()
 
     logger.info("Step 4 — Deploy IBM Fusion components")
