@@ -22,7 +22,7 @@ from ocs_ci.ocs.bucket_utils import (
     s3_head_object,
     s3_delete_object,
     s3_list_objects_v2,
-    wait_for_mcg_bucket_reclaim,
+    wait_for_mcg_namespacestore_not_in_use,
 )
 from ocs_ci.ocs.resources.mcg_params import NSFS
 from ocs_ci.ocs.resources.objectbucket import OBC
@@ -84,8 +84,8 @@ class TestDeepArchive(MCGTest):
         """
         Create an archive OBC backed by an NSFS archive target.
 
-        A finalizer drains the bucket and waits for reclaim before the backing
-        account and archive NamespaceStore are torn down.
+        A finalizer tears the archive bucket down before its backing account
+        and archive NamespaceStore.
 
         Returns:
             tuple: (OBC, NSFS) - the archive bucket and its NSFS backend
@@ -113,21 +113,22 @@ class TestDeepArchive(MCGTest):
         logger.info(f"Archive OBC bound: {bucket.name}")
         obc = OBC(bucket.name)
 
-        def _drain_and_reclaim_before_account_teardown():
+        def _teardown_archive_bucket():
             """
-            Drain the bucket and wait for reclaim before the account and
-            NamespaceStore finalizers run.
-
-            Deep-archive copies are reclaimed asynchronously using the archive
-            account's credentials; if the account is deleted first the reclaim
-            fails forever (InvalidAccessKeyId) and the bucket is stuck
-            'deleting'. The empty bucket is deleted later by bucket_factory.
+            Delete and fully reclaim the archive bucket here, instead of leaving
+            it to bucket_factory, so it completes while the archive account still
+            exists; otherwise deep-archive reclaim deadlocks once the account is
+            gone and leaves the archive NamespaceStore stuck IN_USE.
             """
+            archive_nss = mcg_obj_session.send_rpc_query(
+                "bucket_api", "read_bucket", params={"name": obc.bucket_name}
+            ).json()["reply"]["archive_policy"]["deep_archive_resource"]["resource"]
             for obj in s3_list_objects_v2(obc, obc.bucket_name).get("Contents", []):
                 s3_delete_object(obc, obc.bucket_name, obj["Key"])
-            wait_for_mcg_bucket_reclaim(mcg_obj_session, obc.bucket_name)
+            bucket.delete()
+            wait_for_mcg_namespacestore_not_in_use(mcg_obj_session, archive_nss)
 
-        request.addfinalizer(_drain_and_reclaim_before_account_teardown)
+        request.addfinalizer(_teardown_archive_bucket)
 
         return obc, nsfs_obj
 
