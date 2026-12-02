@@ -14,9 +14,11 @@ from ocs_ci.framework.testlib import (
     green_squad,
 )
 from ocs_ci.ocs import constants, ocp
+from ocs_ci.ocs.exceptions import TimeoutExpiredError
 from ocs_ci.helpers import helpers
 from ocs_ci.utility.templating import dump_data_to_temp_yaml
 from ocs_ci.utility.utils import run_cmd
+from ocs_ci.utility.utils import TimeoutSampler
 
 from ocs_ci.framework.testlib import ignore_leftovers
 
@@ -67,19 +69,75 @@ class TestSubvolumesCommand(ManageTest):
         new_pvc = new_pvc_list[0]
         logger.info(f"{new_pvc=}")
 
-        # Deleteting PVC and SC
-        cephfs_sc_obj.delete()
-        pvc_obj.delete()
+        # Deleting the PVC, SC and the retained PV. The storage class uses the
+        # Retain policy, so deleting the PVC leaves the PV behind and the
+        # subvolume is not stale until that PV is gone too.
+        pv_created_by_pvc = pvc_obj.backed_pv_obj
+        pvc_obj.delete(wait=True)
+        cephfs_sc_obj.delete(wait=True)
+        helpers.wait_for_resource_state(pv_created_by_pvc, constants.STATUS_RELEASED)
+        pv_created_by_pvc.delete(wait=True)
 
         # Deleteing stale subvolume
         self.odf_cli_runner.run_command(
             f"subvolume delete {new_pvc[0]} {new_pvc[1]} {new_pvc[2]}"
         )
 
-        # Checking for stale volumes
+        # Checking that the subvolume of the deleted PVC is no longer stale.
+        # Only this test's subvolume is checked: other tests sharing the
+        # cluster may legitimately leave stale subvolumes of their own.
+        self.wait_for_subvolume_not_stale(new_pvc)
+
+    def wait_for_subvolume_not_stale(self, subvolume, timeout=120, sleep=10):
+        """
+        Wait until a subvolume is absent from the 'subvolume ls --stale' output.
+
+        Args:
+            subvolume (tuple): (fs, subvolume, subvolume_group, status) entry
+                as returned by parse_subvolume_ls_output.
+            timeout (int): Time in seconds to wait for the subvolume to go away.
+            sleep (int): Time in seconds between attempts.
+
+        Raises:
+            AssertionError: If the subvolume is still listed as stale.
+
+        """
+        identifier = subvolume[:3]
+        try:
+            for stale_volumes in TimeoutSampler(
+                timeout, sleep, self.get_stale_subvolumes
+            ):
+                stale_identifiers = [stale[:3] for stale in stale_volumes]
+                logger.info(f"Current stale subvolumes: {stale_identifiers}")
+                if identifier not in stale_identifiers:
+                    logger.info(f"Subvolume {identifier} is no longer stale")
+                    return
+        except TimeoutExpiredError:
+            pass
+
+        # Authoritative final sample. Taking it here rather than reusing the
+        # last sampled value also covers the case where every attempt above
+        # raised before returning a list.
+        stale_volumes = self.get_stale_subvolumes()
+        stale_identifiers = [stale[:3] for stale in stale_volumes]
+        logger.assertion(
+            f"Stale check for subvolume {identifier} after {timeout}s: "
+            f"stale list = {stale_identifiers}"
+        )
+        assert identifier not in stale_identifiers, (
+            f"Subvolume {identifier} of the deleted PVC is still reported as "
+            f"stale {timeout}s after 'subvolume delete'. "
+            f"Full stale list: {stale_volumes}"
+        )
+
+    def get_stale_subvolumes(self):
+        """
+        Returns:
+            list: Parsed entries of 'odf subvolume ls --stale'.
+
+        """
         output = self.odf_cli_runner.run_command("subvolume ls --stale")
-        stale_volumes = self.parse_subvolume_ls_output(output)
-        assert len(stale_volumes) == 0  # No stale volumes available
+        return self.parse_subvolume_ls_output(output)
 
     def parse_subvolume_ls_output(self, output):
         if isinstance(output, CompletedProcess):
