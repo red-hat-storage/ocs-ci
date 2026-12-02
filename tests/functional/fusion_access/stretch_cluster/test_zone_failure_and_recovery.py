@@ -54,6 +54,7 @@ class TestFusionAccessZoneFailureAndRecovery:
         self,
         nodes,
         node_restart_teardown,
+        fusion_access_node_recovery_teardown,
         setup_fusion_access_workloads,
         setup_stretch_cluster_project,
     ):

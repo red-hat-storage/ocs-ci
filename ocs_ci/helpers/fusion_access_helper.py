@@ -83,12 +83,15 @@ def get_data_zones():
         UnexpectedBehaviour: If the cluster does not have exactly two data zones
 
     """
+    arbiter_zone = config.DEPLOYMENT.get(
+        "arbiter_zone", constants.FUSION_ACCESS_ARBITER_ZONE_LABEL
+    )
     zones = set()
     for node_info in (
         OCP(kind=constants.NODE).get(selector=constants.ZONE_LABEL).get("items", [])
     ):
         zone = node_info["metadata"]["labels"].get(constants.ZONE_LABEL)
-        if zone and zone != constants.FUSION_ACCESS_ARBITER_ZONE_LABEL:
+        if zone and zone != arbiter_zone and zone not in constants.ARBITER_ZONE_LABEL:
             zones.add(zone)
 
     data_zones = sorted(zones)
@@ -308,24 +311,23 @@ def wait_for_workload_pods(labels, namespace, expected_count=None, timeout=600):
         labels (list): Labels of the workloads to wait for
         namespace (str): Namespace of the workloads
         expected_count (int): Number of pods each workload is expected to have.
-            When given, the pods are waited for to be recreated first. Needed
-            after a node failure, where the replicas of the failed nodes are
-            gone and waiting only on the surviving pods would pass instantly
+            Defaults to 1 when None.
         timeout (int): Time in seconds to wait for the pods to be running
 
     Raises:
-        UnexpectedBehaviour: If a workload does not reach 'expected_count' pods
+        UnexpectedBehaviour: If a workload does not reach expected pods count
 
     """
+    count = expected_count if expected_count is not None else 1
     for label in labels:
-        if expected_count is not None and not wait_for_pods_by_label_count(
+        if not wait_for_pods_by_label_count(
             label=label,
-            expected_count=expected_count,
+            expected_count=count,
             namespace=namespace,
             timeout=timeout,
         ):
             raise UnexpectedBehaviour(
-                f"Workload {label} did not reach {expected_count} pods within "
+                f"Workload {label} did not reach {count} pods within "
                 f"{timeout} seconds"
             )
 
@@ -333,13 +335,21 @@ def wait_for_workload_pods(labels, namespace, expected_count=None, timeout=600):
             pod_data["metadata"]["name"]
             for pod_data in get_pods_having_label(label=label, namespace=namespace)
         ]
-        retry(CommandFailed, tries=6, delay=10)(wait_for_pods_to_be_running)(
+        if not pod_names:
+            raise UnexpectedBehaviour(
+                f"No pods found with label {label} in namespace {namespace}"
+            )
+        if not retry(CommandFailed, tries=6, delay=10)(wait_for_pods_to_be_running)(
             namespace=namespace, pod_names=pod_names, timeout=timeout
-        )
+        ):
+            raise UnexpectedBehaviour(
+                f"Workload {label} pods {pod_names} did not reach Running state "
+                f"within {timeout} seconds"
+            )
         logger.info(f"Workload pods {pod_names} are running")
 
 
-def create_baseline_file(pod_obj, mount_path):
+def create_baseline_file(pod_obj, mount_path, container=None):
     """
     Write a file with random content into the volume of a workload and
     calculate its md5sum. The file is verified after the failure to make sure
@@ -348,26 +358,31 @@ def create_baseline_file(pod_obj, mount_path):
     Args:
         pod_obj (Pod): Pod object of the workload
         mount_path (str): Path the workload volume is mounted at
+        container (str, optional): Target container name for multi-container pods
 
     Returns:
         str: md5sum of the file created
 
     """
     file_path = f"{mount_path}/{constants.FUSION_ACCESS_BASELINE_FILE}"
-    # 'sh' and not the default 'bash', the busybox based workload images do not
-    # ship bash
+    kwargs = {"sh": "sh"}
+    if container:
+        kwargs["container"] = container
+    elif "file-uploader" in pod_obj.name:
+        kwargs["container"] = "file-generator"
+
     pod_obj.exec_sh_cmd_on_pod(
         command=f"head -c 65536 /dev/urandom | od -An -x > {file_path} && sync",
-        sh="sh",
+        **kwargs,
     )
-    md5sum = pod_obj.exec_sh_cmd_on_pod(command=f"md5sum {file_path}", sh="sh").split()[
-        0
-    ]
+    md5sum = pod_obj.exec_sh_cmd_on_pod(
+        command=f"md5sum {file_path}", **kwargs
+    ).split()[0]
     logger.info(f"Baseline file created at {file_path} with md5sum {md5sum}")
     return md5sum
 
 
-def verify_baseline_file(pod_obj, mount_path, md5sum_before):
+def verify_baseline_file(pod_obj, mount_path, md5sum_before, container=None):
     """
     Verify the baseline file written before the failure is intact
 
@@ -375,14 +390,21 @@ def verify_baseline_file(pod_obj, mount_path, md5sum_before):
         pod_obj (Pod): Pod object of the workload
         mount_path (str): Path the workload volume is mounted at
         md5sum_before (str): md5sum of the file before the failure
+        container (str, optional): Target container name for multi-container pods
 
     Raises:
         AssertionError: If the md5sum of the file has changed
 
     """
     file_path = f"{mount_path}/{constants.FUSION_ACCESS_BASELINE_FILE}"
+    kwargs = {"sh": "sh"}
+    if container:
+        kwargs["container"] = container
+    elif "file-uploader" in pod_obj.name:
+        kwargs["container"] = "file-generator"
+
     md5sum_after = pod_obj.exec_sh_cmd_on_pod(
-        command=f"md5sum {file_path}", sh="sh"
+        command=f"md5sum {file_path}", **kwargs
     ).split()[0]
     assert md5sum_before == md5sum_after, (
         f"Data corruption detected in {pod_obj.name}! md5sum of {file_path} was "

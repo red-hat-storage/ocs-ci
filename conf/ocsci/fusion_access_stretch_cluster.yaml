@@ -12,6 +12,7 @@
 # comes back up, 'san_iscsi_ip' and 'san_iscsi_iqn', are environment specific
 # and belong in your private cluster config, not here.
 DEPLOYMENT:
+  fusion_access: true
   fusion_access_deployment: true
   # The 'stretchcluster_required' mark skips unless this is true. The flag is
   # named after the ODF arbiter stretch cluster, which is the only stretch

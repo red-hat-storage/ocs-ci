@@ -12,6 +12,8 @@ from ocs_ci.helpers.fusion_access_helper import (
     wait_for_workload_pods,
 )
 from ocs_ci.ocs import constants
+from ocs_ci.helpers.fusion_access_helper import discover_iscsi_luns
+from ocs_ci.ocs.node import wait_for_nodes_status
 from ocs_ci.ocs.resources.stretchcluster import StretchCluster
 
 log = logging.getLogger(__name__)
@@ -130,3 +132,36 @@ def setup_fusion_access_workloads(
         return sc_obj, md5sum_before, vm_obj
 
     return factory
+
+
+@pytest.fixture()
+def fusion_access_node_recovery_teardown(request, nodes):
+    """
+    Ensure all cluster nodes are restarted and SAN LUNs rediscovered
+    on teardown if a failure occurs during the test.
+    """
+
+    def finalizer():
+        log.info("Running fusion_access_node_recovery_teardown finalizer")
+        try:
+            wait_for_nodes_status(status=constants.NODE_READY, timeout=120)
+        except Exception:
+            log.warning(
+                "Some nodes are not Ready during teardown, attempting node start..."
+            )
+            try:
+                nodes.restart_nodes_by_stop_and_start_teardown()
+            except Exception as e:
+                log.warning(f"Error restarting nodes in teardown: {e}")
+            try:
+                wait_for_nodes_status(status=constants.NODE_READY, timeout=600)
+            except Exception as e:
+                log.warning(f"Nodes did not become Ready in teardown: {e}")
+
+        try:
+            discover_iscsi_luns()
+            log.info("iSCSI LUNs rediscovered successfully in teardown")
+        except Exception as e:
+            log.warning(f"iSCSI LUN discovery during teardown encountered: {e}")
+
+    request.addfinalizer(finalizer)
