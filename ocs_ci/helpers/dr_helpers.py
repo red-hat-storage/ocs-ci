@@ -1198,7 +1198,7 @@ def validate_vgrc_destination_volume_handle(
     have the expected number of non-empty ``destinationVolumeHandle`` entries after a
     failover/relocate action.
 
-    This is applicable for RBD Consistency Group (CG) workloads on ODF 5.0+, where the
+    This is applicable for RBD Consistency Group (CG) workloads on ODF 4.23+, where the
     destination volume handles are populated on the new primary cluster once the group
     replication is established. The VGRC name is read from the VGR's
     ``volumeGroupReplicationContentName`` field (VGRC is cluster-scoped) and the number

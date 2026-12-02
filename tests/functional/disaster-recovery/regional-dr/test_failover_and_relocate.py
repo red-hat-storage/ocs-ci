@@ -195,12 +195,12 @@ class TestFailoverAndRelocate:
             )
         logger.info("Verified lastGroupSyncTime before failover.")
 
-        # For RBD Consistency Group (CG) workloads on ODF 5.0+, validate that the
+        # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
         # VolumeGroupReplicationContent on the current primary cluster has the expected
         # number of destinationVolumeHandle entries (one per PVC) before failover.
         if (
             pvc_interface == constants.CEPHBLOCKPOOL
-            and version.get_semantic_ocs_version_from_config() >= version.VERSION_5_0
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23
             and dr_helpers.is_cg_enabled()
         ):
             config.switch_to_cluster_by_name(primary_cluster_name)
@@ -265,12 +265,12 @@ class TestFailoverAndRelocate:
                 performed_dr_action=True,
             )
 
-        # For RBD Consistency Group (CG) workloads on ODF 5.0+, validate that the
+        # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
         # VolumeGroupReplicationContent on the new primary cluster (failoverCluster)
         # has a non-empty destinationVolumeHandle after failover.
         if (
             pvc_interface == constants.CEPHBLOCKPOOL
-            and version.get_semantic_ocs_version_from_config() >= version.VERSION_5_0
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23
             and dr_helpers.is_cg_enabled()
         ):
             for wl in workloads:
@@ -406,12 +406,12 @@ class TestFailoverAndRelocate:
                 performed_dr_action=True,
             )
 
-        # For RBD Consistency Group (CG) workloads on ODF 5.0+, validate that the
+        # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
         # VolumeGroupReplicationContent on the new primary cluster (preferredCluster)
         # has a non-empty destinationVolumeHandle after relocate.
         if (
             pvc_interface == constants.CEPHBLOCKPOOL
-            and version.get_semantic_ocs_version_from_config() >= version.VERSION_5_0
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23
             and dr_helpers.is_cg_enabled()
         ):
             for wl in workloads:
