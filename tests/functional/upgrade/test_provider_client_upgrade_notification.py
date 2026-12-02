@@ -17,7 +17,11 @@ import logging
 import pytest
 
 from ocs_ci.framework import config
-from ocs_ci.framework.pytest_customization.marks import yellow_squad, runs_on_provider
+from ocs_ci.framework.pytest_customization.marks import (
+    polarion_id,
+    yellow_squad,
+    runs_on_provider,
+)
 from ocs_ci.framework.testlib import (
     skipif_ocs_version,
     skipif_external_mode,
@@ -37,6 +41,7 @@ log = logging.getLogger(__name__)
 @skipif_ocs_version("<5.2")
 @skipif_external_mode
 @skipif_managed_service
+@polarion_id("OCS-8469")
 def test_alert_severity_escalates_to_critical():
     """
     Verify that the StorageClientIncompatibleOperatorVersion alert severity

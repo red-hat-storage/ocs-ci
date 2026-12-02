@@ -572,10 +572,11 @@ class OperatorUpgrade(ProviderUpgrade):
            value (not auto-changed by the controller).
         2. Verify StorageClientIncompatibleOperatorVersion fires on provider.
         3. For each client:
-           a. Verify both alerts fire (IncompatibleOperatorVersion +
-              UpgradeRequired).
-           b. Patch subscription channel and approve the InstallPlan.
-           c. Verify both alerts clear on that client.
+
+           - Verify both alerts fire (IncompatibleOperatorVersion +
+             UpgradeRequired).
+           - Patch subscription channel and approve the InstallPlan.
+           - Verify both alerts clear on that client.
         4. Verify StorageClientIncompatibleOperatorVersion clears on provider.
         """
         from packaging.version import Version
