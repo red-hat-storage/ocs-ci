@@ -4825,6 +4825,64 @@ def create_sa_token_secret(sa_name, namespace=None):
     return token_secret["metadata"]["name"]
 
 
+def create_sa_token(sa_name, namespace, duration="600s"):
+    """
+    Create a short-lived token for a serviceaccount
+
+    Args:
+        sa_name (str): Name of the serviceaccount
+        namespace (str): Namespace in which the serviceaccount exists
+        duration (str): Requested validity of the token (e.g. 600s, 10m)
+
+    Returns:
+        str: The serviceaccount token
+
+    """
+    logger.info(
+        f"Creating a token valid for {duration} for serviceaccount "
+        f"{namespace}/{sa_name}"
+    )
+    token = OCP(namespace=namespace).exec_oc_cmd(
+        f"create token {sa_name} --duration={duration}",
+        out_yaml_format=False,
+        suppress_stdout_log=True,
+    )
+    return token.strip()
+
+
+def curl_url_from_pod(
+    pod_obj, url, container_name=None, bearer_token=None, connect_timeout=30
+):
+    """
+    Send an HTTPS request with curl from inside a pod and return the HTTP
+    status code. TLS certificate verification is skipped.
+
+    Args:
+        pod_obj (Pod): Pod object to run curl in
+        url (str): URL to request
+        container_name (str): Name of the container in the pod to run curl in
+        bearer_token (str): Bearer token to send in the Authorization header.
+            The token is masked in the logs.
+        connect_timeout (int): Connection timeout in seconds
+
+    Returns:
+        int: HTTP status code of the response
+
+    """
+    auth_header = ""
+    if bearer_token:
+        auth_header = f" -H 'Authorization: Bearer {bearer_token}'"
+    status_code = pod_obj.exec_cmd_on_pod(
+        f"curl -sk --connect-timeout {connect_timeout} -o /dev/null "
+        f"-w %{{http_code}}{auth_header} {url}",
+        out_yaml_format=False,
+        container_name=container_name,
+        secrets=[bearer_token] if bearer_token else None,
+    )
+    logger.info(f"Request to {url} from pod {pod_obj.name} returned {status_code}")
+    return int(status_code.strip())
+
+
 def get_mon_db_size_in_kb(mon_pod_obj):
     """
     Get mon db size and returns the size in KB
