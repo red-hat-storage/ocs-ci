@@ -1,0 +1,156 @@
+"""
+Exercise ocs_ci.utility.flashsystem against a real FlashSystem array.
+
+This is the dress rehearsal for the MDR failover tests that will detach a LUN
+at the array. Run it with ``san_array_dry_run: true`` first: the ``svcinfo``
+lookups and the PBHA scope check run for real, so the test proves the array is
+reachable, the partition resolves, the WWN maps to a volume and the mapping
+carries a SCSI id, while no ``svctask`` ever reaches the array.
+
+This file discovers its own LUN from the cluster's CNSA LocalDisks, so it has
+nothing environment-specific baked in. A real failover testcase does the
+opposite and names the WWN it wants, passing it straight to the library.
+
+Requires ``data/san_details.yaml`` (or any conf) to supply::
+
+    ENV_DATA:
+      san_array_host: <array management IP>
+      san_array_username: <user>
+      san_array_password: <password>
+      san_array_partition: <PBHA storage partition>
+      san_array_dry_run: true
+
+Run::
+
+    run-ci -m libtest --ocsci-conf conf/ocsci/<cluster>.yaml \\
+        --ocsci-conf data/san_details.yaml \\
+        tests/libtest/test_flashsystem_lib.py --cluster-name <name> \\
+        --cluster-path <path>
+"""
+
+import logging
+
+import pytest
+
+from ocs_ci.framework import config
+from ocs_ci.framework.testlib import libtest
+from ocs_ci.utility.flashsystem import FlashSystem, get_localdisk_wwns
+
+log = logging.getLogger(__name__)
+
+
+@pytest.fixture
+def flashsystem():
+    """
+    Yield a connected FlashSystem session built from ENV_DATA.
+    """
+    if not config.ENV_DATA.get("san_array_host"):
+        pytest.skip("ENV_DATA['san_array_host'] is not set, pass data/san_details.yaml")
+    with FlashSystem() as array:
+        yield array
+
+
+@pytest.fixture
+def wwn():
+    """
+    Yield the WWN of a LUN discovered from this cluster's CNSA LocalDisks.
+    """
+    discovered = get_localdisk_wwns()
+    if not discovered:
+        pytest.skip("No CNSA LocalDisk on this cluster to exercise the library with")
+    name, value = sorted(discovered.items())[0]
+    log.info("Exercising LocalDisk %s, WWN %s", name, value)
+    return value
+
+
+@libtest
+class TestFlashSystemLib:
+    """
+    Validate the FlashSystem library against a live array.
+    """
+
+    def test_localdisk_wwns_are_readable(self):
+        """
+        LocalDisk names yield usable WWNs.
+
+        ``spec.device`` is a transient ``/dev/dm-*`` name, so the whole
+        library depends on the WWN being recoverable from the resource name.
+        """
+        discovered = get_localdisk_wwns()
+        log.info("LocalDisks on this cluster: %s", discovered)
+        assert discovered, "no LocalDisk yielded a WWN"
+
+    def test_partition_resolves(self, flashsystem):
+        """
+        The configured PBHA partition exists and reports its HA state.
+        """
+        status = flashsystem.get_ha_status()
+        log.info("Partition %s: %s", flashsystem.partition, status)
+        assert status.get("id"), "lspartition row has no id"
+
+    def test_cli_column_sets(self, flashsystem):
+        """
+        Record which columns this code level exposes.
+
+        The scope check and the SCSI id restore both depend on columns that
+        are not guaranteed across code levels, so log what we actually get
+        before a failover test starts relying on them.
+        """
+        volumes = flashsystem._list("svcinfo lsvdisk -delim :")
+        hosts = flashsystem._list("svcinfo lshost -delim :")
+        log.info("lsvdisk columns: %s", sorted(volumes[0]) if volumes else [])
+        log.info("lshost columns: %s", sorted(hosts[0]) if hosts else [])
+        log.info("%d volume(s), %d host(s)", len(volumes), len(hosts))
+        assert volumes, "lsvdisk returned no volumes"
+
+    def test_volume_lookup_by_wwn(self, flashsystem, wwn):
+        """
+        The WWN resolves to a volume inside the configured partition.
+        """
+        volume = flashsystem.get_volume(wwn)
+        log.info(
+            "WWN %s is volume %s (id %s) in volume group %s",
+            wwn,
+            volume.get("name"),
+            volume.get("id"),
+            volume.get("volume_group_name"),
+        )
+        assert volume.get("name")
+
+    def test_volume_is_mapped(self, flashsystem, wwn):
+        """
+        The LUN has at least one host mapping, each carrying a SCSI id.
+        """
+        mappings = flashsystem.get_mappings(wwn)
+        assert mappings, f"WWN {wwn} is not mapped to any host"
+        for mapping in mappings:
+            log.info(
+                "mapped to host %s at SCSI id %s",
+                mapping["host_name"],
+                mapping["scsi_id"],
+            )
+            assert mapping["scsi_id"], (
+                f"mapping to {mapping['host_name']} has no SCSI id, so "
+                f"attach_lun cannot restore it"
+            )
+
+    def test_detach_attach_round_trip(self, flashsystem, wwn):
+        """
+        Detaching and re-attaching leaves the LUN mapped exactly as before.
+
+        Under dry run this still exercises the lookups and scope checks and
+        logs the two ``svctask`` commands a failover test would issue.
+        """
+        before = flashsystem.get_mappings(wwn)
+        removed = flashsystem.detach_lun(wwn)
+        assert removed == before
+
+        try:
+            if not flashsystem.dry_run:
+                assert not flashsystem.get_mappings(wwn), "LUN is still mapped"
+        finally:
+            flashsystem.attach_lun(wwn, mappings=removed)
+
+        if not flashsystem.dry_run:
+            after = flashsystem.get_mappings(wwn)
+            assert after == before, f"mappings changed: {before} -> {after}"
