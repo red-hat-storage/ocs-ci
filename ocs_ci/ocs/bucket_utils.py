@@ -38,7 +38,10 @@ from ocs_ci.utility.utils import (
     exec_cmd,
 )
 from ocs_ci.helpers.helpers import create_resource, remove_port_from_url
-from ocs_ci.ocs.resources.pod import get_noobaa_endpoint_pods
+from ocs_ci.ocs.resources.pod import (
+    get_pods_having_label,
+    Pod,
+)
 from ocs_ci.utility import version
 from ocs_ci.utility.prometheus import PrometheusAPI
 
@@ -1757,7 +1760,16 @@ def nsfs_simulate_archive_restore(nsfs_obj, object_key, days):
         f"Simulating archive restore for object '{object_key}' under "
         f"{base_path}, expiry={expiry}"
     )
-    endpoint_pod = get_noobaa_endpoint_pods()[0]
+
+    # Pick a Running endpoint pod to avoid Terminating or not-yet-Ready pods
+    # that may exist while the endpoint deployment is rolling
+    endpoint_pod = Pod(
+        **get_pods_having_label(
+            label=constants.NOOBAA_ENDPOINT_POD_LABEL,
+            namespace=config.ENV_DATA["cluster_namespace"],
+            statuses=[constants.STATUS_RUNNING],
+        )[0]
+    )
     with open(constants.NSFS_RESTORE_XATTR_SCRIPT) as f:
         script = Template(f.read()).substitute(base_path=base_path, expiry=expiry)
     result = endpoint_pod.exec_cmd_on_pod(f"python3 -c {shlex.quote(script)}")

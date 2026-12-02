@@ -11,6 +11,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     red_squad,
     runs_on_provider,
     mcg,
+    skipif_mcg_only,
 )
 from ocs_ci.framework.testlib import MCGTest, skipif_ocs_version
 from ocs_ci.ocs import constants
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 @red_squad
 @runs_on_provider
 @skipif_ocs_version("<4.23")
+@skipif_mcg_only  # Cold storage simulation is using CephFS
 class TestDeepArchive(MCGTest):
     """
     Tests for the MCG S3 Deep Archive feature (RHSTOR-8823)
