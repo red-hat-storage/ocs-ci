@@ -145,6 +145,9 @@ class FusionAccessStorage(object):
                 "san_create_lun_group is False, leaving the LUN group to the "
                 "peer cluster"
             )
+            # The wizard is what creates the Cluster CR on the owning site, so
+            # the peer has to create it itself or it never gets a GPFS daemon.
+            self.create_scale_cluster()
         self.verify_storage_backend()
         logger.info("Fusion Access SAN storage provisioning completed")
 
@@ -583,6 +586,59 @@ class FusionAccessStorage(object):
                 "Foundation is deployed on this cluster."
             )
         logger.info(f"Console plugin '{constants.ODF_CONSOLE_PLUGIN}' is enabled")
+
+    def create_scale_cluster(self):
+        """
+        Create the CNSA ``Cluster`` CR directly, without the console wizard.
+
+        On the cluster that owns the LUN group the wizard writes this CR as a
+        side effect. The peer site never runs the wizard, so without this it
+        ends up with the operators installed and no GPFS daemon at all - which
+        is not what a Metro-DR pair needs, since both sites run the daemon and
+        differ only in which of them owns the filesystem.
+
+        Idempotent: an existing Cluster is left alone rather than re-applied,
+        because the operator reconciles against it and a rewrite would restart
+        the daemon on every node.
+
+        Raises:
+            ValueError: If ``san_image_repository_name`` is not set.
+
+        """
+        from ocs_ci.ocs.resources.ocs import OCS
+
+        cluster_ocp = ocp.OCP(
+            kind=constants.IBM_STORAGE_SCALE_CLUSTER_KIND, namespace=self.namespace
+        )
+        existing = (cluster_ocp.get(dont_raise=True) or {}).get("items", [])
+        if existing:
+            logger.info(
+                f"Scale Cluster '{existing[0]['metadata']['name']}' already "
+                f"exists, leaving it alone"
+            )
+            return
+
+        image_repository_name = config.ENV_DATA.get("san_image_repository_name")
+        if not image_repository_name:
+            raise ValueError("ENV_DATA['san_image_repository_name'] must be set")
+
+        cluster_data = templating.load_yaml(constants.FUSION_ACCESS_SCALE_CLUSTER)
+        cluster_data["metadata"]["namespace"] = self.namespace
+        repository = cluster_data["spec"]["gpfsModuleManagement"]["kmm"][
+            "imageRepository"
+        ]
+        repository["registry"] = config.ENV_DATA.get(
+            "san_image_registry_url", "quay.io"
+        )
+        repository["repo"] = image_repository_name
+        repository["registrySecret"] = constants.IBM_QUAYIO_SECRET_NAME
+
+        logger.info(
+            f"Creating Scale Cluster '{cluster_data['metadata']['name']}', KMM "
+            f"will build the gpfs kmod into {repository['registry']}/"
+            f"{repository['repo']}"
+        )
+        OCS(**cluster_data).create()
 
     def lun_group_exists(self):
         """
