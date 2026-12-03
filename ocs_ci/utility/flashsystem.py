@@ -64,6 +64,7 @@ Usage::
 import logging
 import os
 import re
+from contextlib import contextmanager
 from typing import Dict, Optional
 
 import paramiko
@@ -655,21 +656,33 @@ class FlashSystem:
                 :meth:`attach_lun` to restore the LUN exactly as it was.
 
         Raises:
-            FlashSystemError: If more than one selection is given, or if the
-                selection matches no mapping.
+            FlashSystemError: If more than one selection is given, if an
+                explicit selection is empty, or if the selection matches no
+                mapping.
 
         """
-        selectors = [bool(host), bool(hosts), bool(all_hosts)]
+        # Tested against None, not truthiness: hosts=[] has to mean "nothing
+        # selected" and fail, not fall through to the default and take the
+        # whole cluster's mappings with it.
+        selectors = [host is not None, hosts is not None, bool(all_hosts)]
         if sum(selectors) > 1:
             raise FlashSystemError(
                 "detach_lun takes at most one of host, hosts or all_hosts"
             )
+        if host is not None and not host:
+            raise FlashSystemError("detach_lun was given an empty host name")
+        if hosts is not None and not hosts:
+            raise FlashSystemError(
+                "detach_lun was given an empty hosts list; omit the argument "
+                "to detach this cluster's hosts, or pass all_hosts=True to "
+                "detach every host"
+            )
 
         present = self.get_mappings(wwn, mutating=True)
-        if host:
+        if host is not None:
             mappings = [m for m in present if m["host_name"] == host]
             scope = f"host {host!r}"
-        elif hosts:
+        elif hosts is not None:
             wanted = set(hosts)
             mappings = [m for m in present if m["host_name"] in wanted]
             scope = f"hosts {sorted(wanted)}"
@@ -728,7 +741,100 @@ class FlashSystem:
                         [m["host_name"] for m in removed],
                     )
             raise
+
+        untouched = [m for m in present if m not in removed]
+        self.verify_detached(wwn, removed, remaining=untouched)
         return removed
+
+    def verify_detached(self, wwn, removed, remaining=None):
+        """
+        Confirm the array really dropped the mappings it said it dropped.
+
+        ``svctask rmvdiskhostmap`` returning no error is not proof: the CLI
+        reports per-command success, so a mapping that survives a partial
+        reconcile would otherwise be read as a clean detach and the test would
+        go on to assert against a LUN the host can still see.
+
+        Checking what is left behind matters as much as what went: under
+        Metro-DR the peer cluster's mappings are what the workload fails over
+        onto, so losing one of those silently is the worse failure of the two.
+
+        Args:
+            wwn (str): Volume WWN.
+            removed (list): Mappings that should now be gone.
+            remaining (list): Mappings that should still be in place. Skipped
+                when None.
+
+        Raises:
+            FlashSystemError: If a removed mapping is still present, or an
+                untouched one has disappeared.
+
+        """
+        if self.dry_run:
+            log.info("[dry-run] not verifying the detach, nothing was removed")
+            return
+
+        current = {m["host_name"] for m in self.get_mappings(wwn)}
+
+        survived = sorted({m["host_name"] for m in removed} & current)
+        if survived:
+            raise FlashSystemError(
+                f"The array accepted the unmap but volume with WWN "
+                f"{normalize_wwn(wwn)} is still mapped to {survived}"
+            )
+
+        if remaining is not None:
+            lost = sorted({m["host_name"] for m in remaining} - current)
+            if lost:
+                raise FlashSystemError(
+                    f"Detaching volume with WWN {normalize_wwn(wwn)} also "
+                    f"removed mappings that should have been left alone: "
+                    f"{lost}"
+                )
+
+        log.info(
+            "Verified: %d mapping(s) gone, %d left in place",
+            len(removed),
+            len(current),
+        )
+
+    @contextmanager
+    def detached_lun(self, wwn, **kwargs):
+        """
+        Detach a LUN for the duration of a block, then put it back.
+
+        The restore runs in a ``finally``, so a test that raises part way
+        through - or is interrupted - still hands the cluster back with its
+        LUN. Leaving a site unmapped is not a failure the next test recovers
+        from on its own.
+
+        Args:
+            wwn (str): Volume WWN.
+            **kwargs: Passed to :meth:`detach_lun` (``host``, ``hosts`` or
+                ``all_hosts``).
+
+        Yields:
+            list: The mappings that were removed.
+
+        """
+        removed = self.detach_lun(wwn, **kwargs)
+        try:
+            yield removed
+        finally:
+            # Re-read rather than restoring blindly: the block under test is
+            # allowed to re-attach itself, and mapping a host that already has
+            # the volume is an array error, not a no-op.
+            if self.dry_run:
+                self.attach_lun(wwn, mappings=removed)
+            else:
+                mapped = {m["host_name"] for m in self.get_mappings(wwn)}
+                missing = [m for m in removed if m["host_name"] not in mapped]
+                if missing:
+                    log.info(
+                        "Restoring %d mapping(s) on the way out of detached_lun",
+                        len(missing),
+                    )
+                    self.attach_lun(wwn, mappings=missing)
 
     def attach_lun(self, wwn, mappings=None, host=None, scsi_id=None):
         """
@@ -784,4 +890,73 @@ class FlashSystem:
                 mapping["host_name"],
                 f" at SCSI id {scsi}" if scsi not in (None, "") else "",
             )
+
+        self.verify_attached(wwn, mappings)
         return mappings
+
+    def verify_attached(self, wwn, mappings):
+        """
+        Confirm the mappings are back, on the SCSI ids they were on before.
+
+        A restore that lands on a different SCSI id is worse than one that
+        fails outright: the host sees a new device rather than the one it
+        lost, and the test reads that as the product renumbering a LUN during
+        failover. So the id is checked, not just the host.
+
+        The volume's own status is checked too, because a mapping can be
+        present while the volume behind it is offline, which looks like a
+        successful restore right up until the host tries to do I/O.
+
+        Args:
+            wwn (str): Volume WWN.
+            mappings (list): Mappings that should now exist.
+
+        Raises:
+            FlashSystemError: If a mapping is missing, landed on a different
+                SCSI id, or the volume is not online.
+
+        """
+        if self.dry_run:
+            log.info("[dry-run] not verifying the attach, nothing was mapped")
+            return
+
+        volume = self.get_volume(wwn)
+        status = volume.get("status")
+        if status and status != "online":
+            raise FlashSystemError(
+                f"Volume {volume['name']} is mapped but its status is "
+                f"{status!r}, not 'online'"
+            )
+
+        current = {m["host_name"]: m["scsi_id"] for m in self.get_mappings(wwn)}
+
+        missing = sorted(
+            m["host_name"] for m in mappings if m["host_name"] not in current
+        )
+        if missing:
+            raise FlashSystemError(
+                f"The array accepted the mapping but volume {volume['name']} "
+                f"is not mapped to {missing}"
+            )
+
+        # Only meaningful for mappings that carried an id in; attach_lun(host=...)
+        # with no scsi_id deliberately lets the array choose.
+        moved = [
+            f"{m['host_name']}: asked for {m['scsi_id']}, got "
+            f"{current[m['host_name']]}"
+            for m in mappings
+            if m.get("scsi_id") not in (None, "")
+            and str(current[m["host_name"]]) != str(m["scsi_id"])
+        ]
+        if moved:
+            raise FlashSystemError(
+                f"Volume {volume['name']} came back on different SCSI id(s): "
+                f"{'; '.join(moved)}"
+            )
+
+        log.info(
+            "Verified: volume %s is %s and mapped to %s",
+            volume["name"],
+            status or "present",
+            sorted(m["host_name"] for m in mappings),
+        )

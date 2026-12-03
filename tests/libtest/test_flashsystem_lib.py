@@ -41,6 +41,7 @@ import pytest
 
 from ocs_ci.framework import config
 from ocs_ci.framework.testlib import libtest
+from ocs_ci.ocs.exceptions import FlashSystemError
 from ocs_ci.utility.flashsystem import FlashSystem, get_localdisk_wwns
 
 log = logging.getLogger(__name__)
@@ -165,9 +166,45 @@ class TestFlashSystemLib:
         for mapping in scoped:
             assert mapping["host_name"].startswith(flashsystem.host_prefix)
 
-    def test_detach_attach_round_trip(self, request, flashsystem, wwn):
+    def test_prefix_does_not_reach_a_similarly_named_cluster(self, flashsystem):
+        """
+        Scoping by prefix stops at the name boundary.
+
+        ``mdrfaautoc1`` must not pull in ``mdrfaautoc11``'s hosts. The guard is
+        the ``-`` separator, which is the only thing standing between a scoped
+        detach and the peer cluster on a shared array.
+        """
+        prefix = flashsystem.host_prefix
+        sample = [
+            {"host_name": f"{prefix}-n1"},
+            {"host_name": f"{prefix}1-n1"},
+            {"host_name": f"{prefix}x"},
+            {"host_name": prefix},
+        ]
+        scoped = [m["host_name"] for m in flashsystem.mappings_for_cluster(sample)]
+        log.info("prefix %r selected %s out of %s", prefix, scoped, sample)
+        assert scoped == [f"{prefix}-n1", prefix]
+
+    def test_empty_selection_is_refused(self, flashsystem, wwn):
+        """
+        An empty host list must fail, not fall through to the whole cluster.
+
+        ``hosts=[]`` reads as "nothing selected". Treating it as "unspecified"
+        would quietly unmap every host of the local cluster, which is the one
+        mistake a caller cannot see in the arguments they passed.
+        """
+        with pytest.raises(FlashSystemError, match="empty hosts list"):
+            flashsystem.detach_lun(wwn, hosts=[])
+        with pytest.raises(FlashSystemError, match="empty host name"):
+            flashsystem.detach_lun(wwn, host="")
+
+    def test_detach_attach_round_trip(self, flashsystem, wwn):
         """
         Detaching and re-attaching leaves the LUN mapped exactly as before.
+
+        Uses the ``detached_lun`` context manager, which is how a failover
+        test should take a LUN away: the restore is in a ``finally``, so an
+        assertion inside the block cannot leave the cluster unmapped.
 
         Under dry run this still exercises the lookups and scope checks and
         logs the ``svctask`` commands a failover test would issue.
@@ -175,41 +212,44 @@ class TestFlashSystemLib:
         before = flashsystem.get_mappings(wwn)
         expected = flashsystem.mappings_for_cluster(before)
 
-        def restore():
-            """
-            Re-map anything still missing, whatever went wrong above.
-            """
-            if flashsystem.dry_run:
-                return
-            mapped = {m["host_name"] for m in flashsystem.get_mappings(wwn)}
-            missing = [m for m in before if m["host_name"] not in mapped]
-            if missing:
-                log.warning("Restoring %d mapping(s) left behind", len(missing))
-                flashsystem.attach_lun(wwn, mappings=missing)
-
-        # Registered before the first removal, so a detach that fails part way
-        # through is still cleaned up.
-        request.addfinalizer(restore)
-
-        removed = flashsystem.detach_lun(wwn)
-        assert removed == expected, (
-            f"detach_lun went outside this cluster: removed "
-            f"{[m['host_name'] for m in removed]}, expected "
-            f"{[m['host_name'] for m in expected]}"
-        )
-
-        if not flashsystem.dry_run:
-            still_mapped = {m["host_name"] for m in flashsystem.get_mappings(wwn)}
-            detached = {m["host_name"] for m in removed}
-            assert not still_mapped & detached, "LUN is still mapped to a detached host"
-            peer = {m["host_name"] for m in before} - detached
-            assert still_mapped == peer, (
-                f"the peer cluster lost mappings too: expected {sorted(peer)}, "
-                f"found {sorted(still_mapped)}"
+        with flashsystem.detached_lun(wwn) as removed:
+            assert removed == expected, (
+                f"detach_lun went outside this cluster: removed "
+                f"{[m['host_name'] for m in removed]}, expected "
+                f"{[m['host_name'] for m in expected]}"
             )
-
-        flashsystem.attach_lun(wwn, mappings=removed)
+            if not flashsystem.dry_run:
+                still_mapped = {m["host_name"] for m in flashsystem.get_mappings(wwn)}
+                detached = {m["host_name"] for m in removed}
+                assert (
+                    not still_mapped & detached
+                ), "LUN is still mapped to a detached host"
+                peer = {m["host_name"] for m in before} - detached
+                assert still_mapped == peer, (
+                    f"the peer cluster lost mappings too: expected "
+                    f"{sorted(peer)}, found {sorted(still_mapped)}"
+                )
 
         if not flashsystem.dry_run:
             after = flashsystem.get_mappings(wwn)
             assert after == before, f"mappings changed: {before} -> {after}"
+
+    def test_detached_lun_restores_after_a_failure(self, flashsystem, wwn):
+        """
+        The context manager puts the LUN back even when the block raises.
+
+        This is the property the failover tests depend on - a crashing test
+        must not be the reason the next one has no storage.
+        """
+        before = flashsystem.get_mappings(wwn)
+
+        with pytest.raises(RuntimeError, match="deliberate"):
+            with flashsystem.detached_lun(wwn):
+                raise RuntimeError("deliberate failure inside the detached block")
+
+        if not flashsystem.dry_run:
+            after = flashsystem.get_mappings(wwn)
+            assert after == before, (
+                f"the LUN was not restored after a failing block: "
+                f"{before} -> {after}"
+            )
