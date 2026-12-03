@@ -3,12 +3,14 @@ Fusion Access migration-tool test.
 
 Automates the migration Job flow:
 
-  1. Export cluster pull-secret from openshift-config
-  2. ``oc image extract`` resources.yaml from DEPLOYMENT.migration_tool_image
-  3. ``oc image extract`` migration-job.yaml from the same image
-  4. ``oc apply -f resources.yaml``
-  5. ``oc apply -f migration-job.yaml``
-  6. Wait for Job(s) in migration-job.yaml to complete
+  1. Create ``fusion-pullsecret`` in ibm-fusion-access from
+     ``config.AUTH["ibm_entitlement_key"]``
+  2. Export cluster pull-secret from openshift-config
+  3. ``oc image extract`` resources.yaml from DEPLOYMENT.migration_tool_image
+  4. ``oc image extract`` migration-job.yaml from the same image
+  5. ``oc apply -f resources.yaml``
+  6. ``oc apply -f migration-job.yaml``
+  7. Wait for Job(s) in migration-job.yaml to complete
 
 The container image is intentionally not hardcoded — custom builds use different
 tags. Provide ``DEPLOYMENT.migration_tool_image`` via conf (see
@@ -63,12 +65,13 @@ class TestFusionAccessMigration(ManageTest):
           - ``DEPLOYMENT.migration_tool_image`` set to the build-team image
 
         Steps:
-          1. Export pull-secret from openshift-config
-          2. Extract /migration-tool/resources.yaml from the configured image
-          3. Extract /migration-tool/migration-job.yaml from the same image
-          4. Apply resources.yaml
-          5. Apply migration-job.yaml
-          6. Wait for Job(s) defined in migration-job.yaml to complete
+          1. Create fusion-pullsecret from config.AUTH ibm_entitlement_key
+          2. Export pull-secret from openshift-config
+          3. Extract /migration-tool/resources.yaml from the configured image
+          4. Extract /migration-tool/migration-job.yaml from the same image
+          5. Apply resources.yaml
+          6. Apply migration-job.yaml
+          7. Wait for Job(s) defined in migration-job.yaml to complete
         """
         image = _skip_without_migration_tool_image()
         logger.test_step(f"Run Fusion Access migration tool using image '{image}'")
