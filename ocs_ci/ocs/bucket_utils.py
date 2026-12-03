@@ -1630,7 +1630,7 @@ def s3_put_object(
     data,
     content_type="",
     content_encoding="",
-    storage_class="",
+    **kwargs,
 ):
     """
     Simple Boto3 client based Put object
@@ -1641,22 +1641,22 @@ def s3_put_object(
         object_key (str): Unique object Identifier
         data (str): string content to write to a new S3 object
         content_type (str): Type of object data. eg: html, txt etc,
-        storage_class (str): S3 storage class. eg: STANDARD, DEEP_ARCHIVE
+        content_encoding (str): Content encoding of the object data
+        **kwargs: Additional boto3 put_object parameters, e.g.
+            StorageClass="DEEP_ARCHIVE"
 
     Returns:
         dict : Put object response
 
     """
-    kwargs = dict(
+    return s3_obj.s3_client.put_object(
         Bucket=bucketname,
         Key=object_key,
         Body=data,
         ContentType=content_type,
         ContentEncoding=content_encoding,
+        **kwargs,
     )
-    if storage_class:
-        kwargs["StorageClass"] = storage_class
-    return s3_obj.s3_client.put_object(**kwargs)
 
 
 def s3_get_object(s3_obj, bucketname, object_key, versionid=""):

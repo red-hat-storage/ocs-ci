@@ -13,7 +13,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     mcg,
     skipif_mcg_only,
 )
-from ocs_ci.framework.testlib import MCGTest, skipif_ocs_version
+from ocs_ci.framework.testlib import MCGTest
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.bucket_utils import (
     restore_archived_object,
@@ -33,7 +33,6 @@ logger = logging.getLogger(__name__)
 @mcg
 @red_squad
 @runs_on_provider
-@skipif_ocs_version("<4.23")
 @skipif_mcg_only  # Cold storage simulation is using CephFS
 class TestDeepArchive(MCGTest):
     """
@@ -168,7 +167,7 @@ class TestDeepArchive(MCGTest):
             obc.bucket_name,
             archive_key,
             archive_data,
-            storage_class=deep_archive,
+            StorageClass=deep_archive,
         )
 
         # 2. Put a standard object to the bucket
