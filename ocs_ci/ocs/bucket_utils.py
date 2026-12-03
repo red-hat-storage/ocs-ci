@@ -832,12 +832,14 @@ def cli_create_gcp_sts_backingstore(
     Create a new backingstore of type google-cloud-storage-sts via the NooBaa
     CLI, passing the four WIF parameters inline so NooBaa auto-creates a new
     secret with external_account credentials.
+
     Args:
         mcg_obj (MCG): Used for execution for the NooBaa CLI command
         cld_mgr (CloudManager): holds GCP STS (WIF) credentials for backingstore creation
         backingstore_name (str): backingstore name
         uls_name (str): underlying storage name
         region (str): which region to create backingstore (should be the same as uls)
+
     """
     mcg_obj.exec_mcg_cmd(
         f"backingstore create google-cloud-storage-sts {backingstore_name} "
