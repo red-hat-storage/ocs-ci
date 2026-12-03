@@ -1799,6 +1799,10 @@ def check_or_assign_drpolicy_for_discovered_vms_via_ui(
                     # The radio button value is the DRPC resource name.
                     # Standalone enrollment creates a DRPC named
                     # '{protection_name}-drpc'; try both forms.
+                    assert protection_name is not None, (
+                        "protection_name must be set when selecting an existing "
+                        "shared DRPC radio button"
+                    )
                     drpc_radio_locator = (
                         f"//input[@name='radioGroup']"
                         f"[@value='{protection_name}' or "
@@ -1943,17 +1947,17 @@ def remove_drprotection_for_discovered_vm_via_ui(
                 " | //*[contains(@class, 'perspective-switcher')]//button",
             )
             switcher_found = True
-            if "fleet virtualization" in switcher_el.text.strip().lower():
+            switcher_text = switcher_el.text.strip().lower()
+            if (
+                "fleet virtualization" in switcher_text
+                or "fleet management" in switcher_text
+            ):
                 still_in_fleet_virt = True
-        except Exception:
+        except NoSuchElementException:
             pass
         if not switcher_found and not still_in_fleet_virt:
             still_in_fleet_virt = acm_obj.check_element_presence(
-                (
-                    By.XPATH,
-                    "//nav[@data-test-id="
-                    "'fleet-virtualization-perspective-perspective-nav']",
-                ),
+                acm_loc["fleet-virt-nav"],
                 timeout=5,
             )
         if not still_in_fleet_virt:
@@ -2037,22 +2041,21 @@ def navigate_using_fleet_virtualization(acm_obj):
         )
         switcher_text = switcher_el.text.strip().lower()
         switcher_found = True
-        if "fleet virtualization" in switcher_text:
+        if (
+            "fleet virtualization" in switcher_text
+            or "fleet management" in switcher_text
+        ):
             already_in_fleet_virt = True
         else:
             log.info(
                 f"Perspective switcher shows '{switcher_el.text.strip()}', "
                 "need to switch to Fleet Virtualization"
             )
-    except Exception:
+    except NoSuchElementException:
         pass
     if not switcher_found and not already_in_fleet_virt:
         fleet_virt_nav_visible = acm_obj.check_element_presence(
-            (
-                By.XPATH,
-                "//nav[@data-test-id="
-                "'fleet-virtualization-perspective-perspective-nav']",
-            ),
+            acm_loc["fleet-virt-nav"],
             timeout=5,
         )
         if fleet_virt_nav_visible:

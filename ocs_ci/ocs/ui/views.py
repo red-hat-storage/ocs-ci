@@ -1260,6 +1260,12 @@ acm_page_nav_421 = {
         "//h2[normalize-space()='Fleet Virtualization']",
         By.XPATH,
     ),
+    # Sidebar nav rendered when the Fleet Virtualization perspective is active.
+    # Used to detect whether the perspective switch already happened.
+    "fleet-virt-nav": (
+        "//nav[@data-test-id='fleet-virtualization-perspective-perspective-nav']",
+        By.XPATH,
+    ),
 }
 
 acm_configuration = {

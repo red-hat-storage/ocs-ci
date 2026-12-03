@@ -235,11 +235,12 @@ class TestACMKubevirtDRIntergration:
             vrg_name=resource_name,
             skip_replication_resources=True,
         )
-        dr_helpers.wait_for_cnv_workload(
-            vm_name=cnv_workloads[0].vm_name,
-            namespace=cnv_workloads[0].workload_namespace,
-            phase=constants.STATUS_RUNNING,
-        )
+        for cnv_wl in cnv_workloads:
+            dr_helpers.wait_for_cnv_workload(
+                vm_name=cnv_wl.vm_name,
+                namespace=cnv_wl.workload_namespace,
+                phase=constants.STATUS_RUNNING,
+            )
 
         secondary_cluster_name = dr_helpers.get_current_secondary_cluster_name(
             cnv_workloads[0].workload_namespace,
@@ -340,7 +341,7 @@ class TestACMKubevirtDRIntergration:
         wait_for_nodes_status(
             [node.name for node in active_primary_cluster_node_objs], timeout=900
         )
-        wait_for_pods_to_be_running(timeout=420, sleep=15)
+        assert wait_for_pods_to_be_running(timeout=420, sleep=15)
         logger.assertion("ceph_health_check: expected=True")
         assert ceph_health_check(tries=10, delay=30)
 
@@ -1025,7 +1026,7 @@ class TestACMKubevirtDRIntergration:
         wait_for_nodes_status(
             [node.name for node in active_primary_cluster_node_objs], timeout=900
         )
-        wait_for_pods_to_be_running(timeout=420, sleep=15)
+        assert wait_for_pods_to_be_running(timeout=420, sleep=15)
         logger.assertion("ceph_health_check: expected=True")
         assert ceph_health_check(tries=10, delay=30)
 

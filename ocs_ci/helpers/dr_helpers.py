@@ -5282,7 +5282,10 @@ def wait_for_managed_cluster_unreachable(cluster_name, timeout=600, sleep=15):
                 .get("status", {})
                 .get("conditions", [])
             )
-        except Exception:
+        except Exception as exc:
+            logger.debug(
+                "Transient error polling ManagedCluster '%s': %s", cluster_name, exc
+            )
             return False
         for condition in conditions:
             if condition.get("type") == "ManagedClusterConditionAvailable":
@@ -5296,11 +5299,14 @@ def wait_for_managed_cluster_unreachable(cluster_name, timeout=600, sleep=15):
                     return True
         return False
 
-    from ocs_ci.utility.utils import TimeoutSampler
-
-    for reachable in TimeoutSampler(timeout=timeout, sleep=sleep, func=_is_unreachable):
-        if reachable:
-            break
-        logger.info(f"Managed cluster '{cluster_name}' still reachable, retrying...")
-
-    config.switch_ctx(restore_index)
+    try:
+        for reachable in TimeoutSampler(
+            timeout=timeout, sleep=sleep, func=_is_unreachable
+        ):
+            if reachable:
+                break
+            logger.info(
+                f"Managed cluster '{cluster_name}' still reachable, retrying..."
+            )
+    finally:
+        config.switch_ctx(restore_index)
