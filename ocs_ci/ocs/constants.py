@@ -4413,6 +4413,9 @@ FUSION_ACCESS_MULTIPATH_MC = os.path.join(
     TEMPLATE_DEPLOYMENT_DIR_FUSION_ACCESS, "multipath_machineconfig.yaml"
 )
 FUSION_ACCESS_MULTIPATH_MC_NAME = "99-worker-fusion-access-multipath"
+FUSION_ACCESS_SCALE_CLUSTER = os.path.join(
+    TEMPLATE_DEPLOYMENT_DIR_FUSION_ACCESS, "scale_cluster.yaml"
+)
 
 CONFIRM_DELETION_ANNOTATION = "uninstall.ocs.openshift.io/confirm-deletion"
 
