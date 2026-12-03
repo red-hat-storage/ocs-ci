@@ -61,7 +61,7 @@ from ocs_ci.framework import config
 from ocs_ci.utility.iscsi_config import iscsi_setup
 from ocs_ci.framework.logger_helper import log_step
 from ocs_ci.helpers.dr_helpers import (
-    configure_drcluster_for_fencing,
+    # configure_drcluster_for_fencing,
     configure_submariner_lighthouse_import_namespace_deny_list,
     get_cluster_set_name,
     create_service_exporter,
@@ -221,7 +221,7 @@ from ocs_ci.utility.vsphere_nodes import update_ntp_compute_nodes
 from ocs_ci.helpers import helpers
 from ocs_ci.helpers.helpers import (
     get_default_storage_class,
-    update_volsync_channel,
+    # update_volsync_channel,
 )
 from ocs_ci.ocs.ui.helpers_ui import ui_deployment_conditions
 from ocs_ci.utility.ibmcloud import run_ibmcloud_cmd
@@ -6070,27 +6070,28 @@ class MDRMultiClusterDROperatorsDeploy(MultiClusterDROperatorsDeploy):
     def deploy(self):
         # We need multicluster orchestrator on both the active/passive ACM clusters
         acm_indexes = get_all_acm_indexes()
-        for i in acm_indexes:
-            config.switch_ctx(i)
-            if self.check_mco_presence_and_version():
-                continue
-            if config.ENV_DATA.get("setup_fdf_catsrc_for_hub"):
-                setup_fdf_catsrc_for_hub()
-            self.deploy_dr_multicluster_orchestrator(
-                use_fdf_catsrc=bool(config.ENV_DATA.get("setup_fdf_catsrc_for_hub"))
-            )
-            # Enable MCO console plugin
-            enable_mco_console_plugin()
+        # for i in acm_indexes:
+        #     config.switch_ctx(i)
+        #     if self.check_mco_presence_and_version():
+        #         continue
+        #     if config.ENV_DATA.get("setup_fdf_catsrc_for_hub"):
+        #         setup_fdf_catsrc_for_hub()
+        #     self.deploy_dr_multicluster_orchestrator(
+        #         use_fdf_catsrc=bool(config.ENV_DATA.get("setup_fdf_catsrc_for_hub"))
+        #     )
+        #     # Enable MCO console plugin
+        #     enable_mco_console_plugin()
         # Configure mirror peer
         config.switch_acm_ctx()
-        self.configure_mirror_peer()
-        self.apply_custom_ramen_image()
+        # TODO: Tempoprary commenting to continue setup
+        # self.configure_mirror_peer()
+        # self.apply_custom_ramen_image()
         # Deploy dr policy
-        self.deploy_dr_policy()
-        if not config.is_provider_exist():
-            update_volsync_channel()
-        # Configure DRClusters for fencing automation
-        configure_drcluster_for_fencing()
+        # self.deploy_dr_policy()
+        # if not config.is_provider_exist():
+        #     update_volsync_channel()
+        # # Configure DRClusters for fencing automation
+        # configure_drcluster_for_fencing()
 
         # Enable cluster backup on both ACMs
         for i in acm_indexes:
