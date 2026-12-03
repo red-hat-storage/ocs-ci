@@ -6336,16 +6336,17 @@ def enable_huge_pages():
         + config.ENV_DATA["master_replicas"]
         + config.ENV_DATA.get("infra_replicas", 0)
     )
-    if not len(get_nodes(node_type=constants.WORKER_MACHINE)):
-        timeout = _mcp_timeout_for_node_count(num_nodes)
-        wait_for_machineconfigpool_status(
-            node_type=constants.MASTER_MACHINE, timeout=timeout
-        )
-    else:
-        timeout = _mcp_timeout_for_node_count(num_nodes)
-        wait_for_machineconfigpool_status(
-            node_type=constants.WORKER_MACHINE, timeout=timeout
-        )
+    timeout = _mcp_timeout_for_node_count(num_nodes)
+    worker_nodes = retry(
+        (CommandFailed, TimeoutExpiredError, AssertionError),
+        tries=6,
+        delay=5,
+        backoff=2,
+    )(get_nodes)(node_type=constants.WORKER_MACHINE)
+    node_type = (
+        constants.MASTER_MACHINE if not len(worker_nodes) else constants.WORKER_MACHINE
+    )
+    wait_for_machineconfigpool_status(node_type=node_type, timeout=timeout)
 
 
 def _mcp_timeout_for_node_count(num_nodes):
@@ -6390,16 +6391,17 @@ def disable_huge_pages():
         + config.ENV_DATA["master_replicas"]
         + config.ENV_DATA.get("infra_replicas", 0)
     )
-    if not len(get_nodes(node_type=constants.WORKER_MACHINE)):
-        timeout = _mcp_timeout_for_node_count(num_nodes)
-        wait_for_machineconfigpool_status(
-            node_type=constants.MASTER_MACHINE, timeout=timeout
-        )
-    else:
-        timeout = _mcp_timeout_for_node_count(num_nodes)
-        wait_for_machineconfigpool_status(
-            node_type=constants.WORKER_MACHINE, timeout=timeout
-        )
+    timeout = _mcp_timeout_for_node_count(num_nodes)
+    worker_nodes = retry(
+        (CommandFailed, TimeoutExpiredError, AssertionError),
+        tries=6,
+        delay=5,
+        backoff=2,
+    )(get_nodes)(node_type=constants.WORKER_MACHINE)
+    node_type = (
+        constants.MASTER_MACHINE if not len(worker_nodes) else constants.WORKER_MACHINE
+    )
+    wait_for_machineconfigpool_status(node_type=node_type, timeout=timeout)
 
 
 def encode(message):
