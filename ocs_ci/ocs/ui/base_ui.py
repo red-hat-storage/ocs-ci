@@ -1625,11 +1625,17 @@ def close_browser():
     try:
         take_screenshot("close_browser")
         copy_dom("close_browser")
-        SeleniumDriver().quit()
     except InvalidSessionIdException:
         # when browser session is closed unexpectedly or session timeout occurs take_screenshot or copy_dom will fail
         logger.error("InvalidSessionIdException occurred")
-        pass
+    except WebDriverException as e:
+        # e.g. "tab crashed" - the browser tab is unusable, but the session
+        # still has to be quit so the teardown does not fail and the driver is not leaked
+        logger.error(f"Failed to take screenshot/copy DOM before closing browser: {e}")
+    try:
+        SeleniumDriver().quit()
+    except WebDriverException as e:
+        logger.error(f"Failed to quit browser session: {e}")
     SeleniumDriver.remove_instance()
     time.sleep(10)
     garbage_collector_webdriver()
