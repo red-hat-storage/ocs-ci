@@ -584,6 +584,21 @@ class FusionAccessStorage(object):
             )
         logger.info(f"Console plugin '{constants.ODF_CONSOLE_PLUGIN}' is enabled")
 
+    def lun_group_exists(self):
+        """
+        Report whether the LUN group has already been created on this cluster.
+
+        The wizard has no notion of an existing group, so re-running it where
+        one is already present is how a re-run turns into a second group or a
+        disturbed filesystem. The Filesystem CR is the thing the wizard
+        produces, so its presence is what makes the step skippable.
+
+        Returns:
+            bool: True if a Filesystem named after the LUN group exists.
+
+        """
+        return self.lun_group_name in self.get_filesystem_names()
+
     def create_lun_group_via_ui(self):
         """
         Drive the OpenShift console wizard to connect the SAN and create a LUN group.
@@ -591,9 +606,19 @@ class FusionAccessStorage(object):
         Creating the LUN group is what triggers the Fusion Access operator to create
         the Cluster, Daemon, LocalDisk and Filesystem resources in the backend, so
         nothing below this point applies those CRs directly.
+
+        Skipped when the LUN group is already there, which is what makes a
+        re-run of the deployment safe on a cluster that got this far before.
         """
         from ocs_ci.ocs.ui.base_ui import login_ui, close_browser
         from ocs_ci.ocs.ui.page_objects.fusion_access_ui import FusionAccessUI
+
+        if self.lun_group_exists():
+            logger.info(
+                f"LUN group '{self.lun_group_name}' already exists, skipping the "
+                f"console wizard; verify_storage_backend still checks its health"
+            )
+            return
 
         self.verify_console_plugin_enabled()
 
