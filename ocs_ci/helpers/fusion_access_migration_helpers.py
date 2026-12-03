@@ -15,16 +15,52 @@ import tempfile
 import yaml
 
 from ocs_ci.framework import config
-from ocs_ci.ocs import constants
+from ocs_ci.ocs import constants, defaults
 from ocs_ci.ocs.exceptions import ResourceNotFoundError
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.job import wait_for_job_completion
-from ocs_ci.utility.utils import create_directory_path, exec_cmd
+from ocs_ci.utility.utils import create_directory_path, exec_cmd, load_auth_config
 
 logger = logging.getLogger(__name__)
 
 MIGRATION_TOOL_RESOURCES_PATH = "/migration-tool/resources.yaml"
 MIGRATION_TOOL_JOB_PATH = "/migration-tool/migration-job.yaml"
+FUSION_PULLSECRET_NAME = "fusion-pullsecret"
+
+
+def get_ibm_entitlement_key():
+    """
+    Resolve the IBM entitlement key from AUTH config.
+
+    Looks up ``ibm_entitlement_key`` in this order:
+      1. ``config.AUTH`` (from ``--ocsci-conf`` AUTH sections)
+      2. ``data/auth.yaml`` via ``load_auth_config()`` (``AUTH`` section or top-level)
+
+    Returns:
+        str: IBM entitlement key
+
+    Raises:
+        ValueError: If the key is not found in any AUTH source
+    """
+    key = config.AUTH.get("ibm_entitlement_key")
+    if key:
+        return key
+
+    auth_file = load_auth_config() or {}
+    key = (auth_file.get("AUTH") or {}).get("ibm_entitlement_key") or auth_file.get(
+        "ibm_entitlement_key"
+    )
+    if key:
+        logger.info("Loaded ibm_entitlement_key from data/auth.yaml")
+        return key
+
+    raise ValueError(
+        "ibm_entitlement_key is not set. Add it under AUTH in your ocsci conf "
+        "or data/auth.yaml, for example:\n"
+        "AUTH:\n"
+        '  ibm_entitlement_key: "<ocs-qe entitlement key>"\n'
+        "Cannot create fusion-pullsecret."
+    )
 
 
 def get_migration_tool_image():
@@ -45,6 +81,57 @@ def get_migration_tool_image():
             "(see conf/ocsci/fusion_access_migration.yaml)."
         )
     return image
+
+
+def create_fusion_pull_secret(namespace=None):
+    """
+    Create the ``fusion-pullsecret`` generic secret in the Fusion Access
+    namespace using the IBM entitlement key from ``config.AUTH``.
+
+    Equivalent to::
+
+        oc -n ibm-fusion-access create secret generic fusion-pullsecret \\
+            --from-literal=ibm-entitlement-key=<entitlement-key-value>
+
+    The key is resolved via :func:`get_ibm_entitlement_key` (ocs-qe AUTH /
+    ``data/auth.yaml``).
+
+    Args:
+        namespace (str): Target namespace. Defaults to
+            ``defaults.FUSION_ACCESS_NAMESPACE``.
+
+    Returns:
+        str: Name of the created (or existing) secret
+
+    Raises:
+        ValueError: If ``ibm_entitlement_key`` is not set in AUTH
+    """
+    namespace = namespace or defaults.FUSION_ACCESS_NAMESPACE
+    ibm_entitlement_key = get_ibm_entitlement_key()
+
+    ocp = OCP(kind="Secret", namespace=namespace)
+    if ocp.is_exist(resource_name=FUSION_PULLSECRET_NAME):
+        logger.info(
+            f"Secret '{FUSION_PULLSECRET_NAME}' already exists in "
+            f"namespace '{namespace}', skipping creation"
+        )
+        return FUSION_PULLSECRET_NAME
+
+    logger.info(
+        f"Creating '{FUSION_PULLSECRET_NAME}' in namespace '{namespace}' "
+        "from config.AUTH ibm_entitlement_key"
+    )
+    ocp.exec_oc_cmd(
+        command=(
+            f"create secret generic {FUSION_PULLSECRET_NAME} "
+            f"--from-literal=ibm-entitlement-key={ibm_entitlement_key}"
+        ),
+        secrets=[ibm_entitlement_key],
+    )
+    logger.info(
+        f"Secret '{FUSION_PULLSECRET_NAME}' created successfully in '{namespace}'"
+    )
+    return FUSION_PULLSECRET_NAME
 
 
 def export_cluster_pull_secret(dest_path=None):
@@ -160,8 +247,8 @@ def run_fusion_access_migration_tool(
     image=None, work_dir=None, wait_for_jobs=True, job_timeout=1800, insecure=False
 ):
     """
-    End-to-end: export pull-secret, extract migration manifests, apply them,
-    optionally wait for Job completion.
+    End-to-end: create fusion-pullsecret, export cluster pull-secret, extract
+    migration manifests, apply them, optionally wait for Job completion.
 
     Args:
         image (str): Migration-tool image. Defaults to
@@ -177,6 +264,7 @@ def run_fusion_access_migration_tool(
 
             {
                 "image": "...",
+                "fusion_pullsecret": "fusion-pullsecret",
                 "pull_secret": "...",
                 "resources_yaml": "...",
                 "migration_job_yaml": "...",
@@ -190,6 +278,8 @@ def run_fusion_access_migration_tool(
             prefix="fa-migration-tool-", dir=os.path.abspath(cluster_path)
         )
     create_directory_path(work_dir)
+
+    fusion_pullsecret = create_fusion_pull_secret()
 
     pull_secret = export_cluster_pull_secret(
         dest_path=os.path.join(work_dir, "pull-secret.json")
@@ -243,6 +333,7 @@ def run_fusion_access_migration_tool(
 
     return {
         "image": image,
+        "fusion_pullsecret": fusion_pullsecret,
         "pull_secret": pull_secret,
         "resources_yaml": resources_yaml,
         "migration_job_yaml": migration_job_yaml,
