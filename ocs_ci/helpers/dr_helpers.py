@@ -5028,3 +5028,190 @@ def configure_submariner_lighthouse_import_namespace_deny_list():
             )
     finally:
         config.switch_ctx(restore_index)
+
+
+def assert_recipe_structure(recipe_yaml):
+    """
+    Assert that a parsed Recipe YAML has the minimum required structure.
+
+    Validates apiVersion, kind, metadata, spec.groups, spec.workflows,
+    spec.volumes shape, spec.hooks correctness (exec/scale use 'ops';
+    check hooks use 'chks'), and slash notation in workflow sequences.
+
+    Can be reused from any test that generates or applies a DR Recipe.
+
+    Args:
+        recipe_yaml (dict): Parsed Recipe manifest.
+
+    Raises:
+        AssertionError: When the Recipe does not satisfy CRD requirements.
+    """
+    assert recipe_yaml is not None, "OLS response did not contain valid YAML"
+    assert (
+        recipe_yaml.get("apiVersion") == "ramendr.openshift.io/v1alpha1"
+    ), f"Unexpected apiVersion: {recipe_yaml.get('apiVersion')}"
+    assert (
+        recipe_yaml.get("kind") == "Recipe"
+    ), f"Expected kind 'Recipe', got: {recipe_yaml.get('kind')}"
+    assert isinstance(recipe_yaml.get("metadata"), dict), (
+        "Recipe must have a metadata mapping, got: " f"{recipe_yaml.get('metadata')!r}"
+    )
+    assert "name" in recipe_yaml["metadata"], (
+        "Recipe metadata must include 'name', got: " f"{recipe_yaml['metadata']!r}"
+    )
+    spec = recipe_yaml.get("spec", {})
+    assert isinstance(spec, dict), (
+        "Recipe spec must be a mapping, got: " f"{type(spec).__name__!r}"
+    )
+    assert "groups" in spec, "Recipe spec must contain 'groups'"
+    assert "workflows" in spec, "Recipe spec must contain 'workflows'"
+
+    def _assert_included_namespaces(entry, path):
+        # includedNamespaces is optional here; when present it must be a list
+        # of strings so callers can safely test namespace membership.
+        if "includedNamespaces" not in entry:
+            return
+        namespaces = entry["includedNamespaces"]
+        assert isinstance(namespaces, list) and all(
+            isinstance(ns, str) for ns in namespaces
+        ), f"Recipe {path}.includedNamespaces must be a list of strings, got: {namespaces!r}"
+
+    groups = spec["groups"]
+    assert isinstance(
+        groups, list
+    ), f"Recipe spec.groups must be a list, got: {type(groups).__name__!r}"
+    for gi, group in enumerate(groups):
+        assert isinstance(group, dict), (
+            f"Recipe spec.groups[{gi}] must be a mapping, got: "
+            f"{type(group).__name__!r}"
+        )
+        _assert_included_namespaces(group, f"spec.groups[{gi}]")
+
+    workflows = spec["workflows"]
+    assert isinstance(
+        workflows, list
+    ), f"Recipe spec.workflows must be a list, got: {type(workflows).__name__!r}"
+    for i, workflow in enumerate(workflows):
+        assert isinstance(workflow, dict), (
+            f"Recipe spec.workflows[{i}] must be a mapping, got: "
+            f"{type(workflow).__name__!r}"
+        )
+        assert (
+            "name" in workflow
+        ), f"Recipe spec.workflows[{i}] must contain a 'name' key, got: {workflow!r}"
+    workflow_names = [w["name"] for w in workflows]
+    assert "backup" in workflow_names, "Recipe must have a 'backup' workflow"
+    assert "restore" in workflow_names, "Recipe must have a 'restore' workflow"
+
+    # Validate spec.volumes: the CRD requires a single object (mapping), not a list.
+    if "volumes" in spec:
+        if not isinstance(spec["volumes"], dict):
+            logger.error(
+                f"Recipe spec.volumes was generated as {type(spec['volumes']).__name__} "
+                f"instead of a mapping object: {spec['volumes']!r}"
+            )
+        assert isinstance(spec["volumes"], dict), (
+            "Recipe spec.volumes must be a single mapping object, not a list. "
+            "Generated an invalid volumes structure: "
+            f"{type(spec['volumes']).__name__!r}"
+        )
+        _assert_included_namespaces(spec["volumes"], "spec.volumes")
+
+    # Validate spec.hooks per hook type:
+    #   - type: exec / scale  -> 'ops' list; command must be a string
+    #   - type: check         -> 'chks' list; condition must be a string
+    hooks = spec.get("hooks", [])
+    assert isinstance(
+        hooks, list
+    ), f"Recipe spec.hooks must be a list, got: {type(hooks).__name__!r}"
+    for hi, hook in enumerate(hooks):
+        assert isinstance(hook, dict), (
+            f"Recipe spec.hooks[{hi}] must be a mapping, got: "
+            f"{type(hook).__name__!r}"
+        )
+        hook_type = hook.get("type", "")
+
+        if hook_type == "check":
+            # check hooks must use 'chks', not 'ops'
+            if "ops" in hook:
+                logger.error(
+                    f"Check hook '{hook.get('name')}' generated with 'ops' instead of 'chks'. "
+                    f"Hook keys: {list(hook.keys())}"
+                )
+            assert "ops" not in hook, (
+                f"Recipe spec.hooks[{hi}] (type: check) must not use 'ops'; "
+                f"use 'chks' instead."
+            )
+            if "chks" not in hook:
+                logger.error(
+                    f"Check hook '{hook.get('name')}' generated without 'chks'. "
+                    f"Hook keys: {list(hook.keys())}"
+                )
+            assert "chks" in hook, (
+                f"Recipe spec.hooks[{hi}] (type: check) must contain a 'chks' key, "
+                f"got keys: {list(hook.keys())}"
+            )
+            assert isinstance(hook["chks"], list), (
+                f"Recipe spec.hooks[{hi}].chks must be a list, "
+                f"got: {type(hook['chks']).__name__!r}"
+            )
+            for ci, chk in enumerate(hook["chks"]):
+                assert isinstance(
+                    chk, dict
+                ), f"Recipe spec.hooks[{hi}].chks[{ci}] must be a mapping"
+                assert "condition" in chk, (
+                    f"Recipe spec.hooks[{hi}].chks[{ci}] must contain a 'condition' key, "
+                    f"got: {chk!r}"
+                )
+                assert isinstance(chk["condition"], str), (
+                    f"Recipe spec.hooks[{hi}].chks[{ci}].condition must be a string, "
+                    f"got: {type(chk['condition']).__name__!r}"
+                )
+        else:
+            # exec / scale hooks use 'ops'; command must be a string
+            ops = hook.get("ops", [])
+            assert isinstance(
+                ops, list
+            ), f"Recipe spec.hooks[{hi}].ops must be a list, got: {type(ops).__name__!r}"
+            for oi, op in enumerate(ops):
+                assert isinstance(
+                    op, dict
+                ), f"Recipe spec.hooks[{hi}].ops[{oi}] must be a mapping"
+                if "command" in op:
+                    if not isinstance(op["command"], str):
+                        logger.error(
+                            f"hooks[{hi}].ops[{oi}].command generated as "
+                            f"{type(op['command']).__name__} "
+                            f"instead of a string: {op['command']!r}"
+                        )
+                    assert isinstance(op["command"], str), (
+                        f"Recipe spec.hooks[{hi}].ops[{oi}].command must be a plain "
+                        f"string, not a list. Generated: {op['command']!r}"
+                    )
+
+    # Validate workflow sequence entries use slash notation for hook references
+    # (hook: <hook-name>/<op-or-chk-name>) — required by the Recipe CRD.
+    for wi, workflow in enumerate(workflows):
+        sequence = workflow.get("sequence", [])
+        assert isinstance(sequence, list), (
+            f"Recipe spec.workflows[{wi}].sequence must be a list, got: "
+            f"{type(sequence).__name__!r}"
+        )
+        for si, step in enumerate(sequence):
+            assert isinstance(step, dict), (
+                f"Recipe spec.workflows[{wi}].sequence[{si}] must be a mapping, "
+                f"got: {type(step).__name__!r}"
+            )
+            if "hook" in step:
+                hook_ref = step["hook"]
+                if "/" not in str(hook_ref):
+                    logger.error(
+                        f"Workflow '{workflow.get('name')}' generated with bare hook "
+                        f"reference '{hook_ref}' "
+                        f"(expected '<hook-name>/<op-or-chk-name>'). "
+                        f"Full sequence: {workflow.get('sequence')}"
+                    )
+                assert "/" in str(hook_ref), (
+                    f"Workflow '{workflow.get('name')}' hook reference '{hook_ref}' "
+                    f"must use slash notation '<hook-name>/<op-or-chk-name>'."
+                )
