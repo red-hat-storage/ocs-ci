@@ -7,10 +7,12 @@ import logging
 import os
 import shlex
 import time
+from string import Template
 
 from subprocess import TimeoutExpired
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import boto3
@@ -36,6 +38,10 @@ from ocs_ci.utility.utils import (
     exec_cmd,
 )
 from ocs_ci.helpers.helpers import create_resource, remove_port_from_url
+from ocs_ci.ocs.resources.pod import (
+    get_pods_having_label,
+    Pod,
+)
 from ocs_ci.utility import version
 from ocs_ci.utility.prometheus import PrometheusAPI
 
@@ -1647,7 +1653,13 @@ def delete_bucket_policy(s3_obj, bucketname):
 
 @retry(boto3exception.ClientError, tries=4, delay=15)
 def s3_put_object(
-    s3_obj, bucketname, object_key, data, content_type="", content_encoding=""
+    s3_obj,
+    bucketname,
+    object_key,
+    data,
+    content_type="",
+    content_encoding="",
+    **kwargs,
 ):
     """
     Simple Boto3 client based Put object
@@ -1658,6 +1670,9 @@ def s3_put_object(
         object_key (str): Unique object Identifier
         data (str): string content to write to a new S3 object
         content_type (str): Type of object data. eg: html, txt etc,
+        content_encoding (str): Content encoding of the object data
+        **kwargs: Additional boto3 put_object parameters, e.g.
+            StorageClass="DEEP_ARCHIVE"
 
     Returns:
         dict : Put object response
@@ -1669,6 +1684,7 @@ def s3_put_object(
         Body=data,
         ContentType=content_type,
         ContentEncoding=content_encoding,
+        **kwargs,
     )
 
 
@@ -1714,6 +1730,79 @@ def s3_delete_object(s3_obj, bucketname, object_key, versionid=None):
         )
     else:
         return s3_obj.s3_client.delete_object(Bucket=bucketname, Key=object_key)
+
+
+def s3_restore_object(s3_obj, bucketname, object_key, days=1, tier="Bulk"):
+    """
+    Initiate restore of a Glacier/Deep Archive object
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Unique object Identifier
+        days (int): Number of days the restored copy should be available
+        tier (str): Retrieval tier - Bulk, Standard, or Expedited
+
+    Returns:
+        dict : Restore object response
+
+    """
+    return s3_obj.s3_client.restore_object(
+        Bucket=bucketname,
+        Key=object_key,
+        RestoreRequest={
+            "Days": days,
+            "GlacierJobParameters": {"Tier": tier},
+        },
+    )
+
+
+def nsfs_simulate_archive_restore(nsfs_obj, object_key, days):
+    """
+    Simulate completion of an archive restore on an NSFS bucket.
+
+    In a real deployment, the archive target is IBM Deep Archive backed by
+    tape storage via noobaa-non-containerized (NSFS). When S3 RestoreObject
+    is called, NSFS sets a ``user.noobaa.restore.request`` xattr on the file,
+    signaling the tape backend to recall the data. Once the tape backend
+    finishes the recall, it removes the request xattr and sets
+    ``user.noobaa.restore.expiry`` with an expiration timestamp - indicating
+    the object is now available for reads.
+
+    This helper replaces the tape recall step by directly manipulating
+    the xattrs on the NSFS PVC via a noobaa-endpoint pod (which mounts
+    the PVC at /nsfs/<nss_name>/<bucket_name>), allowing the RestoreWorker
+    to detect the restore as complete and copy the data back to the
+    standard tier.
+
+    Args:
+        nsfs_obj (NSFS): The NSFS object with nss and bucket_name attributes
+        object_key (str): The S3 object key (used for logging only)
+        days (int): Number of days the restored copy should remain available
+
+    """
+    base_path = f"/nsfs/{nsfs_obj.nss.name}/{nsfs_obj.bucket_name}"
+    expiry = (datetime.now(timezone.utc) + timedelta(days=days)).strftime(
+        "%Y-%m-%dT%H:%M:%S.000Z"
+    )
+    logger.info(
+        f"Simulating archive restore for object '{object_key}' under "
+        f"{base_path}, expiry={expiry}"
+    )
+
+    # Pick a Running endpoint pod to avoid Terminating or not-yet-Ready pods
+    # that may exist while the endpoint deployment is rolling
+    endpoint_pod = Pod(
+        **get_pods_having_label(
+            label=constants.NOOBAA_ENDPOINT_POD_LABEL,
+            namespace=config.ENV_DATA["cluster_namespace"],
+            statuses=[constants.STATUS_RUNNING],
+        )[0]
+    )
+    with open(constants.NSFS_RESTORE_XATTR_SCRIPT) as f:
+        script = Template(f.read()).substitute(base_path=base_path, expiry=expiry)
+    result = endpoint_pod.exec_cmd_on_pod(f"python3 -c {shlex.quote(script)}")
+    logger.info(f"Simulated restore completion on NSFS file: {result}")
 
 
 def s3_put_object_tagging(s3_obj, bucketname, object_key, tags):
@@ -4165,3 +4254,139 @@ def assert_store_phase_and_mode(
             f"{expected_mode} within {timeout}s"
         )
         raise
+
+
+def restore_archived_object(
+    s3_obj,
+    nsfs_obj,
+    bucketname,
+    object_key,
+    days=1,
+    restore_timeout=300,
+    ongoing_timeout=120,
+    completion_timeout=600,
+):
+    """
+    Restore an archived (DEEP_ARCHIVE/GLACIER) object and wait until it is readable.
+
+    Initiates RestoreObject - retrying while the object's archive or transition
+    source data is still pending reclaim, which briefly blocks a restore - then
+    waits for the restore to be reported as ongoing, simulates the NSFS tape recall
+    via nsfs_simulate_archive_restore, and waits for the restore to complete.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        nsfs_obj (NSFS): The NSFS object backing the archive target
+        bucketname (str): Name of the bucket
+        object_key (str): The object key to restore
+        days (int): Number of days the restored copy should remain available
+        restore_timeout (int): Timeout in seconds for RestoreObject to be accepted
+        ongoing_timeout (int): Timeout in seconds for the restore to become ongoing
+        completion_timeout (int): Timeout in seconds for the restore to complete
+
+    Returns:
+        str: The completed Restore response header
+            (contains ongoing-request="false" and an expiry-date)
+
+    """
+    logger.info(f"Restoring archived object '{object_key}' for {days} day(s)")
+
+    def _initiate_restore():
+        """
+        Call RestoreObject, treating an already-ongoing restore as accepted.
+
+        For a deep-archive object NooBaa raises RestoreAlreadyInProgress (HTTP
+        409) while a restore is ongoing, which means the restore is already
+        running, so proceed to polling. Other errors (for example the archive or
+        transition source data still pending reclaim, which briefly blocks a
+        restore) propagate so the TimeoutSampler retries.
+        """
+        try:
+            resp = s3_restore_object(s3_obj, bucketname, object_key, days=days)
+        except boto3exception.ClientError as ex:
+            if ex.response["Error"]["Code"] == "RestoreAlreadyInProgress":
+                return True
+            raise
+        # 202: restore initiated; 200: object already restored (active copy).
+        return resp["ResponseMetadata"]["HTTPStatusCode"] in (200, 202)
+
+    for accepted in TimeoutSampler(restore_timeout, 15, _initiate_restore):
+        if accepted:
+            break
+
+    # Wait for the restore to be reported as ongoing before simulating the tape
+    # recall (the NSFS restore-request xattr must exist for the simulation to run).
+    # If the restore already completed (fast path), return without simulating.
+    for head_resp in TimeoutSampler(
+        ongoing_timeout,
+        5,
+        s3_head_object,
+        s3_obj=s3_obj,
+        bucketname=bucketname,
+        object_key=object_key,
+    ):
+        restore_header = head_resp.get("Restore", "")
+        if 'ongoing-request="false"' in restore_header:
+            logger.info(
+                f"Restore of '{object_key}' already complete: {restore_header!r}"
+            )
+            return restore_header
+        if 'ongoing-request="true"' in restore_header:
+            break
+
+    nsfs_simulate_archive_restore(nsfs_obj, object_key, days)
+
+    for head_resp in TimeoutSampler(
+        completion_timeout,
+        20,
+        s3_head_object,
+        s3_obj=s3_obj,
+        bucketname=bucketname,
+        object_key=object_key,
+    ):
+        restore_header = head_resp.get("Restore", "")
+        if 'ongoing-request="false"' in restore_header:
+            logger.info(f"Restore of '{object_key}' completed: {restore_header!r}")
+            return restore_header
+
+
+def wait_for_mcg_namespacestore_not_in_use(
+    mcg_obj, namespacestore_name, timeout=600, interval=10
+):
+    """
+    Wait until a NamespaceStore is no longer reported as IN_USE by NooBaa.
+
+    read_namespace_resource reports ``undeletable='IN_USE'`` while any bucket
+    still references the store. A deep-archive bucket keeps referencing its
+    archive store until the bucket is fully removed, which only happens once the
+    asynchronous deep-archive backend copies are reclaimed (using the archive
+    account's credentials). Once reclaim completes and the bucket is gone,
+    ``undeletable`` clears, which is the authoritative signal that the store is
+    safe to delete.
+
+    Args:
+        mcg_obj (MCG): An MCG object with management API (RPC) access
+        namespacestore_name (str): Name of the NamespaceStore to wait on
+        timeout (int): Maximum time to wait, in seconds
+        interval (int): Polling interval, in seconds
+
+    Raises:
+        TimeoutExpiredError: If the store is still IN_USE within timeout
+
+    """
+
+    def _is_in_use():
+        resp = mcg_obj.send_rpc_query(
+            "pool_api",
+            "read_namespace_resource",
+            params={"name": namespacestore_name},
+        )
+        return resp.json()["reply"].get("undeletable") == "IN_USE"
+
+    logger.info(
+        f"Waiting for namespacestore '{namespacestore_name}' to no longer be IN_USE"
+    )
+    for in_use in TimeoutSampler(timeout, interval, _is_in_use):
+        if not in_use:
+            logger.info(f"Namespacestore '{namespacestore_name}' is no longer IN_USE")
+            return
