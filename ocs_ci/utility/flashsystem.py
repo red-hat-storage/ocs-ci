@@ -25,6 +25,13 @@ volume outside that partition raises
 sent, which keeps a failover test from unmapping a LUN that belongs to another
 cluster sharing the array.
 
+Host scoping: under Metro-DR both clusters' hosts are mapped to the same
+volume, so unmapping every mapping would take the LUN away from both sites at
+once and there would be nothing left to fail over to. :meth:`FlashSystem.detach_lun`
+therefore defaults to the hosts of the cluster under test, identified by their
+array host name prefix. Taking the LUN from both sites is still possible, but
+only by asking for it explicitly.
+
 Connection details come from ``ENV_DATA``, alongside the other ``san_*`` keys
 the Fusion Access deployment already reads, so a run picks them up from
 ``data/san_details.yaml`` via ``--ocsci-conf``::
@@ -35,6 +42,10 @@ the Fusion Access deployment already reads, so a run picks them up from
       san_array_password: <password>
       san_array_partition: <PBHA storage partition>
       san_array_dry_run: false
+      # optional
+      san_array_host_prefix: <array host name prefix, defaults to cluster_name>
+      san_array_known_hosts: <path to a known_hosts file for the array>
+      san_array_trust_unknown_host_key: false
 
 Setting ``san_array_dry_run: true`` makes every ``svctask`` log instead of run,
 while the ``svcinfo`` lookups and the partition scope check still happen for
@@ -45,12 +56,13 @@ Usage::
     from ocs_ci.utility.flashsystem import FlashSystem
 
     with FlashSystem() as fs:
-        removed = fs.detach_lun(wwn)
+        removed = fs.detach_lun(wwn)        # this cluster's hosts only
         # ... drive the failover, assert on CNSA/GPFS behaviour ...
         fs.attach_lun(wwn, mappings=removed)
 """
 
 import logging
+import os
 import re
 from typing import Dict, Optional
 
@@ -161,6 +173,10 @@ class FlashSystem:
             Read-only ``svcinfo`` commands still run, so scope checks and
             lookups behave normally. Defaults to
             ``ENV_DATA['san_array_dry_run']``, else False.
+        host_prefix (str): Array host names starting with this belong to the
+            cluster under test, and are what :meth:`detach_lun` acts on by
+            default. Defaults to ``ENV_DATA['san_array_host_prefix']``, else
+            ``ENV_DATA['cluster_name']``.
 
     """
 
@@ -176,6 +192,7 @@ class FlashSystem:
         port=None,
         connect_timeout=15.0,
         dry_run=None,
+        host_prefix=None,
     ):
         env = config.ENV_DATA
         self.host = host or env.get("san_array_host")
@@ -187,6 +204,13 @@ class FlashSystem:
         self.dry_run = (
             env.get("san_array_dry_run", False) if dry_run is None else dry_run
         )
+        self.host_prefix = (
+            host_prefix or env.get("san_array_host_prefix") or env.get("cluster_name")
+        )
+        self.known_hosts = os.path.expanduser(
+            env.get("san_array_known_hosts") or "~/.ssh/known_hosts"
+        )
+        self.trust_unknown_host_key = env.get("san_array_trust_unknown_host_key", False)
 
         missing = [
             key
@@ -218,7 +242,7 @@ class FlashSystem:
         """
         log.info("Connecting to FlashSystem %s as %s", self.host, self.username)
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self._load_host_keys(client)
         try:
             client.connect(
                 hostname=self.host,
@@ -230,12 +254,59 @@ class FlashSystem:
                 look_for_keys=False,
                 allow_agent=False,
             )
-        except (paramiko.SSHException, OSError) as ex:
+        except paramiko.BadHostKeyException as ex:
+            raise FlashSystemConnectionError(
+                f"Host key for {self.host}:{self.port} does not match the one "
+                f"on record; refusing to send the array password. Either the "
+                f"array was reinstalled, in which case drop the stale entry "
+                f"from {self.known_hosts}, or the endpoint is not the array: "
+                f"{ex}"
+            )
+        except paramiko.SSHException as ex:
+            if self.trust_unknown_host_key or "not found in known_hosts" not in str(ex):
+                raise FlashSystemConnectionError(
+                    f"SSH connection to {self.host}:{self.port} failed: {ex}"
+                )
+            raise FlashSystemConnectionError(
+                f"Host key for {self.host}:{self.port} is unknown, so the "
+                f"array password was not sent. Record the key once with "
+                f"'ssh-keyscan -p {self.port} {self.host} >> {self.known_hosts}' "
+                f"after checking it against the array, or set ENV_DATA "
+                f"san_array_trust_unknown_host_key: true to accept it blindly."
+            )
+        except OSError as ex:
             raise FlashSystemConnectionError(
                 f"SSH connection to {self.host}:{self.port} failed: {ex}"
             )
         self._ssh = client
         log.info("Connected to FlashSystem %s", self.host)
+
+    def _load_host_keys(self, client):
+        """
+        Point the client at the known_hosts file and pick a missing-key policy.
+
+        The array is authenticated with a password, so an endpoint that can
+        present an unverified host key can simply collect it. Unknown keys are
+        therefore rejected unless the caller has explicitly opted out.
+
+        Args:
+            client (paramiko.SSHClient): Client to configure.
+
+        """
+        if os.path.isfile(self.known_hosts):
+            client.load_host_keys(self.known_hosts)
+        else:
+            client.load_system_host_keys()
+
+        if self.trust_unknown_host_key:
+            log.warning(
+                "san_array_trust_unknown_host_key is set; accepting whatever "
+                "host key %s presents",
+                self.host,
+            )
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        else:
+            client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
     def disconnect(self):
         """
@@ -408,13 +479,16 @@ class FlashSystem:
         self.partition_id
         return dict(self._partition_row)
 
-    def get_volume(self, wwn):
+    def get_volume(self, wwn, mutating=False):
         """
         Find the volume carrying a given WWN.
 
         Args:
             wwn (str): Volume WWN, in any spelling accepted by
                 :func:`normalize_wwn`.
+            mutating (bool): Set by callers that are about to change mappings.
+                Those require a configured storage partition, so that an
+                unscoped run cannot unmap another cluster's LUN.
 
         Returns:
             dict: The volume's attributes, including ``name``, ``id`` and
@@ -451,24 +525,33 @@ class FlashSystem:
                 f"searched {len(rows)} volume(s)"
             )
 
-        self._assert_in_partition(volume)
+        self._assert_in_partition(volume, mutating=mutating)
         return volume
 
-    def _assert_in_partition(self, volume):
+    def _assert_in_partition(self, volume, mutating=False):
         """
         Confirm a volume belongs to the configured storage partition.
 
         Args:
             volume (dict): Volume attributes from :meth:`get_volume`.
+            mutating (bool): Whether the caller is about to change mappings.
 
         Raises:
-            FlashSystemScopeError: If the volume is outside the partition.
+            FlashSystemScopeError: If the volume is outside the partition, or
+                if no partition is configured and the caller is mutating.
 
         """
         if not self.partition:
+            if mutating:
+                raise FlashSystemScopeError(
+                    f"No storage partition configured, so volume "
+                    f"{volume.get('name')!r} cannot be confirmed to belong to "
+                    f"the cluster under test; refusing to change its mappings. "
+                    f"Set ENV_DATA san_array_partition."
+                )
             log.warning(
-                "No storage partition configured; operating on volume %r "
-                "without a PBHA scope check",
+                "No storage partition configured; reading volume %r without a "
+                "PBHA scope check",
                 volume.get("name"),
             )
             return
@@ -491,19 +574,21 @@ class FlashSystem:
             f"not in storage partition {self.partition!r}; refusing to touch it"
         )
 
-    def get_mappings(self, wwn):
+    def get_mappings(self, wwn, mutating=False):
         """
         List the host mappings a volume currently has.
 
         Args:
             wwn (str): Volume WWN.
+            mutating (bool): Passed through to :meth:`get_volume`, so a caller
+                about to change mappings gets the stricter scope check.
 
         Returns:
             list: One dict per mapping, with ``volume_name``, ``host_name``
                 and ``scsi_id``.
 
         """
-        volume = self.get_volume(wwn)
+        volume = self.get_volume(wwn, mutating=mutating)
         name = self._safe(volume["name"])
         mappings = [
             {
@@ -516,48 +601,134 @@ class FlashSystem:
         log.info("Volume %s has %d mapping(s)", volume["name"], len(mappings))
         return mappings
 
-    def detach_lun(self, wwn, host=None):
+    def mappings_for_cluster(self, mappings, host_prefix=None):
+        """
+        Narrow a mapping list to the hosts of one cluster.
+
+        Under Metro-DR the same volume is mapped to both clusters' hosts, so
+        this is what keeps a failover test from pulling the LUN out from under
+        the cluster it is failing over to.
+
+        Args:
+            mappings (list): Mappings as returned by :meth:`get_mappings`.
+            host_prefix (str): Array host name prefix identifying the cluster.
+                Defaults to :attr:`host_prefix`.
+
+        Returns:
+            list: The subset of ``mappings`` whose host belongs to the cluster.
+
+        Raises:
+            FlashSystemError: If no prefix is configured to scope by.
+
+        """
+        prefix = host_prefix or self.host_prefix
+        if not prefix:
+            raise FlashSystemError(
+                "Cannot tell which hosts belong to the cluster under test: "
+                "neither ENV_DATA san_array_host_prefix nor cluster_name is "
+                "set. Set one, or name the hosts explicitly."
+            )
+        return [
+            m
+            for m in mappings
+            if m["host_name"] == prefix or m["host_name"].startswith(f"{prefix}-")
+        ]
+
+    def detach_lun(self, wwn, host=None, hosts=None, all_hosts=False):
         """
         Unmap a LUN so the hosts using it lose every path to it.
+
+        By default only this cluster's hosts are unmapped, so the peer cluster
+        keeps the LUN and the test has somewhere to fail over to. Unmapping
+        both sites at once has to be asked for with ``all_hosts``.
 
         Args:
             wwn (str): Volume WWN, typically taken from the LocalDisk name.
             host (str): Unmap from this host only, to model a single node
-                losing the LUN. When omitted, the volume is unmapped from
-                every host, which models the whole site losing it.
+                losing the LUN.
+            hosts (list): Unmap from exactly these hosts.
+            all_hosts (bool): Unmap from every host the volume is mapped to,
+                across both clusters. Models the volume going away entirely.
 
         Returns:
             list: The mappings that were removed. Pass this straight back to
                 :meth:`attach_lun` to restore the LUN exactly as it was.
 
         Raises:
-            FlashSystemError: If the volume has no mapping to remove.
+            FlashSystemError: If more than one selection is given, or if the
+                selection matches no mapping.
 
         """
-        mappings = self.get_mappings(wwn)
+        selectors = [bool(host), bool(hosts), bool(all_hosts)]
+        if sum(selectors) > 1:
+            raise FlashSystemError(
+                "detach_lun takes at most one of host, hosts or all_hosts"
+            )
+
+        present = self.get_mappings(wwn, mutating=True)
         if host:
-            mappings = [m for m in mappings if m["host_name"] == host]
+            mappings = [m for m in present if m["host_name"] == host]
+            scope = f"host {host!r}"
+        elif hosts:
+            wanted = set(hosts)
+            mappings = [m for m in present if m["host_name"] in wanted]
+            scope = f"hosts {sorted(wanted)}"
+        elif all_hosts:
+            mappings = list(present)
+            scope = "every host"
+        else:
+            mappings = self.mappings_for_cluster(present)
+            scope = f"hosts of cluster {self.host_prefix!r}"
 
         if not mappings:
             raise FlashSystemError(
-                f"Volume with WWN {normalize_wwn(wwn)} has no mapping"
-                + (f" to host {host!r}" if host else "")
-                + " to detach"
+                f"Volume with WWN {normalize_wwn(wwn)} has no mapping to "
+                f"{scope} to detach; it is mapped to "
+                f"{sorted(m['host_name'] for m in present)}"
             )
 
-        for mapping in mappings:
-            self._run(
-                f"svctask rmvdiskhostmap "
-                f"-host {self._safe(mapping['host_name'])} "
-                f"{self._safe(mapping['volume_name'])}"
-            )
-            log.info(
-                "Detached volume %s from host %s (was SCSI id %s)",
-                mapping["volume_name"],
-                mapping["host_name"],
-                mapping["scsi_id"],
-            )
-        return mappings
+        log.info(
+            "Detaching %d of %d mapping(s), scoped to %s",
+            len(mappings),
+            len(present),
+            scope,
+        )
+
+        # Record each removal as it happens, so a failure part way through can
+        # put back what was already taken rather than leaving the volume half
+        # unmapped.
+        removed = []
+        try:
+            for mapping in mappings:
+                self._run(
+                    f"svctask rmvdiskhostmap "
+                    f"-host {self._safe(mapping['host_name'])} "
+                    f"{self._safe(mapping['volume_name'])}"
+                )
+                removed.append(mapping)
+                log.info(
+                    "Detached volume %s from host %s (was SCSI id %s)",
+                    mapping["volume_name"],
+                    mapping["host_name"],
+                    mapping["scsi_id"],
+                )
+        except Exception:
+            if removed:
+                log.error(
+                    "Detach failed part way through; restoring the %d mapping(s) "
+                    "already removed",
+                    len(removed),
+                )
+                try:
+                    self.attach_lun(wwn, mappings=removed)
+                except Exception:
+                    log.exception(
+                        "Could not restore %s; the volume is left unmapped from %s",
+                        removed,
+                        [m["host_name"] for m in removed],
+                    )
+            raise
+        return removed
 
     def attach_lun(self, wwn, mappings=None, host=None, scsi_id=None):
         """
@@ -583,7 +754,7 @@ class FlashSystem:
             FlashSystemError: If neither ``mappings`` nor ``host`` is given.
 
         """
-        volume = self.get_volume(wwn)
+        volume = self.get_volume(wwn, mutating=True)
 
         if mappings is None:
             if not host:

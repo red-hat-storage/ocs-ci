@@ -19,6 +19,13 @@ Requires ``data/san_details.yaml`` (or any conf) to supply::
       san_array_password: <password>
       san_array_partition: <PBHA storage partition>
       san_array_dry_run: true
+      # optional, defaults to cluster_name
+      san_array_host_prefix: <array host name prefix for this cluster>
+
+The array's SSH host key has to be known before the first run, since the
+password is only sent to an endpoint that can prove its identity::
+
+    ssh-keyscan -p 22 <array management IP> >> ~/.ssh/known_hosts
 
 Run::
 
@@ -134,22 +141,74 @@ class TestFlashSystemLib:
                 f"attach_lun cannot restore it"
             )
 
-    def test_detach_attach_round_trip(self, flashsystem, wwn):
+    def test_detach_is_scoped_to_this_cluster(self, flashsystem, wwn):
+        """
+        The default detach scope never reaches the peer cluster's hosts.
+
+        A Metro-DR failover has to leave the peer holding the LUN, so this is
+        the property that makes the library safe to point at a shared array.
+        """
+        present = flashsystem.get_mappings(wwn)
+        scoped = flashsystem.mappings_for_cluster(present)
+        log.info(
+            "%d of %d mapping(s) belong to %s: %s",
+            len(scoped),
+            len(present),
+            flashsystem.host_prefix,
+            [m["host_name"] for m in scoped],
+        )
+        assert scoped, (
+            f"no mapped host starts with {flashsystem.host_prefix!r}; set "
+            f"ENV_DATA san_array_host_prefix to match "
+            f"{sorted(m['host_name'] for m in present)}"
+        )
+        for mapping in scoped:
+            assert mapping["host_name"].startswith(flashsystem.host_prefix)
+
+    def test_detach_attach_round_trip(self, request, flashsystem, wwn):
         """
         Detaching and re-attaching leaves the LUN mapped exactly as before.
 
         Under dry run this still exercises the lookups and scope checks and
-        logs the two ``svctask`` commands a failover test would issue.
+        logs the ``svctask`` commands a failover test would issue.
         """
         before = flashsystem.get_mappings(wwn)
-        removed = flashsystem.detach_lun(wwn)
-        assert removed == before
+        expected = flashsystem.mappings_for_cluster(before)
 
-        try:
-            if not flashsystem.dry_run:
-                assert not flashsystem.get_mappings(wwn), "LUN is still mapped"
-        finally:
-            flashsystem.attach_lun(wwn, mappings=removed)
+        def restore():
+            """
+            Re-map anything still missing, whatever went wrong above.
+            """
+            if flashsystem.dry_run:
+                return
+            mapped = {m["host_name"] for m in flashsystem.get_mappings(wwn)}
+            missing = [m for m in before if m["host_name"] not in mapped]
+            if missing:
+                log.warning("Restoring %d mapping(s) left behind", len(missing))
+                flashsystem.attach_lun(wwn, mappings=missing)
+
+        # Registered before the first removal, so a detach that fails part way
+        # through is still cleaned up.
+        request.addfinalizer(restore)
+
+        removed = flashsystem.detach_lun(wwn)
+        assert removed == expected, (
+            f"detach_lun went outside this cluster: removed "
+            f"{[m['host_name'] for m in removed]}, expected "
+            f"{[m['host_name'] for m in expected]}"
+        )
+
+        if not flashsystem.dry_run:
+            still_mapped = {m["host_name"] for m in flashsystem.get_mappings(wwn)}
+            detached = {m["host_name"] for m in removed}
+            assert not still_mapped & detached, "LUN is still mapped to a detached host"
+            peer = {m["host_name"] for m in before} - detached
+            assert still_mapped == peer, (
+                f"the peer cluster lost mappings too: expected {sorted(peer)}, "
+                f"found {sorted(still_mapped)}"
+            )
+
+        flashsystem.attach_lun(wwn, mappings=removed)
 
         if not flashsystem.dry_run:
             after = flashsystem.get_mappings(wwn)
