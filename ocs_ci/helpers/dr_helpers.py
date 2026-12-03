@@ -1258,9 +1258,10 @@ def wait_for_replication_resources_deletion(
                 timeout=timeout,
             )
 
-    if not skip_vrg_check and (
-        not check_state
-        or (ocs_version <= version.VERSION_4_17 and "cephfs" not in namespace)
+    if not check_state or (
+        ocs_version <= version.VERSION_4_17
+        and "cephfs" not in namespace
+        and not skip_vrg_check
     ):
         wait_for_resource_existence(
             kind=constants.VOLUME_REPLICATION_GROUP,
@@ -2240,10 +2241,7 @@ def validate_vgr_vgrc_binding(namespace, drpc_names, timeout=120, sleep=30):
     for sample in TimeoutSampler(timeout=timeout, sleep=sleep, func=_check_bindings):
         if sample:
             break
-        logger.info(
-            "VGR-VGRC binding not yet ready for %s. Retrying",
-            drpc_names,
-        )
+        logger.info(f"VGR-VGRC binding not yet ready for {drpc_names}. Retrying")
 
     vgr_items = vgr_ocp.get().get("items", [])
     vgrc_items = vgrc_ocp.get().get("items", [])
@@ -2265,11 +2263,7 @@ def validate_vgr_vgrc_binding(namespace, drpc_names, timeout=120, sleep=30):
             f"{vgrc_ref!r} instead of {vgr_name!r} "
             f"(stale binding)"
         )
-        logger.info(
-            "VGR %s <-> VGRC %s binding verified",
-            vgr_name,
-            vgrc_name,
-        )
+        logger.info(f"VGR {vgr_name} <-> VGRC {vgrc_name} binding verified")
     logger.info("VGR-VGRC binding validation completed")
 
 
@@ -2330,15 +2324,13 @@ def validate_vgr_pvc_refs(
         if sample == expected:
             break
         logger.info(
-            "VGR PVC refs not yet matching: expected %s, " "got %s. Retrying",
-            expected,
-            sample,
+            f"VGR PVC refs not yet matching: expected {expected}, got {sample}. Retrying"
         )
 
     vgr_items = vgr_ocp.get().get("items", [])
     matched = _match_vgr(vgr_items)
     vgr_name = matched[0]["metadata"]["name"]
-    logger.info("VGR %s PVC refs validated: %s", vgr_name, expected)
+    logger.info(f"VGR {vgr_name} PVC refs validated: {expected}")
 
 
 def verify_last_group_sync_time(
