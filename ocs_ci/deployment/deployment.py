@@ -989,7 +989,15 @@ class Deployment(object):
         an FA-MDR cluster that drives those CRDs directly has no use for it.
 
         In a multicluster run this only touches the managed clusters, the ACM
-        hubs carry no SAN storage.
+        hubs carry no SAN storage. Every managed cluster gets the same operator
+        stack; the storage step is where they differ, because only the cluster
+        with ``san_create_lun_group`` drives the LUN group wizard.
+
+        The two steps run as separate passes over the clusters, and a cluster
+        that raises does not stop the others: the storage step is long and
+        talks to the console UI, so letting one cluster's failure abort the
+        loop used to leave every later cluster with no CNSA at all. Failures
+        are collected and re-raised once every cluster has been attempted.
         """
         if not (
             config.DEPLOYMENT.get("fusion_access_deployment")
@@ -1010,26 +1018,46 @@ class Deployment(object):
         else:
             indexes = [config.cur_index]
 
-        old_ctx = config.cur_index
-        try:
-            for index in indexes:
-                config.switch_ctx(index)
-                logger.info(
-                    f"Deploying Fusion Access on {config.ENV_DATA['cluster_name']}"
+        def deploy_operators():
+            if config.DEPLOYMENT.get("kmm_deployment", True):
+                KMMInstaller().deploy_kmm_operator(
+                    check_kmm_deployed=True, check_kmm_ready=True
                 )
-                if config.DEPLOYMENT.get("kmm_deployment", True):
-                    KMMInstaller().deploy_kmm_operator(
-                        check_kmm_deployed=True, check_kmm_ready=True
-                    )
-                if config.DEPLOYMENT.get("ibm_storage_scale_deployment"):
-                    deploy_ibm_storage_scale()
-                else:
-                    FusionAccessOperator().deploy()
+            if config.DEPLOYMENT.get("ibm_storage_scale_deployment"):
+                deploy_ibm_storage_scale()
+            else:
+                FusionAccessOperator().deploy()
 
-                if config.DEPLOYMENT.get("fusion_access_storage"):
-                    FusionAccessStorage().deploy()
+        def deploy_storage():
+            if config.DEPLOYMENT.get("fusion_access_storage"):
+                FusionAccessStorage().deploy()
+
+        old_ctx = config.cur_index
+        failures = []
+        try:
+            for step, run_step in (
+                ("operators", deploy_operators),
+                ("storage", deploy_storage),
+            ):
+                for index in indexes:
+                    config.switch_ctx(index)
+                    cluster_name = config.ENV_DATA["cluster_name"]
+                    logger.info(f"Deploying Fusion Access {step} on {cluster_name}")
+                    try:
+                        run_step()
+                    except Exception as ex:
+                        logger.exception(
+                            f"Fusion Access {step} failed on {cluster_name}, "
+                            f"continuing with the remaining clusters"
+                        )
+                        failures.append(f"{cluster_name} ({step}): {ex}")
         finally:
             config.switch_ctx(old_ctx)
+
+        if failures:
+            raise CommandFailed(
+                "Fusion Access deployment failed on: " + "; ".join(failures)
+            )
 
     def do_deploy_fusion_access_storage_cluster(self):
         """
