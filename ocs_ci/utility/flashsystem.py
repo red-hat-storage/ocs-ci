@@ -240,6 +240,14 @@ class FlashSystem:
             FlashSystemConnectionError: If the connection or authentication
                 fails.
 
+        Note:
+            Every re-raise below uses ``from None``. paramiko takes the
+            password as a keyword argument, so its frame holds the cleartext
+            and any renderer that prints a chained traceback with arguments -
+            pytest does, by default - writes the array password into the test
+            log. Breaking the chain keeps the credential inside this frame,
+            where it is only ever an attribute.
+
         """
         log.info("Connecting to FlashSystem %s as %s", self.host, self.username)
         client = paramiko.SSHClient()
@@ -262,23 +270,23 @@ class FlashSystem:
                 f"array was reinstalled, in which case drop the stale entry "
                 f"from {self.known_hosts}, or the endpoint is not the array: "
                 f"{ex}"
-            )
+            ) from None
         except paramiko.SSHException as ex:
             if self.trust_unknown_host_key or "not found in known_hosts" not in str(ex):
                 raise FlashSystemConnectionError(
                     f"SSH connection to {self.host}:{self.port} failed: {ex}"
-                )
+                ) from None
             raise FlashSystemConnectionError(
                 f"Host key for {self.host}:{self.port} is unknown, so the "
                 f"array password was not sent. Record the key once with "
                 f"'ssh-keyscan -p {self.port} {self.host} >> {self.known_hosts}' "
                 f"after checking it against the array, or set ENV_DATA "
                 f"san_array_trust_unknown_host_key: true to accept it blindly."
-            )
+            ) from None
         except OSError as ex:
             raise FlashSystemConnectionError(
                 f"SSH connection to {self.host}:{self.port} failed: {ex}"
-            )
+            ) from None
         self._ssh = client
         log.info("Connected to FlashSystem %s", self.host)
 
