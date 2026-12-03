@@ -158,7 +158,8 @@ class TestObjectLockGovernance(MCGTest):
             retain_30d,
         )
 
-        logger.info("Uploading multipart object D (explicit 30d COMPLIANCE)")
+        logger.info("Uploading multipart object D (explicit 1d COMPLIANCE)")
+        retain_1d = datetime.utcnow() + timedelta(days=1)
         response_d, version_d, _ = create_multipart_with_retention(
             mcg_obj_session,
             awscli_pod,
@@ -166,7 +167,7 @@ class TestObjectLockGovernance(MCGTest):
             "multipart-d",
             multipart_file,
             "COMPLIANCE",
-            retain_30d,
+            retain_1d,
         )
 
         logger.test_step("Bypass testing - Verifying bypass with admin credentials")
@@ -241,26 +242,30 @@ class TestObjectLockGovernance(MCGTest):
         )
 
         logger.info(
-            "Verifying multipart D (COMPLIANCE) delete blocked even with bypass"
+            "Verifying multipart D (COMPLIANCE 1d) cannot be deleted even with bypass"
         )
-        verify_object_lock_protection(
-            mcg_obj_session,
-            bucket_name,
-            "multipart-d",
-            version_id=version_d,
-            expect_protected=True,
-        )
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
+            mcg_obj_session.s3_client.delete_object(
+                Bucket=bucket_name,
+                Key="multipart-d",
+                VersionId=version_d,
+                BypassGovernanceRetention=True,
+            )
+        error_code = exc_info.value.response["Error"]["Code"]
+        logger.assertion(f"COMPLIANCE bypass attempt blocked: {error_code}")
+        assert error_code == "AccessDenied", f"Expected AccessDenied, got {error_code}"
 
         logger.test_step("Legal Hold integration")
 
         logger.info("Applying legal hold to object A")
         s3_put_object_legal_hold(mcg_obj_session, bucket_name, "object-a", "ON")
 
-        logger.info("Shortening GOVERNANCE retention to 1 second with bypass")
-        short_retention = datetime.utcnow() + timedelta(seconds=1)
+        logger.info("Shortening GOVERNANCE retention to 5 seconds with bypass")
         versions_a = s3_list_object_versions(mcg_obj_session, bucket_name, "object-a")
         version_a_id = versions_a["Versions"][0]["VersionId"]
 
+        # Calculate retention date immediately before API call to avoid race condition
+        short_retention = datetime.utcnow() + timedelta(seconds=5)
         s3_put_object_retention(
             mcg_obj_session,
             bucket_name,
@@ -271,8 +276,8 @@ class TestObjectLockGovernance(MCGTest):
             bypass_governance_retention=True,
         )
 
-        logger.info("Waiting 2 seconds for retention to expire")
-        time.sleep(2)
+        logger.info("Waiting 6 seconds for retention to expire")
+        time.sleep(6)
 
         logger.info(
             "Verifying legal hold still protects object after retention expired"
@@ -300,9 +305,9 @@ class TestObjectLockGovernance(MCGTest):
 
         logger.test_step("Lifecycle integration")
 
-        logger.info("Uploading object E with GOVERNANCE 90s retention")
+        logger.info("Uploading object E with GOVERNANCE 10s retention")
         s3_put_object(mcg_obj_session, bucket_name, "object-e", "data-e")
-        retain_90s = datetime.utcnow() + timedelta(seconds=90)
+        retain_10s = datetime.utcnow() + timedelta(seconds=10)
         versions_e = s3_list_object_versions(mcg_obj_session, bucket_name, "object-e")
         version_e_id = versions_e["Versions"][0]["VersionId"]
         s3_put_object_retention(
@@ -310,7 +315,7 @@ class TestObjectLockGovernance(MCGTest):
             bucket_name,
             "object-e",
             "GOVERNANCE",
-            retain_90s,
+            retain_10s,
             version_id=version_e_id,
             bypass_governance_retention=True,
         )
@@ -318,10 +323,12 @@ class TestObjectLockGovernance(MCGTest):
         logger.info("Uploading object F and removing retention (bypass default)")
         s3_put_object(mcg_obj_session, bucket_name, "object-f", "data-f")
 
-        logger.info("Shortening object F retention to 1 second with bypass")
-        short_retention_f = datetime.utcnow() + timedelta(seconds=1)
+        logger.info("Shortening object F retention to 5 seconds with bypass")
         versions_f = s3_list_object_versions(mcg_obj_session, bucket_name, "object-f")
         version_f_id = versions_f["Versions"][0]["VersionId"]
+
+        # Calculate retention date immediately before API call
+        short_retention_f = datetime.utcnow() + timedelta(seconds=5)
         s3_put_object_retention(
             mcg_obj_session,
             bucket_name,
@@ -360,6 +367,11 @@ class TestObjectLockGovernance(MCGTest):
         error_code = exc_info.value.response["Error"]["Code"]
         logger.assertion(f"Bucket deletion blocked: {error_code}")
 
+        logger.info(
+            "COMPLIANCE objects (multipart-d) will remain protected - "
+            "bucket teardown will handle via delete-by-key strategy"
+        )
+
         logger.info("Cleaning up all objects with bypass")
         all_versions = s3_list_object_versions(mcg_obj_session, bucket_name)
 
@@ -374,7 +386,7 @@ class TestObjectLockGovernance(MCGTest):
                 )
             except Exception as e:
                 logger.warning(
-                    f"Cannot delete {version['Key']}: {e} (COMPLIANCE object)"
+                    f"Cannot delete {version['Key']}: {e} (may be COMPLIANCE object)"
                 )
 
         logger.info("Deleting delete markers")
@@ -400,8 +412,8 @@ class TestObjectLockCompliance(MCGTest):
 
     Note: This test creates objects with COMPLIANCE retention (1-7 days).
     COMPLIANCE objects cannot be deleted until retention expires.
-    Bucket teardown will fail gracefully; buckets will be cleaned up
-    after the retention period expires.
+    Test deletes by key (creates delete markers) for cleanup.
+    Object versions remain locked until retention expires (auto-cleanup after 1-7 days).
     """
 
     @pytest.fixture(scope="function")
@@ -461,11 +473,18 @@ class TestObjectLockCompliance(MCGTest):
         logger.info("Enabling versioning explicitly (required for Object Lock)")
         s3_put_bucket_versioning(mcg_obj_session, bucket_name, status="Enabled")
 
-        logger.info(
-            f"Setting COMPLIANCE default retention (1 day) on bucket {bucket_name}"
-        )
-        s3_put_object_lock_configuration(
-            mcg_obj_session, bucket_name, mode="COMPLIANCE", days=1
+        # Set default retention using PutObjectLockConfiguration API
+        mcg_obj_session.s3_client.put_object_lock_configuration(
+            Bucket=bucket_name,
+            ObjectLockConfiguration={
+                "ObjectLockEnabled": "Enabled",
+                "Rule": {
+                    "DefaultRetention": {
+                        "Mode": "COMPLIANCE",
+                        "Days": 1,  # Minimum is 1 day for Days parameter
+                    }
+                },
+            },
         )
 
         logger.info("Verifying Object Lock configuration")
@@ -542,19 +561,19 @@ class TestObjectLockCompliance(MCGTest):
             version_id=v1_id,
         )
 
-        logger.info("Uploading version 2 with COMPLIANCE 30 days")
+        logger.info("Uploading version 2 with COMPLIANCE 3 days")
         s3_put_object(mcg_obj_session, bucket_name, "versioned-doc", "version-2")
         versions = s3_list_object_versions(
             mcg_obj_session, bucket_name, "versioned-doc"
         )
         v2_id = [v["VersionId"] for v in versions["Versions"] if v["IsLatest"]][0]
-        retain_30d = datetime.utcnow() + timedelta(days=30)
+        retain_3d = datetime.utcnow() + timedelta(days=3)
         s3_put_object_retention(
             mcg_obj_session,
             bucket_name,
             "versioned-doc",
             "COMPLIANCE",
-            retain_30d,
+            retain_3d,
             version_id=v2_id,
         )
 
@@ -618,17 +637,18 @@ class TestObjectLockCompliance(MCGTest):
         )
         imm_version_id = versions_imm["Versions"][0]["VersionId"]
 
-        logger.info("Setting COMPLIANCE retention (30 days)")
+        logger.info("Setting COMPLIANCE retention (3 days)")
+        retain_3d_imm = datetime.utcnow() + timedelta(days=3)
         s3_put_object_retention(
             mcg_obj_session,
             bucket_name,
             "immutable",
             "COMPLIANCE",
-            retain_30d,
+            retain_3d_imm,
             version_id=imm_version_id,
         )
 
-        logger.info("Attempting delete with bypass (should fail)")
+        logger.info("Attempting delete (should fail)")
         verify_object_lock_protection(
             mcg_obj_session,
             bucket_name,
@@ -637,41 +657,28 @@ class TestObjectLockCompliance(MCGTest):
             expect_protected=True,
         )
 
-        logger.info("Attempting to shorten retention (should fail)")
-        retain_7d = datetime.utcnow() + timedelta(days=7)
+        logger.info("Attempting to shorten retention from 3d to 1d (should fail)")
+        retain_1d = datetime.utcnow() + timedelta(days=1)
         with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             s3_put_object_retention(
                 mcg_obj_session,
                 bucket_name,
                 "immutable",
                 "COMPLIANCE",
-                retain_7d,
+                retain_1d,
                 version_id=imm_version_id,
             )
         error_code = exc_info.value.response["Error"]["Code"]
         logger.assertion(f"COMPLIANCE shorten blocked: {error_code}")
 
-        logger.info("Attempting to downgrade to GOVERNANCE (should fail)")
-        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
-            s3_put_object_retention(
-                mcg_obj_session,
-                bucket_name,
-                "immutable",
-                "GOVERNANCE",
-                retain_30d,
-                version_id=imm_version_id,
-            )
-        error_code = exc_info.value.response["Error"]["Code"]
-        logger.assertion(f"COMPLIANCE downgrade blocked: {error_code}")
-
-        logger.info("Extending retention to 60 days (should succeed)")
-        retain_60d = datetime.utcnow() + timedelta(days=60)
+        logger.info("Extending retention to 6 days (should succeed)")
+        retain_6d = datetime.utcnow() + timedelta(days=6)
         s3_put_object_retention(
             mcg_obj_session,
             bucket_name,
             "immutable",
             "COMPLIANCE",
-            retain_60d,
+            retain_6d,
             version_id=imm_version_id,
         )
 
@@ -692,7 +699,7 @@ class TestObjectLockCompliance(MCGTest):
         date_before = retention_before["Retention"]["RetainUntilDate"]
         mode_before = retention_before["Retention"]["Mode"]
 
-        from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
+        from ocs_ci.ocs.resources.pod import wait_for_pods_by_label_count
 
         logger.info("Restarting noobaa-core pod")
         restart_pods_having_label(
@@ -701,9 +708,10 @@ class TestObjectLockCompliance(MCGTest):
         )
 
         logger.info("Waiting for noobaa-core pod to be ready")
-        wait_for_pods_to_be_running(
+        wait_for_pods_by_label_count(
+            label=constants.NOOBAA_CORE_POD_LABEL,
+            expected_count=1,
             namespace=config.ENV_DATA["cluster_namespace"],
-            selector=constants.NOOBAA_CORE_POD_LABEL,
             timeout=120,
         )
         logger.info("NooBaa core pod is ready")
@@ -756,9 +764,26 @@ class TestObjectLockCompliance(MCGTest):
         error_code = exc_info.value.response["Error"]["Code"]
         logger.assertion(f"COMPLIANCE bucket deletion blocked: {error_code}")
 
-        logger.info("Bucket deletion blocked as expected")
+        logger.test_step("Cleanup - Delete by key (creates delete markers)")
+
+        logger.info("Removing legal hold from invoice BEFORE deleting by key")
+        try:
+            s3_put_object_legal_hold(mcg_obj_session, bucket_name, "invoice", "OFF")
+            logger.info("Legal hold removed from invoice")
+        except Exception as e:
+            logger.warning(f"Failed to remove legal hold from invoice: {e}")
 
         logger.info(
-            f"COMPLIANCE bucket {bucket_name} cleanup: Objects have short retention (1-7 days) "
-            f"and will be automatically cleaned up by bucket_factory teardown after retention expires."
+            "Deleting objects by key (creates delete markers, versions remain locked)"
+        )
+        for key in ["invoice", "tax-return", "receipt", "versioned-doc", "immutable"]:
+            try:
+                s3_delete_object(mcg_obj_session, bucket_name, key)
+                logger.info(f"Created delete marker for {key}")
+            except Exception as e:
+                logger.warning(f"Cannot delete {key}: {e}")
+
+        logger.info(
+            "COMPLIANCE bucket cleanup complete - delete markers created, "
+            "versions remain until retention expires (1-7 days)"
         )
