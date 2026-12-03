@@ -23,9 +23,18 @@ Requires ``data/san_details.yaml`` (or any conf) to supply::
       san_array_host_prefix: <array host name prefix for this cluster>
 
 The array's SSH host key has to be known before the first run, since the
-password is only sent to an endpoint that can prove its identity::
+password is only sent to an endpoint that can prove its identity. Print the
+key's fingerprint and check it against the one the array reports under
+Settings -> Security before you append it, because keyscan trusts whatever
+answers on the network::
 
-    ssh-keyscan -p 22 <array management IP> >> ~/.ssh/known_hosts
+    ssh-keyscan -p 22 <array management IP> > /tmp/array.key
+    ssh-keygen -lf /tmp/array.key          # compare with the array's own
+    cat /tmp/array.key >> ~/.ssh/known_hosts
+
+The two tests that unmap a LUN are skipped unless ``san_array_dry_run`` is
+set explicitly, so a config that simply omits it cannot detach a live LUN by
+default.
 
 Run::
 
@@ -47,6 +56,23 @@ from ocs_ci.utility.flashsystem import FlashSystem, get_localdisk_wwns
 log = logging.getLogger(__name__)
 
 
+def by_host(mappings):
+    """
+    Order mappings by host name so comparisons do not depend on the array.
+
+    ``lsvdiskhostmap`` makes no ordering promise, so comparing the raw lists
+    would let a reordered reply read as a changed mapping set.
+
+    Args:
+        mappings (list): Mapping dicts.
+
+    Returns:
+        list: The same mappings, sorted by host name.
+
+    """
+    return sorted(mappings, key=lambda m: m["host_name"])
+
+
 @pytest.fixture
 def flashsystem():
     """
@@ -56,6 +82,23 @@ def flashsystem():
         pytest.skip("ENV_DATA['san_array_host'] is not set, pass data/san_details.yaml")
     with FlashSystem() as array:
         yield array
+
+
+@pytest.fixture
+def allow_live_mutation(flashsystem):
+    """
+    Refuse to unmap a live LUN unless the config says so in as many words.
+
+    ``dry_run`` defaults to False, so a conf that simply forgets the key would
+    otherwise detach a real LUN on a shared array. Live is a fine choice, but
+    it has to be a choice.
+    """
+    if not flashsystem.dry_run and "san_array_dry_run" not in config.ENV_DATA:
+        pytest.skip(
+            "This test unmaps a real LUN and ENV_DATA['san_array_dry_run'] is "
+            "unset. Set it explicitly: true to rehearse, false to accept the "
+            "unmap."
+        )
 
 
 @pytest.fixture
@@ -148,23 +191,50 @@ class TestFlashSystemLib:
 
         A Metro-DR failover has to leave the peer holding the LUN, so this is
         the property that makes the library safe to point at a shared array.
+
+        The expected set is spelled out here rather than taken as the
+        complement of what the library selected. Deriving the peer from the
+        selection would make the test agree with any rule the library used,
+        including a wrong one.
         """
+        prefix = flashsystem.host_prefix
         present = flashsystem.get_mappings(wwn)
-        scoped = flashsystem.mappings_for_cluster(present)
+
+        # The boundary rule, written out independently of the library: a host
+        # belongs to this cluster when it is the prefix or the prefix followed
+        # by a separator. 'metro-dr-node1' is not a host of 'metro'.
+        mine = sorted(
+            m["host_name"]
+            for m in present
+            if m["host_name"] == prefix or m["host_name"].startswith(f"{prefix}-")
+        )
+        peer = sorted(m["host_name"] for m in present if m["host_name"] not in mine)
+
+        scoped = sorted(
+            m["host_name"] for m in flashsystem.mappings_for_cluster(present)
+        )
         log.info(
-            "%d of %d mapping(s) belong to %s: %s",
+            "%d of %d mapping(s) belong to %s: %s; peer keeps %s",
             len(scoped),
             len(present),
-            flashsystem.host_prefix,
-            [m["host_name"] for m in scoped],
+            prefix,
+            scoped,
+            peer,
         )
-        assert scoped, (
-            f"no mapped host starts with {flashsystem.host_prefix!r}; set "
-            f"ENV_DATA san_array_host_prefix to match "
+
+        assert mine, (
+            f"no mapped host belongs to {prefix!r}; set ENV_DATA "
+            f"san_array_host_prefix to match "
             f"{sorted(m['host_name'] for m in present)}"
         )
-        for mapping in scoped:
-            assert mapping["host_name"].startswith(flashsystem.host_prefix)
+        assert scoped == mine, (
+            f"detach scope disagrees with the host names: library chose "
+            f"{scoped}, the names say {mine}"
+        )
+        assert not set(scoped) & set(peer), (
+            f"the detach scope reaches hosts outside {prefix!r}: "
+            f"{sorted(set(scoped) & set(peer))}"
+        )
 
     def test_prefix_does_not_reach_a_similarly_named_cluster(self, flashsystem):
         """
@@ -198,7 +268,7 @@ class TestFlashSystemLib:
         with pytest.raises(FlashSystemError, match="empty host name"):
             flashsystem.detach_lun(wwn, host="")
 
-    def test_detach_attach_round_trip(self, flashsystem, wwn):
+    def test_detach_attach_round_trip(self, flashsystem, wwn, allow_live_mutation):
         """
         Detaching and re-attaching leaves the LUN mapped exactly as before.
 
@@ -213,7 +283,7 @@ class TestFlashSystemLib:
         expected = flashsystem.mappings_for_cluster(before)
 
         with flashsystem.detached_lun(wwn) as removed:
-            assert removed == expected, (
+            assert by_host(removed) == by_host(expected), (
                 f"detach_lun went outside this cluster: removed "
                 f"{[m['host_name'] for m in removed]}, expected "
                 f"{[m['host_name'] for m in expected]}"
@@ -232,9 +302,13 @@ class TestFlashSystemLib:
 
         if not flashsystem.dry_run:
             after = flashsystem.get_mappings(wwn)
-            assert after == before, f"mappings changed: {before} -> {after}"
+            assert by_host(after) == by_host(
+                before
+            ), f"mappings changed: {before} -> {after}"
 
-    def test_detached_lun_restores_after_a_failure(self, flashsystem, wwn):
+    def test_detached_lun_restores_after_a_failure(
+        self, flashsystem, wwn, allow_live_mutation
+    ):
         """
         The context manager puts the LUN back even when the block raises.
 
@@ -249,7 +323,7 @@ class TestFlashSystemLib:
 
         if not flashsystem.dry_run:
             after = flashsystem.get_mappings(wwn)
-            assert after == before, (
+            assert by_host(after) == by_host(before), (
                 f"the LUN was not restored after a failing block: "
                 f"{before} -> {after}"
             )

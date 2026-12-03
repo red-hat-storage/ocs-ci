@@ -252,6 +252,7 @@ class FlashSystem:
         log.info("Connecting to FlashSystem %s as %s", self.host, self.username)
         client = paramiko.SSHClient()
         self._load_host_keys(client)
+        connected = False
         try:
             client.connect(
                 hostname=self.host,
@@ -263,6 +264,7 @@ class FlashSystem:
                 look_for_keys=False,
                 allow_agent=False,
             )
+            connected = True
         except paramiko.BadHostKeyException as ex:
             raise FlashSystemConnectionError(
                 f"Host key for {self.host}:{self.port} does not match the one "
@@ -287,6 +289,13 @@ class FlashSystem:
             raise FlashSystemConnectionError(
                 f"SSH connection to {self.host}:{self.port} failed: {ex}"
             ) from None
+        finally:
+            if not connected:
+                # paramiko can raise with the transport already built - a
+                # rejected password is the common case - and then nothing owns
+                # the socket, since self._ssh is never assigned. Closing here
+                # is the only point at which the client is still reachable.
+                client.close()
         self._ssh = client
         log.info("Connected to FlashSystem %s", self.host)
 
@@ -364,12 +373,27 @@ class FlashSystem:
             )
             out = stdout.read().decode("utf-8", errors="replace").strip()
             err = stderr.read().decode("utf-8", errors="replace").strip()
+            # -1 means the channel closed without the array ever sending a
+            # status. Empty output then looks exactly like a clean svctask, so
+            # without this a dropped session reads as a successful unmap.
+            status = stdout.channel.recv_exit_status()
         except (paramiko.SSHException, OSError) as ex:
             raise FlashSystemConnectionError(f"SSH exec failed for {command!r}: {ex}")
 
         errors = [ln for ln in f"{out}\n{err}".splitlines() if CMMVC_ERROR.match(ln)]
         if errors:
             raise FlashSystemError(f"Command failed [{command!r}]: {'; '.join(errors)}")
+
+        if status == -1:
+            raise FlashSystemConnectionError(
+                f"The session to {self.host} closed before the array reported "
+                f"a status for {command!r}; whether it ran is unknown"
+            )
+        if status != 0:
+            raise FlashSystemError(
+                f"Command failed [{command!r}] with exit status {status}: "
+                f"{err or out or 'no output'}"
+            )
         return out
 
     @staticmethod
@@ -751,8 +775,70 @@ class FlashSystem:
             raise
 
         untouched = [m for m in present if m not in removed]
-        self.verify_detached(wwn, removed, remaining=untouched)
+        try:
+            self.verify_detached(wwn, removed, remaining=untouched)
+        except Exception:
+            # Verification runs after the unmaps, outside the rollback above.
+            # A failure here is the worst case for the caller: the volume is
+            # detached, no `removed` list ever reaches them, and so no
+            # `finally` of theirs can put it back. Restore before propagating.
+            log.error(
+                "Detach verification failed; restoring the %d mapping(s) that "
+                "were removed",
+                len(removed),
+            )
+            try:
+                self._restore_missing(wwn, removed)
+            except Exception:
+                log.exception(
+                    "Could not restore %s; the volume is left unmapped from %s",
+                    removed,
+                    [m["host_name"] for m in removed],
+                )
+            raise
+
         return removed
+
+    def _restore_missing(self, wwn, mappings):
+        """
+        Put back whichever of ``mappings`` the array no longer holds.
+
+        Re-reads before restoring rather than restoring blindly, because the
+        caller is allowed to have re-attached some of them already and mapping
+        a host that already has the volume is an array error, not a no-op.
+
+        Args:
+            wwn (str): Volume WWN.
+            mappings (list): The mappings that should be in place.
+
+        Returns:
+            list: Mappings whose host is mapped at a SCSI id other than the
+                recorded one. These are left as they are - unmapping a live
+                mapping to put a near-identical one back risks more than the
+                drift does - so it is for the caller to decide how loudly to
+                complain about them.
+
+        """
+        if self.dry_run:
+            self.attach_lun(wwn, mappings=mappings)
+            return []
+
+        current = {m["host_name"]: m["scsi_id"] for m in self.get_mappings(wwn)}
+
+        missing = [m for m in mappings if m["host_name"] not in current]
+        if missing:
+            log.info("Restoring %d mapping(s)", len(missing))
+            self.attach_lun(wwn, mappings=missing)
+
+        # Only mappings that carried an id in can drift: attach_lun lets the
+        # array choose when scsi_id is empty, so there is nothing to compare.
+        return [
+            m
+            for m in mappings
+            if m["host_name"] in current
+            and m["scsi_id"]
+            and current[m["host_name"]] != m["scsi_id"]
+        ]
 
     def verify_detached(self, wwn, removed, remaining=None):
         """
@@ -824,25 +910,35 @@ class FlashSystem:
         Yields:
             list: The mappings that were removed.
 
+        Raises:
+            FlashSystemError: If the block completed but a host came back at a
+                different SCSI id than it had. The exception from a failing
+                block always wins over this one - that is the diagnosis the
+                caller came for, and the mappings are restored either way.
+
         """
         removed = self.detach_lun(wwn, **kwargs)
+        block_failed = False
         try:
             yield removed
+        except Exception:
+            block_failed = True
+            raise
         finally:
-            # Re-read rather than restoring blindly: the block under test is
-            # allowed to re-attach itself, and mapping a host that already has
-            # the volume is an array error, not a no-op.
-            if self.dry_run:
-                self.attach_lun(wwn, mappings=removed)
-            else:
-                mapped = {m["host_name"] for m in self.get_mappings(wwn)}
-                missing = [m for m in removed if m["host_name"] not in mapped]
-                if missing:
-                    log.info(
-                        "Restoring %d mapping(s) on the way out of detached_lun",
-                        len(missing),
-                    )
-                    self.attach_lun(wwn, mappings=missing)
+            drifted = self._restore_missing(wwn, removed)
+            if drifted:
+                detail = ", ".join(
+                    f"{m['host_name']} was SCSI id {m['scsi_id']}" for m in drifted
+                )
+                message = (
+                    f"Volume with WWN {normalize_wwn(wwn)} came back at a "
+                    f"different SCSI id than it was detached at: {detail}. The "
+                    f"mapping was left as the array has it."
+                )
+                if block_failed:
+                    log.error(message)
+                else:
+                    raise FlashSystemError(message)
 
     def attach_lun(self, wwn, mappings=None, host=None, scsi_id=None):
         """
