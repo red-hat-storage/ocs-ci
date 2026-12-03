@@ -2121,38 +2121,55 @@ def create_multipart_with_retention(
     parts_dir = f"{os.path.dirname(body_path)}/parts-{object_key}"
     awscli_pod.exec_cmd_on_pod(f"mkdir -p {parts_dir}")
 
-    logger.info(f"Splitting file {body_path} into 5MB parts")
-    awscli_pod.exec_cmd_on_pod(f"split -a 1 -b 5m {body_path} {parts_dir}/part")
+    upload_completed = False
+    try:
+        logger.info(f"Splitting file {body_path} into 5MB parts")
+        awscli_pod.exec_cmd_on_pod(f"split -a 1 -b 5m {body_path} {parts_dir}/part")
 
-    parts = awscli_pod.exec_cmd_on_pod(f"ls -1 {parts_dir}").split()
-    logger.info(f"Created {len(parts)} parts: {parts}")
+        parts = awscli_pod.exec_cmd_on_pod(f"ls -1 {parts_dir}").split()
+        logger.info(f"Created {len(parts)} parts: {parts}")
 
-    parts_response = upload_parts(
-        mcg_obj, awscli_pod, bucketname, object_key, parts_dir, upload_id, parts
-    )
-    logger.info(f"Uploaded {len(parts_response)} parts")
+        parts_response = upload_parts(
+            mcg_obj, awscli_pod, bucketname, object_key, parts_dir, upload_id, parts
+        )
+        logger.info(f"Uploaded {len(parts_response)} parts")
 
-    complete_response = complete_multipart_upload(
-        mcg_obj, bucketname, object_key, upload_id, parts_response
-    )
+        complete_response = complete_multipart_upload(
+            mcg_obj, bucketname, object_key, upload_id, parts_response
+        )
+        upload_completed = True
 
-    version_id = complete_response.get("VersionId")
-    logger.info(f"Completed multipart upload, version ID: {version_id}")
+        version_id = complete_response.get("VersionId")
+        logger.info(f"Completed multipart upload, version ID: {version_id}")
 
-    retention_response = s3_put_object_retention(
-        mcg_obj,
-        bucketname,
-        object_key,
-        mode,
-        retain_until_date,
-        version_id=version_id,
-        bypass_governance_retention=True,
-    )
-    logger.info(f"Applied {mode} retention until {retain_until_date}")
+        retention_response = s3_put_object_retention(
+            mcg_obj,
+            bucketname,
+            object_key,
+            mode,
+            retain_until_date,
+            version_id=version_id,
+            bypass_governance_retention=True,
+        )
+        logger.info(f"Applied {mode} retention until {retain_until_date}")
 
-    awscli_pod.exec_cmd_on_pod(f"rm -rf {parts_dir}")
+        return complete_response, version_id, retention_response
 
-    return complete_response, version_id, retention_response
+    finally:
+        # Always clean up temporary parts directory
+        try:
+            awscli_pod.exec_cmd_on_pod(f"rm -rf {parts_dir}")
+            logger.debug(f"Cleaned up parts directory {parts_dir}")
+        except Exception as e:
+            logger.warning(f"Failed to clean up parts directory {parts_dir}: {e}")
+
+        # If upload wasn't completed, abort it
+        if not upload_completed:
+            try:
+                abort_multipart(mcg_obj, bucketname, object_key, upload_id)
+                logger.info(f"Aborted incomplete multipart upload {upload_id}")
+            except Exception as e:
+                logger.warning(f"Failed to abort multipart upload {upload_id}: {e}")
 
 
 def verify_retention_date(actual_date, expected_date, tolerance_seconds=86400):

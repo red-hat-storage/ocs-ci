@@ -9,6 +9,8 @@ import time
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+import botocore.exceptions
+
 from ocs_ci.framework.pytest_customization.marks import (
     tier1,
     red_squad,
@@ -205,7 +207,7 @@ class TestObjectLockGovernance(MCGTest):
         )
 
         logger.info("Attempting to shorten retention (should fail without bypass)")
-        with pytest.raises(Exception):
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             retain_7d_new = datetime.utcnow() + timedelta(days=7)
             s3_put_object_retention(
                 mcg_obj_session,
@@ -215,6 +217,9 @@ class TestObjectLockGovernance(MCGTest):
                 retain_7d_new,
                 version_id=version_b_id,
             )
+        error_code = exc_info.value.response["Error"]["Code"]
+        logger.assertion(f"Shorten without bypass blocked: {error_code}")
+        assert error_code == "AccessDenied", f"Expected AccessDenied, got {error_code}"
 
         logger.test_step("Delete protection - Multipart GOVERNANCE vs COMPLIANCE")
 
@@ -350,8 +355,10 @@ class TestObjectLockGovernance(MCGTest):
         logger.test_step("Bucket deletion protection and cleanup")
 
         logger.info("Attempting to delete bucket (should be blocked by locked objects)")
-        with pytest.raises(Exception):
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             mcg_obj_session.s3_client.delete_bucket(Bucket=bucket_name)
+        error_code = exc_info.value.response["Error"]["Code"]
+        logger.assertion(f"Bucket deletion blocked: {error_code}")
 
         logger.info("Cleaning up all objects with bypass")
         all_versions = s3_list_object_versions(mcg_obj_session, bucket_name)
@@ -387,16 +394,53 @@ class TestObjectLockGovernance(MCGTest):
 @runs_on_provider
 class TestObjectLockCompliance(MCGTest):
     """
-    End-to-end Compliance mode Object Lock testing.
-    Single test method covering all scenarios: multi-year retention, versioning,
+    End-to-end COMPLIANCE mode Object Lock testing.
+    Single test method covering all scenarios: multi-day retention, versioning,
     immutability, pod resilience, and dual protections.
+
+    Note: This test creates objects with COMPLIANCE retention (1-7 days).
+    COMPLIANCE objects cannot be deleted until retention expires.
+    Bucket teardown will fail gracefully; buckets will be cleaned up
+    after the retention period expires.
     """
+
+    @pytest.fixture(scope="function")
+    def legal_hold_cleanup(self, request, mcg_obj_session):
+        """
+        Ensure legal holds are removed even if test fails.
+
+        Returns:
+            function: Call with (bucket_name, object_key) to register for cleanup
+        """
+        holds_to_cleanup = []
+
+        def add_hold(bucket_name, object_key):
+            """Register an object for legal hold cleanup"""
+            holds_to_cleanup.append((bucket_name, object_key))
+
+        def cleanup():
+            """Remove all legal holds"""
+            for bucket_name, object_key in holds_to_cleanup:
+                try:
+                    s3_put_object_legal_hold(
+                        mcg_obj_session, bucket_name, object_key, "OFF"
+                    )
+                    logger.info(f"Cleaned up legal hold on {bucket_name}/{object_key}")
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to remove legal hold from {bucket_name}/{object_key}: {e}"
+                    )
+
+        request.addfinalizer(cleanup)
+        return add_hold
 
     @tier1
     @skipif_external_mode
     @skipif_ibm_cloud_managed
     @polarion_id("OCS-8474")
-    def test_object_lock_compliance_mode(self, bucket_factory, mcg_obj_session):
+    def test_object_lock_compliance_mode(
+        self, bucket_factory, mcg_obj_session, legal_hold_cleanup
+    ):
         """
         Compliance Mode Deep Testing End-to-End
 
@@ -595,7 +639,7 @@ class TestObjectLockCompliance(MCGTest):
 
         logger.info("Attempting to shorten retention (should fail)")
         retain_7d = datetime.utcnow() + timedelta(days=7)
-        with pytest.raises(Exception):
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             s3_put_object_retention(
                 mcg_obj_session,
                 bucket_name,
@@ -604,9 +648,11 @@ class TestObjectLockCompliance(MCGTest):
                 retain_7d,
                 version_id=imm_version_id,
             )
+        error_code = exc_info.value.response["Error"]["Code"]
+        logger.assertion(f"COMPLIANCE shorten blocked: {error_code}")
 
         logger.info("Attempting to downgrade to GOVERNANCE (should fail)")
-        with pytest.raises(Exception):
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             s3_put_object_retention(
                 mcg_obj_session,
                 bucket_name,
@@ -615,6 +661,8 @@ class TestObjectLockCompliance(MCGTest):
                 retain_30d,
                 version_id=imm_version_id,
             )
+        error_code = exc_info.value.response["Error"]["Code"]
+        logger.assertion(f"COMPLIANCE downgrade blocked: {error_code}")
 
         logger.info("Extending retention to 60 days (should succeed)")
         retain_60d = datetime.utcnow() + timedelta(days=60)
@@ -644,14 +692,24 @@ class TestObjectLockCompliance(MCGTest):
         date_before = retention_before["Retention"]["RetainUntilDate"]
         mode_before = retention_before["Retention"]["Mode"]
 
+        from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
+
         logger.info("Restarting noobaa-core pod")
         restart_pods_having_label(
             label=constants.NOOBAA_CORE_POD_LABEL,
             namespace=config.ENV_DATA["cluster_namespace"],
         )
 
-        logger.info("Waiting 30 seconds for pod stabilization")
-        time.sleep(30)
+        logger.info("Waiting for noobaa-core pod to be ready")
+        wait_for_pods_to_be_running(
+            namespace=config.ENV_DATA["cluster_namespace"],
+            selector=constants.NOOBAA_CORE_POD_LABEL,
+            timeout=120,
+        )
+        logger.info("NooBaa core pod is ready")
+
+        logger.info("Waiting for NooBaa service to stabilize")
+        time.sleep(10)
 
         logger.info("Verifying retention unchanged after restart")
         retention_after = s3_get_object_retention(
@@ -674,6 +732,7 @@ class TestObjectLockCompliance(MCGTest):
 
         logger.info("Applying legal hold to invoice")
         s3_put_object_legal_hold(mcg_obj_session, bucket_name, "invoice", "ON")
+        legal_hold_cleanup(bucket_name, "invoice")
 
         logger.info("Verifying both protections are active")
         legal_hold = s3_get_object_legal_hold(mcg_obj_session, bucket_name, "invoice")
@@ -692,8 +751,10 @@ class TestObjectLockCompliance(MCGTest):
         logger.test_step("Bucket operations - Deletion/reclaim blocked")
 
         logger.info("Attempting to delete bucket (should be blocked)")
-        with pytest.raises(Exception):
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             mcg_obj_session.s3_client.delete_bucket(Bucket=bucket_name)
+        error_code = exc_info.value.response["Error"]["Code"]
+        logger.assertion(f"COMPLIANCE bucket deletion blocked: {error_code}")
 
         logger.info("Bucket deletion blocked as expected")
 
