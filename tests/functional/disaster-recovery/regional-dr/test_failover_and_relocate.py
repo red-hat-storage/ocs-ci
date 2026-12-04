@@ -17,6 +17,7 @@ from ocs_ci.ocs.acm.acm import AcmAddClusters
 from ocs_ci.ocs.node import wait_for_nodes_status, get_node_objs
 from ocs_ci.ocs.resources.drpc import DRPC
 from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
+from ocs_ci.utility import version
 from ocs_ci.utility.utils import ceph_health_check
 
 logger = logging.getLogger(__name__)
@@ -160,6 +161,16 @@ class TestFailoverAndRelocate:
             workloads[0].workload_namespace
         )
 
+        # Whether to validate the VolumeGroupReplicationContent destinationVolumeHandle.
+        # Applies only to RBD Consistency Group (CG) workloads on ODF 4.23+.
+        # Computed once here (OCS version and CG config are the same on both managed
+        # clusters) and reused at all three validation sites.
+        validate_vgrc = (
+            pvc_interface == constants.CEPHBLOCKPOOL
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23
+            and dr_helpers.is_cg_enabled()
+        )
+
         if pvc_interface == constants.CEPHFILESYSTEM:
             # Verify the creation of ReplicationDestination resources on secondary cluster
             config.switch_to_cluster_by_name(secondary_cluster_name)
@@ -193,6 +204,17 @@ class TestFailoverAndRelocate:
                 dr_helpers.verify_last_group_sync_time(obj, scheduling_interval)
             )
         logger.info("Verified lastGroupSyncTime before failover.")
+
+        # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
+        # VolumeGroupReplicationContent on the current primary cluster has the expected
+        # number of destinationVolumeHandle entries (one per PVC) before failover.
+        if validate_vgrc:
+            config.switch_to_cluster_by_name(primary_cluster_name)
+            for wl in workloads:
+                dr_helpers.validate_vgrc_destination_volume_handle(
+                    namespace=wl.workload_namespace,
+                    pvc_count=wl.workload_pvc_count,
+                )
 
         if via_ui:
             logger.info("Start the process of Failover from ACM UI")
@@ -248,6 +270,20 @@ class TestFailoverAndRelocate:
                 wl.workload_namespace,
                 performed_dr_action=True,
             )
+
+        # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
+        # VolumeGroupReplicationContent on the new primary cluster (failoverCluster)
+        # has a non-empty destinationVolumeHandle after failover.
+        if validate_vgrc:
+            # Explicitly switch to the failoverCluster (new primary) so this
+            # validation cannot silently check the wrong cluster if the earlier
+            # context switch is moved or removed by future edits.
+            config.switch_to_cluster_by_name(secondary_cluster_name)
+            for wl in workloads:
+                dr_helpers.validate_vgrc_destination_volume_handle(
+                    namespace=wl.workload_namespace,
+                    pvc_count=wl.workload_pvc_count,
+                )
 
         # Verify resources deletion from primary cluster
         config.switch_to_cluster_by_name(primary_cluster_name)
@@ -375,6 +411,20 @@ class TestFailoverAndRelocate:
                 timeout=2400 if erasure_coding else 1800,
                 performed_dr_action=True,
             )
+
+        # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
+        # VolumeGroupReplicationContent on the new primary cluster (preferredCluster)
+        # has a non-empty destinationVolumeHandle after relocate.
+        if validate_vgrc:
+            # Explicitly switch to the preferredCluster (new primary) so this
+            # validation cannot silently check the wrong cluster if the earlier
+            # context switch is moved or removed by future edits.
+            config.switch_to_cluster_by_name(primary_cluster_name)
+            for wl in workloads:
+                dr_helpers.validate_vgrc_destination_volume_handle(
+                    namespace=wl.workload_namespace,
+                    pvc_count=wl.workload_pvc_count,
+                )
 
         if pvc_interface == constants.CEPHFILESYSTEM:
             for wl in workloads:
