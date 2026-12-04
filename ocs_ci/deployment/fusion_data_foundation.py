@@ -227,14 +227,22 @@ class FusionDataFoundationDeployment:
                 )
             config_keys = "DEPLOYMENT.fdf_upgrade_registry and DEPLOYMENT.fdf_image_tag"
         else:
+            # fdf_pre_release_registry is only populated by conf/fdf_version/
+            # fdf-X.Y.yaml (loaded when --fdf-version is passed). When it isn't
+            # set, fall back to the released FDF registry (fdf_upgrade_registry,
+            # defaulting to icr.io/cpopen) so a plain deployment with just a
+            # catalog tag configured doesn't require --live-deploy/--fdf-version.
             catalog_image = config.DEPLOYMENT.get("fdf_catalog_image")
-            registry = config.DEPLOYMENT.get("fdf_pre_release_registry")
+            registry = config.DEPLOYMENT.get(
+                "fdf_pre_release_registry"
+            ) or config.DEPLOYMENT.get("fdf_upgrade_registry")
             tag = config.DEPLOYMENT.get("fdf_image_tag") or config.ENV_DATA.get(
                 "fdf_version"
             )
             config_keys = (
                 "DEPLOYMENT.fdf_catalog_image, or both "
-                "DEPLOYMENT.fdf_pre_release_registry and DEPLOYMENT.fdf_image_tag"
+                "DEPLOYMENT.fdf_pre_release_registry (or fdf_upgrade_registry) "
+                "and DEPLOYMENT.fdf_image_tag"
             )
 
         if catalog_image:
