@@ -37,6 +37,7 @@ from ocs_ci.ocs.exceptions import (
     CommandFailed,
     RDMDiskNotFound,
     PassThroughEnabledDeviceNotFound,
+    UnexpectedDeploymentConfiguration,
 )
 from ocs_ci.ocs.node import (
     get_node_ips,
