@@ -4083,32 +4083,20 @@ virtualmachine = {
         "VirtualMachines",
         By.LINK_TEXT,
     ),
-    "workloads_menu": (
-        "//button[text()='Workloads']",
+    "location_edit_pencil": (
+        "//button[@data-test='vm-creation-location-edit-btn']",
         By.XPATH,
     ),
-    "workloads_pods_option": (
-        "Pods",
-        By.LINK_TEXT,
-    ),
-    "project_selector_dropdown": (
-        "//button[contains(@class,'co-namespace-dropdown__menu-toggle')]",
+    "location_project_dropdown": (
+        "//button[@data-test='namespace-dropdown-menu-toggle']",
         By.XPATH,
     ),
-    "project_show_default_toggle": (
-        "//input[@type='checkbox'][@id[contains(.,'showDefault')]]",
-        By.XPATH,
-    ),
-    "project_search_input": (
+    "location_project_search_input": (
         "//input[@data-test='dropdown-text-filter']",
         By.XPATH,
     ),
-    "project_namespace_item_tmpl": (
-        "//button[normalize-space(.)='{namespace}']",
-        By.XPATH,
-    ),
-    "namespace_left_tree_item_tmpl": (
-        "//li[contains(.,'{namespace}')]",
+    "location_project_option_tmpl": (
+        "//button[@role='menuitem'][.//span[normalize-space(.)='{namespace}']]",
         By.XPATH,
     ),
     "virtual_machines_list_tab": (
@@ -4140,8 +4128,7 @@ virtualmachine = {
         By.XPATH,
     ),
     "guest_os_type_centos_stream_options": (
-        "//button[@role='option'][.//span[contains(@class,'c-menu__item-text')]"
-        "[starts-with(normalize-space(.), 'centos.stream')]]",
+        "//button[@role='option'][starts-with(normalize-space(.), 'centos.stream')]",
         By.XPATH,
     ),
     "compute_general_purpose_card": (
@@ -4150,8 +4137,7 @@ virtualmachine = {
         By.XPATH,
     ),
     "compute_size_dropdown": (
-        "//div[contains(@class,'instance-type-series-menu-card__size-dropdown')]"
-        "//button[.//span[normalize-space(.)='Select size']]",
+        "//div[contains(@class,'instance-type-series-menu-card__size-dropdown')]//button",
         By.XPATH,
     ),
     "compute_size_small_option": (
@@ -4168,7 +4154,7 @@ virtualmachine = {
         By.XPATH,
     ),
     "customization_storage_tab": (
-        "//*[@role='tab' and normalize-space(.)='Storage']",
+        "//button[@data-test='vm-configuration-storage']",
         By.XPATH,
     ),
     "rootdisk_kebab_button": (
@@ -4176,16 +4162,15 @@ virtualmachine = {
         By.XPATH,
     ),
     "rootdisk_kebab_edit": (
-        "//li//button[normalize-space(.)='Edit']",
+        "//li//button[@role='menuitem'][.//span[text()='Edit']]",
         By.XPATH,
     ),
     "edit_disk_storageclass_dropdown": (
-        "//*[@data-test-id='storage-class-select']//button",
+        "//div[@data-test='storage-class-select']//button",
         By.XPATH,
     ),
     "edit_disk_storageclass_vm_option": (
-        "//button[@role='option'][contains(@id,'-vm') and "
-        "substring(@id, string-length(@id)-2) = '-vm']",
+        "//button[@role='option'][substring(@id, string-length(@id)-2) = '-vm']",
         By.XPATH,
     ),
     "sc_resource_name_span": (
@@ -4193,7 +4178,7 @@ virtualmachine = {
         By.XPATH,
     ),
     "edit_disk_save_button": (
-        "//*[@role='dialog']//button[normalize-space(.)='Save']",
+        "//*[@role='dialog']//button[@data-test='save-button']",
         By.XPATH,
     ),
     "create_vm_submit_button": (
@@ -4201,13 +4186,11 @@ virtualmachine = {
         By.XPATH,
     ),
     "vm_status_running": (
-        "//dd[@data-test-id='virtual-machine-overview-details-status']"
-        "//*[normalize-space(text())='Running']",
+        "//button[@type='button']//span[text()='Running']",
         By.XPATH,
     ),
     "vm_status_stopped": (
-        "//dd[@data-test-id='virtual-machine-overview-details-status']"
-        "//*[normalize-space(text())='Stopped']",
+        "//button[@type='button']//span[text()='Stopped']",
         By.XPATH,
     ),
     "actions_button": (
@@ -4250,6 +4233,10 @@ virtualmachine = {
         "//*[@role='dialog']//button[@data-test='save-button']",
         By.XPATH,
     ),
+    "clone_close_button": (
+        "//button[@data-test='save-button'][.//span[text()='Close']]",
+        By.XPATH,
+    ),
     "clone_vm_name_input": (
         "//input[@id='clone-name']",
         By.XPATH,
@@ -4272,11 +4259,11 @@ virtualmachine = {
         By.XPATH,
     ),
     "vm_detail_snapshots_tab": (
-        "//a[@data-test-id='horizontal-link-Snapshots']",
+        "//a[@data-test='horizontal-link-Snapshots']",
         By.XPATH,
     ),
     "vm_detail_overview_tab": (
-        "//a[@data-test-id='horizontal-link-Overview']",
+        "//a[@data-test='horizontal-link-Overview']",
         By.XPATH,
     ),
     "snapshot_row_status_succeeded": (
@@ -4302,32 +4289,31 @@ virtualmachine = {
         By.XPATH,
     ),
     "add_volume_source_type_dropdown": (
-        "//button[@data-test-id='source-type-select']",
+        "//button[@data-test='source-type-select']",
         By.XPATH,
     ),
     "add_volume_source_use_existing_volume": (
-        "//li[@data-test-id='use-existing-volume']//button",
+        "//li[@data-test='use-existing-volume']//button",
         By.XPATH,
     ),
     "add_volume_project_dropdown": (
-        "//*[@id='pvc-project-select']//button[contains(@class,'c-menu-toggle')]",
+        "//*[@id='pvc-project-select']//button",
         By.XPATH,
     ),
     "add_volume_project_search_input": (
-        "//div[contains(@class,'c-menu__search')]//input",
+        "//div[@role='menu']//input",
         By.XPATH,
     ),
     "add_volume_project_option_tmpl": (
-        "//li[@data-test-id='select-option-{project}']//button[@role='option']",
+        "//li[@data-test='select-option-{project}']//button[@role='option']",
         By.XPATH,
     ),
     "add_volume_name_dropdown": (
-        "//*[@id='pvc-name-select']//button[contains(@class,'c-menu-toggle')]",
+        "//*[@id='pvc-name-select']//button",
         By.XPATH,
     ),
     "add_volume_first_centos_stream_option": (
-        "//li[@data-test-id[starts-with(.,'select-option-centos-stream')]]"
-        "//button[@role='option']",
+        "//li[starts-with(@data-test, 'select-option-centos-stream')]//button[@role='option']",
         By.XPATH,
     ),
     "add_volume_destination_name_input": (
@@ -4335,11 +4321,11 @@ virtualmachine = {
         By.XPATH,
     ),
     "add_volume_storageclass_dropdown": (
-        "//div[@data-test-id='storage-class-select']//button",
+        "//div[@data-test='storage-class-select']//button",
         By.XPATH,
     ),
     "add_volume_storageclass_vm_option": (
-        "//li[@data-test-id[substring(.,string-length(.)-2)='-vm']]//button[@role='option']",
+        "//button[@role='option'][substring(@id, string-length(@id)-2) = '-vm']",
         By.XPATH,
     ),
     "add_volume_preference_dropdown": (
@@ -4347,8 +4333,7 @@ virtualmachine = {
         By.XPATH,
     ),
     "add_volume_preference_centos_stream_options": (
-        "//li[@data-test-id[contains(.,'VirtualMachineClusterPreference-centos.stream')]]"
-        "//button[@role='option']",
+        "//li[contains(@data-test, 'VirtualMachineClusterPreference-centos.stream')]//button[@role='option']",
         By.XPATH,
     ),
     "add_volume_save_button": (
