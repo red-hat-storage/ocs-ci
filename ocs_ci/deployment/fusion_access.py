@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 class FusionAccessOperator(Operator):
     """
-    Handles the end-to-end deployment of the IBM Fusion Access Operator for SAN
+    Handles the end-to-end deployment of the Redhat Fusion Access Operator for SAN
     by extending the shared :class:`~ocs_ci.utility.operators.Operator` base class.
 
     The operator is installed from the ``certified-operators`` CatalogSource which

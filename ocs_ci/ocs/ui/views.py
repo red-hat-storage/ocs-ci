@@ -1000,6 +1000,33 @@ fusion_access_storage_cluster = {
         "//button[normalize-space()='Create storage cluster']",
         By.XPATH,
     ),
+    # Landing-page CTA (type=button). Verified on asagare-migrate console.
+    "create_file_system_claim_btn": (
+        "//button[@type='button' and normalize-space()='Create file system claim']",
+        By.XPATH,
+    ),
+    # Create-form name field: <input id="name" name="name" placeholder="file-system-1">
+    "file_system_claim_name_input": ("name", By.ID),
+    # LUN checkbox in #luns-selection-table; aria-label is 0-based ("Select row 0")
+    "lun_row_label": (
+        "//input[@aria-label='Select row {i}']/parent::label",
+        By.XPATH,
+    ),
+    # Create-form submit: <button type="submit" form="file-system-claim-create-form">
+    "submit_file_system_claim_btn": (
+        "//button[@type='submit' and @form='file-system-claim-create-form']",
+        By.XPATH,
+    ),
+    # Claim row on /fusion-access/file-system-claims after creation
+    "file_system_claim_row_by_name": (
+        "//table//tbody//tr[contains(., '{fs_claim_name}')]",
+        By.XPATH,
+    ),
+    # Ready status cell for a specific claim row
+    "file_system_claim_status_ok_by_name": (
+        "//tr[contains(., '{fs_claim_name}')]//*[normalize-space()='Ready']",
+        By.XPATH,
+    ),
 }
 
 acm_page_nav = {
