@@ -23,11 +23,44 @@ from ocs_ci.ocs.bucket_utils import (
 )
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.bucket_logging_manager import BucketLoggingManager
+from ocs_ci.ocs.resources.pod import (
+    get_noobaa_bg_workers_pods,
+    get_noobaa_core_pods,
+    get_noobaa_endpoint_pods,
+    get_pod_logs,
+)
 from ocs_ci.ocs.resources.pvc import get_all_pvc_objs
 
 logger = logging.getLogger(__name__)
 
 RECONCILE_WAIT = 30
+LOG_PROCESSOR_CONTAINER = "noobaa-log-processor"
+# Missing-executable signatures that indicate the image hardening removed a tool
+# the MCG runtime or its logging scripts depend on. Kept narrow on purpose:
+# broad "ENOENT"/"no such file or directory" matches benign app file lookups
+# (e.g. optional config/auth-token files) and would false-positive on a healthy
+# image, so only shell/exec "binary not found" forms are used.
+LOG_ERROR_SIGNATURES = [
+    "command not found",  # shell: <bin>: command not found
+    "executable file not found",  # container exec: executable file not found in $PATH
+    "spawn [^ ]+ ENOENT",  # node child_process: spawn <bin> ENOENT
+]
+
+
+def get_mcg_core_image_pods():
+    """
+    Fetch all pods that run the mcg-core image
+    (noobaa-core, noobaa-bg-workers, and noobaa-endpoint).
+
+    Returns:
+        list: List of Pod objects
+
+    """
+    return (
+        get_noobaa_core_pods()
+        + get_noobaa_bg_workers_pods()
+        + get_noobaa_endpoint_pods()
+    )
 
 
 @red_squad
@@ -179,10 +212,17 @@ class TestBucketLogs(MCGTest):
     @pytest.mark.parametrize(
         argnames=["use_provided_logs_pvc"],
         argvalues=[
-            pytest.param(False, marks=[tier1, polarion_id("OCS-6244")]),
+            pytest.param(
+                False, marks=[tier1, polarion_id("OCS-6244"), polarion_id("OCS-8471")]
+            ),
             pytest.param(
                 True,
-                marks=[tier2, polarion_id("OCS-6245"), skipif_mcg_only],
+                marks=[
+                    tier2,
+                    polarion_id("OCS-6245"),
+                    polarion_id("OCS-8471"),
+                    skipif_mcg_only,
+                ],
             ),
         ],
         ids=[
@@ -210,6 +250,10 @@ class TestBucketLogs(MCGTest):
         5. Head each object
         6. Delete the objects
         7. Wait for all expected operations to appear in the logs bucket
+        8. Verify the logging helper processes (rsyslogd, logrotate) are
+           running in the log-processor container
+        9. Scan the MCG-core pod logs and verify the image hardening did not
+           introduce missing-tool or missing-file errors
 
         Note that every operation should be logged twice with different op codes:
         The first should be the attempt of the operation with the 102 code,
@@ -249,12 +293,49 @@ class TestBucketLogs(MCGTest):
         rm_object_recursive(awscli_pod_session, source_bucket, mcg_obj_session)
 
         # 7. Wait for all expected operations to appear in the logs bucket
+        # The log records the bare object key. Older NooBaa versions logged the
+        # full "/<bucket>/<key>" request URI instead - verify_logs_integrity
+        # normalizes both forms, so the bare key is used here.
         expected_ops = []
         for obj_key in obj_keys:
             for op in ["PUT", "DELETE", "GET", "HEAD"]:
-                expected_ops.append((op, f"/{source_bucket}/{obj_key}"))
+                expected_ops.append((op, obj_key))
 
         blm.await_and_verify_bucket_logs(
             logs_bucket, source_bucket, expected_ops, check_intent=True
         )
         logger.info("All the expected logs were found")
+
+        # 8. Verify the logging helper processes (rsyslogd, logrotate) are
+        #    running in the log-processor container of the bg-workers pod
+        log_processor_pods = get_noobaa_bg_workers_pods()
+        assert log_processor_pods, "No noobaa-bg-workers pod was found"
+        for pod in log_processor_pods:
+            ps_output = pod.exec_cmd_on_pod(
+                "ps -ef",
+                container_name=LOG_PROCESSOR_CONTAINER,
+                out_yaml_format=False,
+            )
+            for process in ("rsyslogd", "logrotate"):
+                assert (
+                    process in ps_output
+                ), f"{process} is not running in {pod.name}/{LOG_PROCESSOR_CONTAINER}"
+
+        # 9. Scan the MCG-core pod logs and verify the image hardening did not
+        #    introduce missing-tool or missing-file errors
+        error_signatures_regex = "|".join(LOG_ERROR_SIGNATURES)
+        pods_with_errors = {}
+        for pod in get_mcg_core_image_pods():
+            matching_logs = get_pod_logs(
+                pod.name,
+                all_containers=True,
+                grep=error_signatures_regex,
+                regex=True,
+                first_match_only=False,
+            )
+            if matching_logs.strip():
+                pods_with_errors[pod.name] = matching_logs
+        assert not pods_with_errors, (
+            "Found missing-tool/missing-file error signatures in MCG pod logs: "
+            f"{pods_with_errors}"
+        )
