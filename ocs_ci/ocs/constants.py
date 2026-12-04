@@ -3122,7 +3122,13 @@ SCALE_FS_VALID_REPLICATIONS = (
 
 # status.conditions that have to be True before a Filesystem or a LocalDisk is
 # fit for a DR test to build on
-SCALE_FS_HEALTHY_CONDITIONS = ("Success", "Healthy", "Mounted", "StorageClass")
+SCALE_FS_CONDITION_MOUNTED = "Mounted"
+SCALE_FS_HEALTHY_CONDITIONS = (
+    "Success",
+    "Healthy",
+    SCALE_FS_CONDITION_MOUNTED,
+    "StorageClass",
+)
 SCALE_LOCALDISK_HEALTHY_CONDITIONS = (
     "Healthy",
     "Available",
@@ -3150,6 +3156,19 @@ FA_MDR_RECOVERY_SCRIPTS_URL = (
 )
 FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT = "collectFsRecoveryData.sh"
 FA_MDR_APPLY_RECOVERY_DATA_SCRIPT = "applyFsRecoveryData.sh"
+# sha256 of the two scripts at FA_MDR_RECOVERY_SCRIPTS_REF. They are executed
+# with access to the kubeconfigs of both managed clusters, and the download
+# helper does not verify the server certificate, so the pinned commit alone
+# does not say what ends up on disk. Recompute both when bumping the ref:
+#   shasum -a 256 collectFsRecoveryData.sh applyFsRecoveryData.sh
+FA_MDR_RECOVERY_SCRIPTS_SHA256 = {
+    FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT: (
+        "7a5ee5c4f9a7fe058def0127c227b20f01c56e0328ce044cb2ffecaf5591e969"
+    ),
+    FA_MDR_APPLY_RECOVERY_DATA_SCRIPT: (
+        "8cc1f020adeb9a9ac6cd3fbfcee02f97e392c07cc73214c25a0192c0ffb5c2b5"
+    ),
+}
 # Pinned commit URL for the IBM Storage Scale MCO (Machine Config Operator)
 # manifest. The URL is not stable and is expected to change over time.
 IBM_STORAGE_SCALE_MCO_URL = (

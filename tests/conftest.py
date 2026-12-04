@@ -8399,7 +8399,6 @@ def fusion_access_dr_setup_fixture():
 
     def factory(
         fs_names=None,
-        namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
         replication=constants.SCALE_FS_REPLICATION_EXTERNAL,
     ):
         """
@@ -8423,10 +8422,13 @@ def fusion_access_dr_setup_fixture():
         The whole sequence is idempotent, so a test can ask for it on a setup
         that has already been through it.
 
+        The namespace is not a parameter: both IBM recovery scripts hard-code
+        ibm-spectrum-scale and take no namespace option, so collection would
+        read a different namespace than the one the primary was changed in.
+
         Args:
             fs_names (list): Names of the filesystems to set up. Defaults to
                 every filesystem of the primary cluster.
-            namespace (str): Namespace of the filesystems
             replication (str): Replication to move the filesystems to
                 (default ``external``)
 
@@ -8436,6 +8438,7 @@ def fusion_access_dr_setup_fixture():
                 of the collected ``tarball``
 
         """
+        namespace = constants.IBM_STORAGE_SCALE_NAMESPACE
         fa_dr_helpers.verify_recovery_script_dependencies()
 
         log.info("Finding the primary and the recovery site of the Fusion Access setup")
@@ -8486,8 +8489,16 @@ def fusion_access_dr_setup_fixture():
             fa_dr_helpers.apply_fs_recovery_data(
                 tarball, fs_names, workdir, recovery_kubeconfig
             )
+            recovery_fs_names = fa_dr_helpers.get_filesystem_names(namespace)
             for fs_name in fs_names:
-                fa_dr_helpers.verify_filesystem_healthy(fs_name, namespace)
+                # the copy on the recovery site is a kubectl apply of the CR of
+                # the primary, so it exists but never mounts. Asking it to be
+                # healthy here would hang until the timeout.
+                assert fs_name in recovery_fs_names, (
+                    f"{constants.FA_MDR_APPLY_RECOVERY_DATA_SCRIPT} did not "
+                    f"create filesystem {fs_name} on the recovery cluster, it "
+                    f"has {recovery_fs_names}"
+                )
                 recovery_storage_ids[fs_name] = fa_dr_helpers.ensure_peer_storage_id(
                     fs_name, primary_storage_ids[fs_name], namespace=namespace
                 )

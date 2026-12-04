@@ -9,11 +9,14 @@ the SAN, and the recovery data copied from the primary site to the peer.
 """
 
 import glob
+import hashlib
 import json
 import logging
 import os
+import shlex
 import shutil
 import stat
+import tarfile
 
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants
@@ -290,6 +293,23 @@ def get_filesystem_names(namespace=constants.IBM_STORAGE_SCALE_NAMESPACE):
     ]
 
 
+def is_filesystem_mounted(fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE):
+    """
+    Check whether a filesystem reports its Mounted condition True.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        namespace (str): Namespace of the filesystem
+
+    Returns:
+        bool: True if the filesystem is mounted
+
+    """
+    return not _unmet_conditions(
+        get_filesystem(fs_name, namespace), (constants.SCALE_FS_CONDITION_MOUNTED,)
+    )
+
+
 def get_fs_primary_and_recovery_index(
     fs_name=None, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE
 ):
@@ -297,8 +317,12 @@ def get_fs_primary_and_recovery_index(
     Work out which of the two managed clusters holds the Fusion Access
     filesystems and which one is the recovery site.
 
-    The LUN group wizard is run on one cluster only, so the primary site is
-    simply the managed cluster that has a Filesystem CR.
+    On a fresh pair that is simply the cluster that has a Filesystem CR, since
+    the LUN group wizard is run on one cluster only. Once the recovery data has
+    been applied, the peer has a Filesystem CR too, so the primary is then the
+    site where the filesystem is actually mounted. ``applyFsRecoveryData.sh``
+    uses ``kubectl apply``, which does not write the status subresource, so the
+    copy on the recovery site never reports Mounted.
 
     Args:
         fs_name (str): Name of the filesystem to look for. Defaults to any
@@ -311,7 +335,7 @@ def get_fs_primary_and_recovery_index(
 
     Raises:
         ResourceNotFoundError: If no managed cluster has the filesystem, or
-            both of them do
+            both of them do and the roles cannot be told apart
 
     """
     indexes = [
@@ -324,24 +348,39 @@ def get_fs_primary_and_recovery_index(
     )
 
     found = {}
+    mounted_on = set()
     for index in indexes:
         with config.RunWithConfigContext(index):
             filesystems = get_filesystem_names(namespace)
+            if fs_name:
+                filesystems = [name for name in filesystems if name == fs_name]
+            if filesystems and all(
+                is_filesystem_mounted(name, namespace) for name in filesystems
+            ):
+                mounted_on.add(index)
         logger.info(
             f"Cluster {config.get_cluster_name_by_index(index)} has the "
-            f"filesystem(s) {filesystems}"
+            f"filesystem(s) {filesystems}, mounted: {index in mounted_on}"
         )
-        if fs_name:
-            filesystems = [name for name in filesystems if name == fs_name]
         if filesystems:
             found[index] = filesystems
 
-    if len(found) != 1:
+    if not found:
         raise ResourceNotFoundError(
-            f"Expected exactly one managed cluster out of {indexes} to hold the "
-            f"filesystem(s) of a Fusion Access Metro-DR setup, found {list(found)}"
+            f"Neither managed cluster out of {indexes} holds the filesystem(s) "
+            f"of a Fusion Access Metro-DR setup"
         )
-    primary_index = next(iter(found))
+    if len(found) == 1:
+        primary_index = next(iter(found))
+    elif len(mounted_on) == 1:
+        # already set up once, both sites have the CR but only one mounts it
+        primary_index = next(iter(mounted_on))
+    else:
+        raise ResourceNotFoundError(
+            f"Both managed clusters {sorted(found)} hold the filesystem(s) of a "
+            f"Fusion Access Metro-DR setup and {sorted(mounted_on) or 'neither'} "
+            f"mount(s) them, so the primary site is ambiguous"
+        )
     recovery_index = next(index for index in indexes if index != primary_index)
     logger.info(
         f"Fusion Access primary site is "
@@ -653,16 +692,24 @@ def download_fs_recovery_scripts(target_dir, ref=None):
             ``ENV_DATA['fa_mdr_recovery_scripts_ref']``, falling back to
             :const:`~ocs_ci.ocs.constants.FA_MDR_RECOVERY_SCRIPTS_REF`
 
+    Every script is checked against the digest pinned in
+    :const:`~ocs_ci.ocs.constants.FA_MDR_RECOVERY_SCRIPTS_SHA256` before it is
+    made executable. The download helper does not verify the server
+    certificate, and these scripts run against both managed clusters, so the
+    pinned commit URL on its own does not say what ended up on disk.
+
     Returns:
         dict: Script file name mapped to the path it was downloaded to
 
     Raises:
-        CommandFailed: If a script could not be downloaded
+        CommandFailed: If a script could not be downloaded, or does not match
+            its pinned digest
 
     """
     ref = ref or config.ENV_DATA.get(
         "fa_mdr_recovery_scripts_ref", constants.FA_MDR_RECOVERY_SCRIPTS_REF
     )
+    target_dir = os.path.abspath(target_dir)
     scripts = {}
     for script in (
         constants.FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT,
@@ -673,12 +720,30 @@ def download_fs_recovery_scripts(target_dir, ref=None):
         logger.info(f"Downloading {url} to {path}")
         if not download_with_retries(url, path):
             raise CommandFailed(f"Failed to download the recovery script from {url}")
+
+        with open(path, "rb") as script_file:
+            digest = hashlib.sha256(script_file.read()).hexdigest()
+        expected_digest = constants.FA_MDR_RECOVERY_SCRIPTS_SHA256[script]
+        if ref != constants.FA_MDR_RECOVERY_SCRIPTS_REF:
+            # the digests are pinned alongside the ref, an overridden ref has
+            # none to check against
+            logger.warning(
+                f"Running {script} from {ref} instead of the pinned "
+                f"{constants.FA_MDR_RECOVERY_SCRIPTS_REF}, its sha256 {digest} "
+                f"is not verified"
+            )
+        elif digest != expected_digest:
+            raise CommandFailed(
+                f"{script} downloaded from {url} has sha256 {digest}, expected "
+                f"{expected_digest}. Refusing to run it against the clusters."
+            )
+
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
         scripts[script] = path
     return scripts
 
 
-def _run_recovery_script(script_path, args, workdir, kubeconfig):
+def _run_recovery_script(script_path, args, workdir, kubeconfig, ignore_error=False):
     """
     Run one of the IBM recovery data scripts against a specific cluster.
 
@@ -686,23 +751,51 @@ def _run_recovery_script(script_path, args, workdir, kubeconfig):
     the one of the current run, so the kubeconfig of the wanted cluster is
     passed as a shell assignment on the command line instead.
 
+    Both scripts write every diagnostic to stdout and leave stderr empty, so
+    the CommandFailed ``exec_cmd`` raises on its own carries no message at all.
+    ``exec_cmd`` is therefore told to ignore the return code, and the error is
+    raised here instead, with the output of the script in it.
+
     Args:
-        script_path (str): Path of the script to run
-        args (str): Arguments to pass to the script
-        workdir (str): Directory to run the script in, the collect script
-            writes its tarball to the current directory
+        script_path (str): Absolute path of the script to run
+        args (list): Arguments to pass to the script
+        workdir (str): Absolute path of the directory to run the script in,
+            the collect script writes its tarball to the current directory
         kubeconfig (str): Path of the kubeconfig of the cluster to run against
+        ignore_error (bool): True to return the result of a script that exited
+            non zero instead of raising
 
     Returns:
         CompletedProcess: The result of the command
 
+    Raises:
+        CommandFailed: If the script exited non zero and ignore_error is False
+
     """
-    return exec_cmd(
-        f"KUBECONFIG={kubeconfig} {script_path} {args}",
-        shell=True,
-        cwd=workdir,
-        timeout=1800,
+    command = " ".join(
+        [
+            f"KUBECONFIG={shlex.quote(kubeconfig)}",
+            shlex.quote(script_path),
+            *(shlex.quote(arg) for arg in args),
+        ]
     )
+    # the return code is handled here, so that the output of the script makes
+    # it into the error rather than being dropped by exec_cmd
+    completed_process = exec_cmd(
+        command, shell=True, cwd=workdir, timeout=1800, ignore_error=True
+    )
+    script_name = os.path.basename(script_path)
+    output = "\n".join(
+        stream.decode(errors="replace").strip()
+        for stream in (completed_process.stdout, completed_process.stderr)
+        if stream
+    )
+    logger.info(f"{script_name} output:\n{output}")
+    if completed_process.returncode and not ignore_error:
+        raise CommandFailed(
+            f"{script_name} exited {completed_process.returncode}:\n{output}"
+        )
+    return completed_process
 
 
 def collect_fs_recovery_data(fs_names, workdir, kubeconfig):
@@ -714,6 +807,9 @@ def collect_fs_recovery_data(fs_names, workdir, kubeconfig):
     given filesystems into a tarball that
     :func:`apply_fs_recovery_data` replays on the peer cluster.
 
+    Has to be called in the config context of the primary cluster, the
+    replication of the filesystems is read through it.
+
     Args:
         fs_names (list): Names of the filesystems to collect
         workdir (str): Directory holding the scripts, the tarball is written here
@@ -723,12 +819,35 @@ def collect_fs_recovery_data(fs_names, workdir, kubeconfig):
         str: Path of the collected tarball
 
     Raises:
-        CommandFailed: If the script produced no tarball
+        CommandFailed: If a filesystem is not on external replication yet, if
+            the script produced no tarball, or a tarball that is missing one of
+            the filesystems
 
     """
+    workdir = os.path.abspath(workdir)
+
+    # the script hard gates on the replication: a filesystem that is still on
+    # one of the n-way modes is skipped with nothing but a line on stdout, and
+    # the script exits 0 all the same. Catching it here says why
+    replications = {
+        fs_name: get_filesystem_replication(fs_name) for fs_name in fs_names
+    }
+    not_external = {
+        fs_name: replication
+        for fs_name, replication in replications.items()
+        if replication != constants.SCALE_FS_REPLICATION_EXTERNAL
+    }
+    if not_external:
+        raise CommandFailed(
+            f"Filesystem(s) {not_external} are not on "
+            f"{constants.SCALE_FS_REPLICATION_EXTERNAL} replication. "
+            f"{constants.FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT} skips those, set "
+            f"spec.local.replication before collecting the recovery data."
+        )
+
     script = os.path.join(workdir, constants.FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT)
     logger.info(f"Collecting the recovery data of filesystem(s) {fs_names}")
-    _run_recovery_script(script, f"--fs {','.join(fs_names)}", workdir, kubeconfig)
+    _run_recovery_script(script, ["--fs", ",".join(fs_names)], workdir, kubeconfig)
 
     tarballs = glob.glob(os.path.join(workdir, "fs-recovery-data-*.tar.gz"))
     if not tarballs:
@@ -737,6 +856,23 @@ def collect_fs_recovery_data(fs_names, workdir, kubeconfig):
             f"recovery data tarball to {workdir}"
         )
     tarball = max(tarballs, key=os.path.getmtime)
+
+    # the script skips a filesystem whose resources are not labelled yet and
+    # still exits 0 as long as it collected at least one, so a tarball on its
+    # own does not mean every filesystem made it in
+    with tarfile.open(tarball) as archive:
+        collected = {
+            os.path.basename(member)[: -len(".json")]
+            for member in archive.getnames()
+            if member.endswith(".json")
+        }
+    missing = [fs_name for fs_name in fs_names if fs_name not in collected]
+    if missing:
+        raise CommandFailed(
+            f"{constants.FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT} skipped the "
+            f"filesystem(s) {missing}, {tarball} holds only {sorted(collected)}. "
+            f"They are most likely missing the Ramen DR labels."
+        )
     logger.info(f"Collected the recovery data of {fs_names} into {tarball}")
     return tarball
 
@@ -757,10 +893,14 @@ def apply_fs_recovery_data(tarball, fs_names, workdir, kubeconfig):
         kubeconfig (str): Path of the kubeconfig of the recovery cluster
 
     """
+    workdir = os.path.abspath(workdir)
     script = os.path.join(workdir, constants.FA_MDR_APPLY_RECOVERY_DATA_SCRIPT)
     logger.info(f"Applying the recovery data of filesystem(s) {fs_names}")
     _run_recovery_script(
-        script, f"--tar {tarball} --fs {','.join(fs_names)}", workdir, kubeconfig
+        script,
+        ["--tar", os.path.abspath(tarball), "--fs", ",".join(fs_names)],
+        workdir,
+        kubeconfig,
     )
     logger.info(f"Applied the recovery data of {fs_names} to the recovery cluster")
 
@@ -835,7 +975,8 @@ def ensure_peer_storage_id(
         fs_name (str): Name of the filesystem
         primary_storage_id (str): Storage id the filesystem has on the primary
             cluster, the value the recovery cluster must not end up with
-        peer_storage_id (str): Storage id to set. Defaults to
+        peer_storage_id (str): Storage id to set, which takes precedence over
+            whatever the recovery cluster currently carries. Defaults to
             ``ENV_DATA['fa_mdr_peer_storage_id']``, falling back to the
             filesystem id of the primary prefixed with the uid of the Scale
             Cluster of the recovery cluster, which is unique per cluster and
@@ -869,16 +1010,23 @@ def ensure_peer_storage_id(
                 )
             )
 
+    # an explicitly requested id wins over whatever is on the cluster, so it is
+    # resolved before deciding there is nothing to do
+    storage_id = peer_storage_id or config.ENV_DATA.get("fa_mdr_peer_storage_id")
     placeholder = f"{constants.SCALE_STORAGE_ID_PLACEHOLDER}-"
-    stale = {
-        storage_id
-        for storage_id in current_ids
-        if not storage_id
-        or storage_id == primary_storage_id
-        or storage_id.startswith(placeholder)
-    }
-    if not stale and len(current_ids) == 1:
-        storage_id = current_ids.pop()
+    if storage_id:
+        # the resources are already on the requested id
+        usable = current_ids == {storage_id}
+    else:
+        # one id across all of them, and one the recovery cluster can own
+        usable = len(current_ids) == 1 and not any(
+            not current_id
+            or current_id == primary_storage_id
+            or current_id.startswith(placeholder)
+            for current_id in current_ids
+        )
+    if usable:
+        storage_id = storage_id or next(iter(current_ids))
         logger.info(
             f"The recovery cluster already has its own storage id {storage_id} "
             f"for filesystem {fs_name}, nothing to relabel"
@@ -887,9 +1035,9 @@ def ensure_peer_storage_id(
 
     logger.info(
         f"Storage id(s) {sorted(current_ids)} of filesystem {fs_name} on the "
-        f"recovery cluster are not usable, the primary has {primary_storage_id}"
+        f"recovery cluster are not the wanted ones, the primary has "
+        f"{primary_storage_id}"
     )
-    storage_id = peer_storage_id or config.ENV_DATA.get("fa_mdr_peer_storage_id")
     if not storage_id:
         filesystem_id = primary_storage_id.split("-", 1)[-1]
         scale_cluster = OCP(
