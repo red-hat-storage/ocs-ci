@@ -171,6 +171,7 @@ from ocs_ci.utility.deployment import (
 )
 from ocs_ci.utility.flexy import load_cluster_info
 from ocs_ci.deployment.fdf_standalone import create_fdf_standalone_catalog_source
+from ocs_ci.deployment.ramenctl_e2e import RamenctlE2E
 from ocs_ci.utility.networking import (
     annotate_worker_nodes_with_mon_ip,
 )
@@ -5895,6 +5896,8 @@ class RDRMultiClusterDROperatorsDeploy(MultiClusterDROperatorsDeploy):
             logger.info("Skipping Enabling Managed ServiceAccount")
         else:
             self.enable_managed_serviceaccount()
+
+        RamenctlE2E(self.dr_policy_name, self.meta_obj).run()
 
     @retry(ACMObservabilityNotEnabled, tries=10, delay=30)
     def check_observability_status(self):
