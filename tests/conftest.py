@@ -8810,6 +8810,7 @@ def discovered_apps_dr_workload(request):
                         "continuing with teardown so delete_workload still runs. "
                         f"Error: {gather_ex}"
                     )
+        failed_to_delete = []
         for index, instance in enumerate(instances):
             try:
                 log.info(instance.__dict__)
@@ -8822,8 +8823,17 @@ def discovered_apps_dr_workload(request):
                 instance.delete_workload(
                     skip_vrg_check=not is_last, drpc_name=drpc_name
                 )
-            except ResourceNotDeleted:
-                raise ResourceNotDeleted("Workload deletion was unsuccessful")
+            except ResourceNotDeleted as e:
+                log.warning(
+                    f"Failed to delete workload {instance.workload_namespace}: {e}",
+                    exc_info=True,
+                )
+                failed_to_delete.append(instance.workload_namespace)
+
+        if failed_to_delete:
+            raise ResourceNotDeleted(
+                f"Workload deletion was unsuccessful for namespaces: {failed_to_delete}"
+            )
 
     request.addfinalizer(teardown)
     return factory
