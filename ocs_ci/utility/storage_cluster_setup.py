@@ -252,7 +252,21 @@ class StorageClusterSetup(object):
                 self.platform.lower() == constants.AWS_PLATFORM
                 and not lso_type == constants.AWS_EBS
             ):
-                deviceset_data["count"] = 2
+                # AWS LSO instance types (e.g. i3en) provide 2 local disks per node.
+                # When flexibleScaling collapsed replica to 1 above, "count" means
+                # the total OSD count (not per-node), so it must be scaled by the
+                # number of storage nodes to avoid under-provisioning OSDs.
+                # https://bugzilla.redhat.com/show_bug.cgi?id=1921023
+                disks_per_node = 2
+                if deviceset_data.get("replica") == 1:
+                    nodes_obj = OCP(
+                        kind=constants.NODE,
+                        selector=f"{constants.OPERATOR_NODE_LABEL}",
+                    )
+                    number_of_storage_nodes = len(nodes_obj.get()["items"])
+                    deviceset_data["count"] = disks_per_node * number_of_storage_nodes
+                else:
+                    deviceset_data["count"] = disks_per_node
             # setting resource limits for AWS i3
             # https://access.redhat.com/documentation/en-us/red_hat_openshift_container_storage/4.6/html-single/deploying_openshift_container_storage_using_amazon_web_services/index#creating-openshift-container-storage-cluster-on-amazon-ec2_local-storage
             if (
