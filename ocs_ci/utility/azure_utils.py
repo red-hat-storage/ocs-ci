@@ -29,6 +29,7 @@ from ocs_ci.ocs.exceptions import (
 from ocs_ci.utility import version as version_util
 from ocs_ci.utility.utils import (
     exec_cmd,
+    mask_secrets,
     TimeoutSampler,
 )
 from ocs_ci.utility.ssl_certs import configure_ingress_and_api_certificates
@@ -483,7 +484,13 @@ class AZURE:
             f"az login --service-principal --username {self._client_id} --password "
             f"{self._client_secret} --tenant {self._tenant_id}"
         )
-        exec_cmd(login_cmd, secrets=[self._client_secret, self._tenant_id])
+        try:
+            exec_cmd(login_cmd, secrets=[self._client_secret, self._tenant_id])
+        finally:
+            # Scrub the plaintext secret/tenant id from this frame's locals
+            # so a failure traceback (e.g. pytest --showlocals) can never
+            # expose them, even though they are already masked in logs.
+            login_cmd = mask_secrets(login_cmd, [self._client_secret, self._tenant_id])
 
     def set_auth_env_vars(self):
         """
