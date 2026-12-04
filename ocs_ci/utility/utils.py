@@ -51,6 +51,7 @@ from ocs_ci.ocs.exceptions import (
     CephHealthNotRecoveredException,
     CommandFailed,
     ConfigurationError,
+    NotFoundError,
     ResourceNotFoundError,
     TagNotFoundException,
     TimeoutException,
@@ -59,7 +60,6 @@ from ocs_ci.ocs.exceptions import (
     UnknownCloneTypeException,
     UnsupportedOSType,
     InteractivePromptException,
-    NotFoundError,
     CephToolBoxNotFoundException,
     NoRunningCephToolBoxException,
     ClusterNotInSTSModeException,
@@ -3600,7 +3600,9 @@ def read_file_as_str(filepath):
     return content
 
 
-def replace_content_in_file(file, old, new, match_and_replace_line=False):
+def replace_content_in_file(
+    file, old, new, match_and_replace_line=False, fail_if_not_found=False
+):
     """
     Replaces contents in file, if old value is not found, it adds
     new value to the file
@@ -3614,6 +3616,14 @@ def replace_content_in_file(file, old, new, match_and_replace_line=False):
             with `new` content.
             Otherwise it will replace only `old` string with `new` string but
             the rest of the line will be intact. This is the default option.
+        fail_if_not_found (bool): If True, raise NotFoundError when `old`
+            pattern is not found in the file, instead of silently adding
+            `new` as the first line of the file. Defaults to False, which
+            preserves the original behavior.
+
+    Raises:
+        NotFoundError: if `fail_if_not_found` is True and `old` pattern is
+            not found in the file
 
     """
     # Read the file
@@ -3630,8 +3640,12 @@ def replace_content_in_file(file, old, new, match_and_replace_line=False):
             line.replace(old, new) if old in line else line for line in file_data
         ]
     updated_data = [line for line in file_data if new in line]
-    # In case the old pattern wasn't found it will be added as first line
     if not updated_data:
+        if fail_if_not_found:
+            raise NotFoundError(
+                f"Pattern '{old}' not found in file '{file}', nothing was replaced"
+            )
+        # In case the old pattern wasn't found it will be added as first line
         file_data.insert(0, new)
     file_data = [f"{line}\n" for line in file_data]
     # Write the file out again
