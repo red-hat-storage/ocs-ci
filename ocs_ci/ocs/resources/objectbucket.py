@@ -500,8 +500,17 @@ class MCGS3Bucket(ObjectBucket):
         else:
             self.s3resource = self.mcg.s3_resource
         self.s3client = self.mcg.s3_client
+
+        object_lock = kwargs.pop("object_lock", False)
+
         try:
-            self.s3resource.create_bucket(Bucket=self.name)
+            if object_lock:
+                logger.info(f"Creating bucket {self.name} with Object Lock enabled")
+                self.s3client.create_bucket(
+                    Bucket=self.name, ObjectLockEnabledForBucket=True
+                )
+            else:
+                self.s3resource.create_bucket(Bucket=self.name)
         except botocore.exceptions.ClientError as e:
             if e.response["Error"]["Code"] == "BucketAlreadyOwnedByYou":
                 logger.info(f"Bucket {self.name} already exists")
@@ -518,10 +527,64 @@ class MCGS3Bucket(ObjectBucket):
             response = self.s3client.get_bucket_versioning(Bucket=self.name)
             logger.info(response)
             if "Status" in response and response["Status"] == "Enabled":
-                for obj_version in self.s3resource.Bucket(
-                    self.name
-                ).object_versions.all():
-                    obj_version.delete()
+                # Check if bucket has Object Lock enabled
+                has_object_lock = False
+                try:
+                    lock_config = self.s3client.get_object_lock_configuration(
+                        Bucket=self.name
+                    )
+                    has_object_lock = (
+                        lock_config.get("ObjectLockConfiguration", {}).get(
+                            "ObjectLockEnabled"
+                        )
+                        == "Enabled"
+                    )
+                    if has_object_lock:
+                        logger.info(
+                            f"Bucket {self.name} has Object Lock enabled, using bypass for GOVERNANCE objects"
+                        )
+                except botocore.exceptions.ClientError as e:
+                    if (
+                        e.response["Error"]["Code"]
+                        != "ObjectLockConfigurationNotFoundError"
+                    ):
+                        logger.warning(f"Error checking Object Lock configuration: {e}")
+
+                # Use paginator to handle buckets with >1000 versions
+                paginator = self.s3client.get_paginator("list_object_versions")
+                page_iterator = paginator.paginate(Bucket=self.name)
+
+                for page in page_iterator:
+                    # Delete object versions from this page
+                    for obj_version in page.get("Versions", []):
+                        delete_kwargs = {
+                            "Bucket": self.name,
+                            "Key": obj_version["Key"],
+                            "VersionId": obj_version["VersionId"],
+                        }
+                        if has_object_lock:
+                            delete_kwargs["BypassGovernanceRetention"] = True
+
+                        try:
+                            self.s3client.delete_object(**delete_kwargs)
+                        except botocore.exceptions.ClientError as e:
+                            logger.warning(
+                                f"Cannot delete {obj_version['Key']} (version {obj_version['VersionId']}): {e}. "
+                                f"Object may have COMPLIANCE retention or legal hold."
+                            )
+
+                    # Delete delete markers from this page
+                    for marker in page.get("DeleteMarkers", []):
+                        try:
+                            self.s3client.delete_object(
+                                Bucket=self.name,
+                                Key=marker["Key"],
+                                VersionId=marker["VersionId"],
+                            )
+                        except botocore.exceptions.ClientError as e:
+                            logger.warning(
+                                f"Cannot delete marker for {marker['Key']}: {e}"
+                            )
             else:
                 delete_all_objects_in_batches(
                     s3_resource=self.s3resource, bucket_name=self.name
