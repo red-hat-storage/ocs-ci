@@ -692,6 +692,19 @@ class FlashSystem:
                 explicit selection is empty, or if the selection matches no
                 mapping.
 
+        Note:
+            A failure part way through is rolled back from the array's own
+            view of the mappings, not from the list of removals this method
+            managed to record. An SSH drop can land after the array accepted
+            an unmap, so the host named by the failed command is in doubt and
+            has to be re-read rather than assumed untouched.
+
+            If the rollback itself fails the cluster is left degraded, and a
+            log line is no use to a caller that has to decide what to do. The
+            ``FlashSystemError`` raised in that case carries
+            ``unrestored_mappings``, the mappings that may still be missing,
+            and ``detach_error``, the failure that started it.
+
         """
         # Tested against None, not truthiness: hosts=[] has to mean "nothing
         # selected" and fail, not fall through to the default and take the
@@ -757,27 +770,41 @@ class FlashSystem:
                     mapping["host_name"],
                     mapping["scsi_id"],
                 )
-        except Exception:
-            if removed:
-                log.error(
-                    "Detach failed part way through; restoring the %d mapping(s) "
-                    "already removed",
-                    len(removed),
+        except Exception as ex:
+            # Recovery works from the full intended set, not from `removed`.
+            # The command that just failed may still have reached the array -
+            # an SSH drop after it was accepted looks identical from here - so
+            # the host it names is in doubt and `removed` does not list it.
+            # _restore_missing re-reads the array and puts back whatever is
+            # actually gone, which settles that doubt without guessing.
+            log.error(
+                "Detach failed part way through after removing %d of %d "
+                "mapping(s); restoring from the array's own view",
+                len(removed),
+                len(mappings),
+            )
+            try:
+                self._restore_missing(wwn, mappings)
+            except Exception as restore_ex:
+                failure = FlashSystemError(
+                    f"Detach of volume with WWN {normalize_wwn(wwn)} failed "
+                    f"and the mappings could not be put back. The volume may "
+                    f"still be unmapped from "
+                    f"{sorted(m['host_name'] for m in mappings)}; check the "
+                    f"array before this cluster is used again. The detach "
+                    f"itself failed with: {ex}"
                 )
-                try:
-                    self.attach_lun(wwn, mappings=removed)
-                except Exception:
-                    log.exception(
-                        "Could not restore %s; the volume is left unmapped from %s",
-                        removed,
-                        [m["host_name"] for m in removed],
-                    )
+                # The caller cannot act on a log line. Carrying the records
+                # means a fixture can retry the restore or fail the session.
+                failure.unrestored_mappings = mappings
+                failure.detach_error = ex
+                raise failure from restore_ex
             raise
 
         untouched = [m for m in present if m not in removed]
         try:
             self.verify_detached(wwn, removed, remaining=untouched)
-        except Exception:
+        except Exception as ex:
             # Verification runs after the unmaps, outside the rollback above.
             # A failure here is the worst case for the caller: the volume is
             # detached, no `removed` list ever reaches them, and so no
@@ -789,12 +816,18 @@ class FlashSystem:
             )
             try:
                 self._restore_missing(wwn, removed)
-            except Exception:
-                log.exception(
-                    "Could not restore %s; the volume is left unmapped from %s",
-                    removed,
-                    [m["host_name"] for m in removed],
+            except Exception as restore_ex:
+                failure = FlashSystemError(
+                    f"Detach of volume with WWN {normalize_wwn(wwn)} could not "
+                    f"be verified and the mappings could not be put back. The "
+                    f"volume may still be unmapped from "
+                    f"{sorted(m['host_name'] for m in removed)}; check the "
+                    f"array before this cluster is used again. Verification "
+                    f"failed with: {ex}"
                 )
+                failure.unrestored_mappings = removed
+                failure.detach_error = ex
+                raise failure from restore_ex
             raise
 
         return removed

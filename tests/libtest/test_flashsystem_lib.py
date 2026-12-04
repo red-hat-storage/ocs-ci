@@ -328,6 +328,54 @@ class TestFlashSystemLib:
                 f"{before} -> {after}"
             )
 
+    def test_partial_detach_restores_the_host_it_is_unsure_about(
+        self, flashsystem, wwn, monkeypatch
+    ):
+        """
+        A failed unmap command does not mean the array ignored it.
+
+        SSH can drop after the array accepted ``rmvdiskhostmap``, so the host
+        named by the failing command is in doubt. Rolling back only the
+        removals the loop managed to record would leave exactly that host
+        unmapped, which is the one case nobody goes looking for.
+
+        Dry run only: the failure is injected into the CLI layer, so letting
+        it run live would mean a half-detached LUN on a shared array.
+        """
+        if not flashsystem.dry_run:
+            pytest.skip("Injecting a CLI failure would half-detach a live LUN")
+
+        targets = flashsystem.mappings_for_cluster(flashsystem.get_mappings(wwn))
+        if len(targets) < 2:
+            pytest.skip("Need at least two mappings to fail part way through")
+
+        failing_host = targets[1]["host_name"]
+        real_run = flashsystem._run
+        remapped = []
+
+        def flaky_run(command):
+            if command.startswith("svctask rmvdiskhostmap") and failing_host in command:
+                raise FlashSystemError("the session dropped mid-unmap")
+            if command.startswith("svctask mkvdiskhostmap"):
+                remapped.append(command)
+            return real_run(command)
+
+        monkeypatch.setattr(flashsystem, "_run", flaky_run)
+
+        with pytest.raises(FlashSystemError, match="dropped mid-unmap"):
+            flashsystem.detach_lun(wwn)
+
+        restored = " ".join(remapped)
+        for mapping in targets:
+            assert f"-host {mapping['host_name']} " in restored, (
+                f"{mapping['host_name']} was not restored after the partial "
+                f"detach; only these were put back: {remapped}"
+            )
+        assert f"-host {failing_host} " in restored, (
+            f"the host whose unmap failed ({failing_host}) was assumed "
+            f"untouched instead of being re-read and restored"
+        )
+
     def test_a_failing_restore_does_not_hide_the_block_failure(
         self, flashsystem, wwn, monkeypatch
     ):
