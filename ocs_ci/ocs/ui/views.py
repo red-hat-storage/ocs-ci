@@ -1085,8 +1085,18 @@ FDF_SAN_LOCATORS = {
         "//button",
         By.XPATH,
     ),
-    # All nodes radio button
-    "all_nodes_radio": ("//input[@id='use-all-nodes']", By.XPATH),
+    # "Select all rows" checkbox of the Local cluster nodes table. Anchored on
+    # the table's aria-label because the LUNs table further down the same form
+    # carries a checkbox with the very same id="select-all".
+    "node_table_select_all": (
+        "//table[@aria-label='Selectable table']//thead//input[@type='checkbox']",
+        By.XPATH,
+    ),
+    # Per-node checkboxes of that same table, anchored the same way.
+    "node_table_row_checkboxes": (
+        "//table[@aria-label='Selectable table']//tbody//input[@type='checkbox']",
+        By.XPATH,
+    ),
     # LUN table checkbox for row i — use @aria-label to anchor the table,
     "lun_table_checkbox": (
         "//table[@aria-label='LUNs table']//tbody//tr[{i}]//input[@type='checkbox']",
@@ -1122,17 +1132,28 @@ SCALE_DASHBOARD_LOCATORS = {
         "//*[@data-test='Connection-health-item-icon']//*[@data-test='success-icon']",
         By.XPATH,
     ),
-    # Row locator for a specific LUN group — anchored on td[1] (name column)
+    # Row locator for a specific LUN group.
+    #
+    # Anchored on a Name cell rather than on `//table//tr[contains(td[1], ...)]`:
+    # the dashboard carries other tables and the capacity breakdown card names
+    # the LUN group too, so the looser form reports the row as present while the
+    # LUN group table is still empty ("0 LUN groups connected").
     "lun_group_row_by_name": (
-        "//table//tbody//tr[contains(td[1], '{lun_group_name}')]",
+        "//tbody/tr[td[@data-label='Name' or position()=1]"
+        "[contains(normalize-space(.), '{lun_group_name}')]]",
         By.XPATH,
     ),
     # Status cell locator for a specific LUN group row.
+    #
+    # Matches on the cell's whole text, since the console renders the status as
+    # an icon next to a label rather than as a bare text node.
     "lun_group_status_ok_by_name": (
-        "//tr[contains(td[1], '{lun_group_name}')]"
-        "//td[@data-label='Status' or position()=2]"
-        "[text()='Healthy' or text()='OK' or text()='Connected'"
-        " or .//*[text()='Healthy' or text()='OK' or text()='Connected']]",
+        "//tbody/tr[td[@data-label='Name' or position()=1]"
+        "[contains(normalize-space(.), '{lun_group_name}')]]"
+        "/td[@data-label='Status' or position()=2]"
+        "[contains(normalize-space(.), 'Healthy')"
+        " or contains(normalize-space(.), 'OK')"
+        " or contains(normalize-space(.), 'Connected')]",
         By.XPATH,
     ),
 }
