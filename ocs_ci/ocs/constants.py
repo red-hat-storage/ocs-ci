@@ -3102,6 +3102,54 @@ VGR_VALID_DR_STATES = (
     "Active",
     "passive",
 )
+
+IBM_STORAGE_SCALE_LOCALDISK_KIND = "LocalDisk.scale.spectrum.ibm.com"
+
+# ``spec.local.replication`` of the Filesystem CR. A filesystem created by the
+# Fusion Access LUN group wizard starts at 1-way, where Scale owns the
+# replication. Metro-DR hands that over to the SAN, so the filesystem has to be
+# moved to ``external`` before it can be protected.
+SCALE_FS_REPLICATION_1_WAY = "1-way"
+SCALE_FS_REPLICATION_2_WAY = "2-way"
+SCALE_FS_REPLICATION_3_WAY = "3-way"
+SCALE_FS_REPLICATION_EXTERNAL = "external"
+SCALE_FS_VALID_REPLICATIONS = (
+    SCALE_FS_REPLICATION_1_WAY,
+    SCALE_FS_REPLICATION_2_WAY,
+    SCALE_FS_REPLICATION_3_WAY,
+    SCALE_FS_REPLICATION_EXTERNAL,
+)
+
+# status.conditions that have to be True before a Filesystem or a LocalDisk is
+# fit for a DR test to build on
+SCALE_FS_HEALTHY_CONDITIONS = ("Success", "Healthy", "Mounted", "StorageClass")
+SCALE_LOCALDISK_HEALTHY_CONDITIONS = (
+    "Healthy",
+    "Available",
+    "Ready",
+    "LocalDiskIO",
+)
+SCALE_LOCALDISK_FS_LABEL = "scale.spectrum.ibm.com/filesystem"
+
+# ``ramendr.openshift.io/storageid`` is ``<scale cluster id>-<filesystem id>``.
+# applyFsRecoveryData.sh rewrites the cluster id of the primary to this
+# placeholder, expecting the Ramen relocation controller to substitute the one
+# of the recovery cluster. Until it does, the label is not a usable storage id,
+# and a DRPolicy cannot build its peerClasses out of it.
+SCALE_STORAGE_ID_PLACEHOLDER = "XXX"
+
+# Filesystem recovery data scripts for FA-MDR, maintained by IBM at
+# https://github.com/IBM/storage-fusion/tree/master/fusion-access
+# Pinned to a commit on purpose: the scripts apply resources to a live recovery
+# cluster, so picking up an upstream change has to be a reviewed bump here
+# rather than something a CI run inherits silently. Override the ref with
+# ENV_DATA['fa_mdr_recovery_scripts_ref'] to test an unreleased version.
+FA_MDR_RECOVERY_SCRIPTS_REF = "d967d0563f774370359d06476de707c4a221a6fb"
+FA_MDR_RECOVERY_SCRIPTS_URL = (
+    "https://raw.githubusercontent.com/IBM/storage-fusion/{ref}/fusion-access/{script}"
+)
+FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT = "collectFsRecoveryData.sh"
+FA_MDR_APPLY_RECOVERY_DATA_SCRIPT = "applyFsRecoveryData.sh"
 # Pinned commit URL for the IBM Storage Scale MCO (Machine Config Operator)
 # manifest. The URL is not stable and is expected to change over time.
 IBM_STORAGE_SCALE_MCO_URL = (

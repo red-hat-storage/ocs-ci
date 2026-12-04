@@ -2,15 +2,25 @@
 Helper functions for Fusion Access Metro-DR (MDR) test cases.
 
 Contains helpers to inspect and update the VolumeGroupReplication (VGR)
-resources created by Ramen for IBM Storage Scale filesystems.
+resources created by Ramen for IBM Storage Scale filesystems, and to bring a
+freshly deployed Fusion Access pair to the state a Metro-DR test needs:
+filesystem and disks healthy, the replication of the filesystem handed over to
+the SAN, and the recovery data copied from the primary site to the peer.
 """
 
+import glob
 import json
 import logging
+import os
+import shutil
+import stat
 
+from ocs_ci.framework import config
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import ResourceNotFoundError
+from ocs_ci.ocs.exceptions import CommandFailed, ResourceNotFoundError
 from ocs_ci.ocs.ocp import OCP
+from ocs_ci.ocs.utils import get_non_acm_cluster_config
+from ocs_ci.utility.utils import TimeoutSampler, download_with_retries, exec_cmd
 
 logger = logging.getLogger(__name__)
 
@@ -229,3 +239,675 @@ def update_vgr_status_state(
         f"--subresource status --type merge -p '{patch}'",
         out_yaml_format=False,
     )
+
+
+def _unmet_conditions(resource, expected_conditions):
+    """
+    Get the conditions of a resource that are not True yet.
+
+    Args:
+        resource (dict): Resource to inspect
+        expected_conditions (list): Condition types expected to be True
+
+    Returns:
+        list: Condition types that are missing or not True, each as a
+            ``<type>=<status>`` string so the caller can log what is wrong
+
+    """
+    conditions = {
+        condition.get("type"): condition.get("status")
+        for condition in (resource.get("status") or {}).get("conditions") or []
+    }
+    return [
+        f"{condition_type}={conditions.get(condition_type, 'missing')}"
+        for condition_type in expected_conditions
+        if conditions.get(condition_type) != "True"
+    ]
+
+
+def get_filesystem_names(namespace=constants.IBM_STORAGE_SCALE_NAMESPACE):
+    """
+    Get the names of the IBM Storage Scale filesystems of the cluster of the
+    current context.
+
+    Args:
+        namespace (str): Namespace of the filesystems
+
+    Returns:
+        list: Names of the filesystems
+
+    """
+    # dont_raise, the recovery cluster of a fresh setup has the Scale CRDs but
+    # no filesystem at all
+    filesystems = (
+        OCP(kind=constants.IBM_STORAGE_SCALE_FILESYSTEM_KIND, namespace=namespace).get(
+            dont_raise=True
+        )
+        or {}
+    )
+    return [
+        filesystem["metadata"]["name"] for filesystem in filesystems.get("items", [])
+    ]
+
+
+def get_fs_primary_and_recovery_index(
+    fs_name=None, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE
+):
+    """
+    Work out which of the two managed clusters holds the Fusion Access
+    filesystems and which one is the recovery site.
+
+    The LUN group wizard is run on one cluster only, so the primary site is
+    simply the managed cluster that has a Filesystem CR.
+
+    Args:
+        fs_name (str): Name of the filesystem to look for. Defaults to any
+            filesystem.
+        namespace (str): Namespace of the filesystems
+
+    Returns:
+        tuple: (primary cluster index, recovery cluster index, filesystem names
+            of the primary cluster)
+
+    Raises:
+        ResourceNotFoundError: If no managed cluster has the filesystem, or
+            both of them do
+
+    """
+    indexes = [
+        cluster.MULTICLUSTER["multicluster_index"]
+        for cluster in get_non_acm_cluster_config()
+    ]
+    assert len(indexes) == 2, (
+        f"A Fusion Access Metro-DR setup has two managed clusters, this run has "
+        f"{len(indexes)}: {indexes}"
+    )
+
+    found = {}
+    for index in indexes:
+        with config.RunWithConfigContext(index):
+            filesystems = get_filesystem_names(namespace)
+        logger.info(
+            f"Cluster {config.get_cluster_name_by_index(index)} has the "
+            f"filesystem(s) {filesystems}"
+        )
+        if fs_name:
+            filesystems = [name for name in filesystems if name == fs_name]
+        if filesystems:
+            found[index] = filesystems
+
+    if len(found) != 1:
+        raise ResourceNotFoundError(
+            f"Expected exactly one managed cluster out of {indexes} to hold the "
+            f"filesystem(s) of a Fusion Access Metro-DR setup, found {list(found)}"
+        )
+    primary_index = next(iter(found))
+    recovery_index = next(index for index in indexes if index != primary_index)
+    logger.info(
+        f"Fusion Access primary site is "
+        f"{config.get_cluster_name_by_index(primary_index)}, recovery site is "
+        f"{config.get_cluster_name_by_index(recovery_index)}"
+    )
+    return primary_index, recovery_index, found[primary_index]
+
+
+def get_filesystem(fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE):
+    """
+    Get an IBM Storage Scale Filesystem resource.
+
+    Args:
+        fs_name (str): Name of the filesystem, e.g. ``lungroup1``
+        namespace (str): Namespace of the filesystem
+
+    Returns:
+        dict: The Filesystem resource
+
+    """
+    return OCP(
+        kind=constants.IBM_STORAGE_SCALE_FILESYSTEM_KIND, namespace=namespace
+    ).get(resource_name=fs_name)
+
+
+def verify_filesystem_healthy(
+    fs_name,
+    namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
+    timeout=600,
+    sleep=30,
+):
+    """
+    Wait until every condition of
+    :const:`~ocs_ci.ocs.constants.SCALE_FS_HEALTHY_CONDITIONS` of a filesystem
+    is True, meaning the filesystem is created, healthy, mounted and has its
+    StorageClasses in place.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        namespace (str): Namespace of the filesystem
+        timeout (int): Time in seconds to wait for the filesystem
+        sleep (int): Time in seconds between two checks
+
+    Raises:
+        TimeoutExpiredError: If the filesystem is not healthy within the timeout
+
+    """
+    logger.info(f"Waiting for filesystem {fs_name} to report healthy")
+    for unmet in TimeoutSampler(
+        timeout=timeout,
+        sleep=sleep,
+        func=lambda: _unmet_conditions(
+            get_filesystem(fs_name, namespace), constants.SCALE_FS_HEALTHY_CONDITIONS
+        ),
+    ):
+        if not unmet:
+            logger.info(
+                f"Filesystem {fs_name} is healthy, all of "
+                f"{list(constants.SCALE_FS_HEALTHY_CONDITIONS)} are True"
+            )
+            return
+        logger.info(f"Filesystem {fs_name} is not healthy yet, waiting for {unmet}")
+
+
+def get_localdisks_for_filesystem(
+    fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE
+):
+    """
+    Get the LocalDisks backing a filesystem, selected by the
+    ``scale.spectrum.ibm.com/filesystem`` label the Scale operator sets on
+    every disk that is part of a filesystem.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        namespace (str): Namespace of the LocalDisks
+
+    Returns:
+        list: LocalDisk resources (dicts)
+
+    Raises:
+        ResourceNotFoundError: If the filesystem has no LocalDisk
+
+    """
+    localdisks = (
+        OCP(kind=constants.IBM_STORAGE_SCALE_LOCALDISK_KIND, namespace=namespace)
+        .get(selector=f"{constants.SCALE_LOCALDISK_FS_LABEL}={fs_name}")
+        .get("items", [])
+    )
+    if not localdisks:
+        raise ResourceNotFoundError(
+            f"No LocalDisk labelled {constants.SCALE_LOCALDISK_FS_LABEL}={fs_name} "
+            f"found in namespace {namespace}"
+        )
+    logger.info(
+        f"Filesystem {fs_name} is backed by LocalDisk(s): "
+        f"{[disk['metadata']['name'] for disk in localdisks]}"
+    )
+    return localdisks
+
+
+def verify_localdisks_healthy(
+    fs_name,
+    namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
+    timeout=600,
+    sleep=30,
+):
+    """
+    Wait until every LocalDisk backing a filesystem has all the conditions of
+    :const:`~ocs_ci.ocs.constants.SCALE_LOCALDISK_HEALTHY_CONDITIONS` True.
+
+    A disk that lost its SAN paths keeps its Filesystem healthy for a while, so
+    the disks are checked separately from the filesystem.
+
+    Args:
+        fs_name (str): Name of the filesystem the disks belong to
+        namespace (str): Namespace of the LocalDisks
+        timeout (int): Time in seconds to wait for the disks
+        sleep (int): Time in seconds between two checks
+
+    Raises:
+        ResourceNotFoundError: If the filesystem has no LocalDisk
+        TimeoutExpiredError: If a disk is not healthy within the timeout
+
+    """
+
+    def _unhealthy_disks():
+        unhealthy = {}
+        for disk in get_localdisks_for_filesystem(fs_name, namespace):
+            unmet = _unmet_conditions(
+                disk, constants.SCALE_LOCALDISK_HEALTHY_CONDITIONS
+            )
+            if unmet:
+                unhealthy[disk["metadata"]["name"]] = unmet
+        return unhealthy
+
+    logger.info(f"Waiting for the LocalDisks of filesystem {fs_name} to report healthy")
+    for unhealthy in TimeoutSampler(
+        timeout=timeout, sleep=sleep, func=_unhealthy_disks
+    ):
+        if not unhealthy:
+            logger.info(f"All LocalDisks of filesystem {fs_name} are healthy")
+            return
+        logger.info(f"LocalDisks of filesystem {fs_name} not healthy yet: {unhealthy}")
+
+
+def get_filesystem_replication(
+    fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE
+):
+    """
+    Get ``spec.local.replication`` of a filesystem.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        namespace (str): Namespace of the filesystem
+
+    Returns:
+        str: The replication, e.g. ``1-way``, or an empty string if the
+            filesystem is not a local one and has no ``spec.local``
+
+    """
+    filesystem = get_filesystem(fs_name, namespace)
+    replication = ((filesystem.get("spec") or {}).get("local") or {}).get(
+        "replication"
+    ) or ""
+    logger.info(f"Filesystem {fs_name} replication: {replication}")
+    return replication
+
+
+def set_filesystem_replication(
+    fs_name,
+    replication=constants.SCALE_FS_REPLICATION_EXTERNAL,
+    namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
+):
+    """
+    Set ``spec.local.replication`` of a filesystem, the equivalent of::
+
+        oc patch filesystem <fs_name> -n ibm-spectrum-scale --type=merge \\
+            -p '{"spec":{"local":{"replication":"external"}}}'
+
+    The Fusion Access LUN group wizard creates a filesystem as ``1-way``, where
+    Scale itself keeps the replicas. In a Metro-DR setup the SAN mirrors the
+    LUNs instead, so the filesystem has to be moved to ``external``. That is
+    also what makes the Scale operator label the StorageClasses and create the
+    VolumeGroupReplicationClass the recovery data scripts collect.
+
+    The patch is a no-op if the filesystem already has the wanted replication,
+    so the caller can run this on an already configured cluster.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        replication (str): Replication to set, one of
+            :const:`~ocs_ci.ocs.constants.SCALE_FS_VALID_REPLICATIONS`
+            (default ``external``)
+        namespace (str): Namespace of the filesystem
+
+    Returns:
+        bool: True if the filesystem was patched, False if it already had the
+            wanted replication
+
+    Raises:
+        AssertionError: If the replication is not a valid one, or the patch
+            was rejected
+
+    """
+    assert replication in constants.SCALE_FS_VALID_REPLICATIONS, (
+        f"Replication {replication!r} not in "
+        f"{list(constants.SCALE_FS_VALID_REPLICATIONS)}"
+    )
+    current = get_filesystem_replication(fs_name, namespace)
+    if current == replication:
+        logger.info(f"Filesystem {fs_name} is already {replication}, nothing to patch")
+        return False
+
+    logger.info(
+        f"Patching the replication of filesystem {fs_name} from "
+        f"{current or 'unset'} to {replication}"
+    )
+    params = json.dumps({"spec": {"local": {"replication": replication}}})
+    assert OCP(
+        kind=constants.IBM_STORAGE_SCALE_FILESYSTEM_KIND, namespace=namespace
+    ).patch(
+        resource_name=fs_name, params=params, format_type="merge"
+    ), f"Failed to patch the replication of filesystem {fs_name} to {replication}"
+    return True
+
+
+def wait_for_filesystem_dr_labels(
+    fs_name,
+    namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
+    timeout=900,
+    sleep=30,
+):
+    """
+    Wait for the Scale operator to stamp the DR labels on a filesystem.
+
+    The labels only appear once the filesystem has been moved to external
+    replication, and the recovery data scripts refuse to collect a filesystem
+    that is missing any of them.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        namespace (str): Namespace of the filesystem
+        timeout (int): Time in seconds to wait for the labels
+        sleep (int): Time in seconds between two checks
+
+    Returns:
+        dict: The labels of the filesystem
+
+    Raises:
+        TimeoutExpiredError: If a label is still missing after the timeout
+
+    """
+    expected_labels = (
+        constants.RAMEN_GROUP_REPLICATION_ID_LABEL,
+        constants.RAMEN_STORAGE_ID_LABEL,
+        constants.VGR_DR_PRIMARY_LABEL,
+    )
+    logger.info(f"Waiting for the DR labels {list(expected_labels)} on {fs_name}")
+    for labels in TimeoutSampler(
+        timeout=timeout,
+        sleep=sleep,
+        func=lambda: (get_filesystem(fs_name, namespace).get("metadata") or {}).get(
+            "labels"
+        )
+        or {},
+    ):
+        missing = [label for label in expected_labels if not labels.get(label)]
+        if not missing:
+            logger.info(f"Filesystem {fs_name} has the DR labels: {labels}")
+            return labels
+        logger.info(f"Filesystem {fs_name} is still missing the labels {missing}")
+
+
+def verify_recovery_script_dependencies():
+    """
+    Verify the binaries the IBM recovery data scripts call are on the PATH.
+
+    The scripts shell out to ``kubectl`` rather than ``oc``, which an ocs-ci
+    runner does not necessarily have, so this is checked up front instead of
+    letting a script fail half way through.
+
+    Raises:
+        CommandFailed: If a binary is missing
+
+    """
+    missing = [
+        binary for binary in ("kubectl", "jq", "tar") if not shutil.which(binary)
+    ]
+    if missing:
+        raise CommandFailed(
+            f"The IBM filesystem recovery data scripts need {missing} on the PATH. "
+            f"Install them on the runner before running a Fusion Access DR setup."
+        )
+
+
+def download_fs_recovery_scripts(target_dir, ref=None):
+    """
+    Download the IBM filesystem recovery data scripts.
+
+    The scripts are maintained outside of ocs-ci in
+    https://github.com/IBM/storage-fusion/tree/master/fusion-access and are
+    fetched at runtime from a pinned commit, so a change on the IBM side never
+    silently changes what a CI run applies to a cluster.
+
+    Args:
+        target_dir (str): Directory to download the scripts into
+        ref (str): Git ref to download the scripts from. Defaults to
+            ``ENV_DATA['fa_mdr_recovery_scripts_ref']``, falling back to
+            :const:`~ocs_ci.ocs.constants.FA_MDR_RECOVERY_SCRIPTS_REF`
+
+    Returns:
+        dict: Script file name mapped to the path it was downloaded to
+
+    Raises:
+        CommandFailed: If a script could not be downloaded
+
+    """
+    ref = ref or config.ENV_DATA.get(
+        "fa_mdr_recovery_scripts_ref", constants.FA_MDR_RECOVERY_SCRIPTS_REF
+    )
+    scripts = {}
+    for script in (
+        constants.FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT,
+        constants.FA_MDR_APPLY_RECOVERY_DATA_SCRIPT,
+    ):
+        url = constants.FA_MDR_RECOVERY_SCRIPTS_URL.format(ref=ref, script=script)
+        path = os.path.join(target_dir, script)
+        logger.info(f"Downloading {url} to {path}")
+        if not download_with_retries(url, path):
+            raise CommandFailed(f"Failed to download the recovery script from {url}")
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        scripts[script] = path
+    return scripts
+
+
+def _run_recovery_script(script_path, args, workdir, kubeconfig):
+    """
+    Run one of the IBM recovery data scripts against a specific cluster.
+
+    ``exec_cmd`` overwrites KUBECONFIG in the environment of the command with
+    the one of the current run, so the kubeconfig of the wanted cluster is
+    passed as a shell assignment on the command line instead.
+
+    Args:
+        script_path (str): Path of the script to run
+        args (str): Arguments to pass to the script
+        workdir (str): Directory to run the script in, the collect script
+            writes its tarball to the current directory
+        kubeconfig (str): Path of the kubeconfig of the cluster to run against
+
+    Returns:
+        CompletedProcess: The result of the command
+
+    """
+    return exec_cmd(
+        f"KUBECONFIG={kubeconfig} {script_path} {args}",
+        shell=True,
+        cwd=workdir,
+        timeout=1800,
+    )
+
+
+def collect_fs_recovery_data(fs_names, workdir, kubeconfig):
+    """
+    Run ``collectFsRecoveryData.sh`` on the primary cluster.
+
+    The script collects the Filesystem, LocalDisk, StorageClass,
+    VolumeGroupReplicationClass and FilesystemRecoveryData resources of the
+    given filesystems into a tarball that
+    :func:`apply_fs_recovery_data` replays on the peer cluster.
+
+    Args:
+        fs_names (list): Names of the filesystems to collect
+        workdir (str): Directory holding the scripts, the tarball is written here
+        kubeconfig (str): Path of the kubeconfig of the primary cluster
+
+    Returns:
+        str: Path of the collected tarball
+
+    Raises:
+        CommandFailed: If the script produced no tarball
+
+    """
+    script = os.path.join(workdir, constants.FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT)
+    logger.info(f"Collecting the recovery data of filesystem(s) {fs_names}")
+    _run_recovery_script(script, f"--fs {','.join(fs_names)}", workdir, kubeconfig)
+
+    tarballs = glob.glob(os.path.join(workdir, "fs-recovery-data-*.tar.gz"))
+    if not tarballs:
+        raise CommandFailed(
+            f"{constants.FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT} did not write a "
+            f"recovery data tarball to {workdir}"
+        )
+    tarball = max(tarballs, key=os.path.getmtime)
+    logger.info(f"Collected the recovery data of {fs_names} into {tarball}")
+    return tarball
+
+
+def apply_fs_recovery_data(tarball, fs_names, workdir, kubeconfig):
+    """
+    Run ``applyFsRecoveryData.sh`` on the recovery cluster.
+
+    The script replays the resources collected by
+    :func:`collect_fs_recovery_data`, replacing the storage id of the primary
+    cluster with a placeholder the Ramen relocation controller fills in with
+    the id of the recovery cluster.
+
+    Args:
+        tarball (str): Path of the tarball returned by the collect step
+        fs_names (list): Names of the filesystems to apply
+        workdir (str): Directory holding the scripts
+        kubeconfig (str): Path of the kubeconfig of the recovery cluster
+
+    """
+    script = os.path.join(workdir, constants.FA_MDR_APPLY_RECOVERY_DATA_SCRIPT)
+    logger.info(f"Applying the recovery data of filesystem(s) {fs_names}")
+    _run_recovery_script(
+        script, f"--tar {tarball} --fs {','.join(fs_names)}", workdir, kubeconfig
+    )
+    logger.info(f"Applied the recovery data of {fs_names} to the recovery cluster")
+
+
+def get_filesystem_storage_id(fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE):
+    """
+    Get the ``ramendr.openshift.io/storageid`` label of a filesystem.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        namespace (str): Namespace of the filesystem
+
+    Returns:
+        str: The storage id, or an empty string if the filesystem is not
+            labelled yet
+
+    """
+    labels = (get_filesystem(fs_name, namespace).get("metadata") or {}).get(
+        "labels"
+    ) or {}
+    return labels.get(constants.RAMEN_STORAGE_ID_LABEL, "")
+
+
+# Cluster scoped resources the Scale operator labels with the storage id of
+# the filesystem, and that Ramen pairs across the two sites
+STORAGE_ID_LABELLED_KINDS = (
+    constants.STORAGECLASS,
+    constants.VOLUME_GROUP_REPLICATION_CLASS,
+)
+
+
+def _get_dr_labelled_resources(kind, group_replication_id):
+    """
+    Get the cluster scoped resources of a kind carrying a
+    ``groupreplicationid`` label.
+
+    Args:
+        kind (str): Kind to look for, e.g. StorageClass
+        group_replication_id (str): Value of the
+            ``ramendr.openshift.io/groupreplicationid`` label
+
+    Returns:
+        list: The matching resources (dicts)
+
+    """
+    selector = f"{constants.RAMEN_GROUP_REPLICATION_ID_LABEL}={group_replication_id}"
+    return OCP(kind=kind).get(selector=selector).get("items", [])
+
+
+def ensure_peer_storage_id(
+    fs_name,
+    primary_storage_id,
+    peer_storage_id=None,
+    namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
+):
+    """
+    Make sure the StorageClasses and VolumeGroupReplicationClasses of a
+    filesystem on the recovery cluster carry a storage id of their own.
+
+    ``applyFsRecoveryData.sh`` is supposed to replace the cluster id part of
+    ``ramendr.openshift.io/storageid`` with a ``XXX`` placeholder, which the
+    Ramen relocation controller then substitutes with the id of the recovery
+    cluster. Neither half of that always happens, and a DRPolicy only builds
+    its peerClasses out of two StorageClasses whose storage ids genuinely
+    differ, so the placeholder and a copy of the primary's id are both fixed up
+    here. The VolumeGroupReplicationClasses get the same value as the
+    StorageClasses, otherwise Ramen cannot match the two.
+
+    Run this on the recovery cluster, after :func:`apply_fs_recovery_data`.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        primary_storage_id (str): Storage id the filesystem has on the primary
+            cluster, the value the recovery cluster must not end up with
+        peer_storage_id (str): Storage id to set. Defaults to
+            ``ENV_DATA['fa_mdr_peer_storage_id']``, falling back to the
+            filesystem id of the primary prefixed with the uid of the Scale
+            Cluster of the recovery cluster, which is unique per cluster and
+            stable across runs.
+        namespace (str): Namespace of the filesystem
+
+    Returns:
+        str: The storage id the recovery cluster ended up with
+
+    Raises:
+        ResourceNotFoundError: If the filesystem has no groupreplicationid
+
+    """
+    labels = (get_filesystem(fs_name, namespace).get("metadata") or {}).get(
+        "labels"
+    ) or {}
+    group_replication_id = labels.get(constants.RAMEN_GROUP_REPLICATION_ID_LABEL)
+    if not group_replication_id:
+        raise ResourceNotFoundError(
+            f"Filesystem {fs_name} on the recovery cluster has no "
+            f"{constants.RAMEN_GROUP_REPLICATION_ID_LABEL} label, the recovery "
+            f"data was not applied"
+        )
+
+    current_ids = set()
+    for kind in STORAGE_ID_LABELLED_KINDS:
+        for resource in _get_dr_labelled_resources(kind, group_replication_id):
+            current_ids.add(
+                (resource["metadata"].get("labels") or {}).get(
+                    constants.RAMEN_STORAGE_ID_LABEL, ""
+                )
+            )
+
+    placeholder = f"{constants.SCALE_STORAGE_ID_PLACEHOLDER}-"
+    stale = {
+        storage_id
+        for storage_id in current_ids
+        if not storage_id
+        or storage_id == primary_storage_id
+        or storage_id.startswith(placeholder)
+    }
+    if not stale and len(current_ids) == 1:
+        storage_id = current_ids.pop()
+        logger.info(
+            f"The recovery cluster already has its own storage id {storage_id} "
+            f"for filesystem {fs_name}, nothing to relabel"
+        )
+        return storage_id
+
+    logger.info(
+        f"Storage id(s) {sorted(current_ids)} of filesystem {fs_name} on the "
+        f"recovery cluster are not usable, the primary has {primary_storage_id}"
+    )
+    storage_id = peer_storage_id or config.ENV_DATA.get("fa_mdr_peer_storage_id")
+    if not storage_id:
+        filesystem_id = primary_storage_id.split("-", 1)[-1]
+        scale_cluster = OCP(
+            kind=constants.IBM_STORAGE_SCALE_CLUSTER_KIND, namespace=namespace
+        ).get(resource_name=constants.IBM_STORAGE_SCALE_CLUSTER_NAME)
+        storage_id = f"{scale_cluster['metadata']['uid'].split('-')[0]}-{filesystem_id}"
+    assert storage_id != primary_storage_id, (
+        f"The storage id {storage_id} of the recovery cluster is the one of the "
+        f"primary cluster, the DRPolicy would not pair the two sites"
+    )
+
+    for kind in STORAGE_ID_LABELLED_KINDS:
+        for resource in _get_dr_labelled_resources(kind, group_replication_id):
+            name = resource["metadata"]["name"]
+            logger.info(f"Labelling {kind} {name} with storage id {storage_id}")
+            OCP(kind=kind).exec_oc_cmd(
+                f"label --overwrite {kind} {name} "
+                f"{constants.RAMEN_STORAGE_ID_LABEL}={storage_id}",
+                out_yaml_format=False,
+            )
+    return storage_id
