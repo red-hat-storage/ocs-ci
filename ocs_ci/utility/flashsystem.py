@@ -911,34 +911,55 @@ class FlashSystem:
             list: The mappings that were removed.
 
         Raises:
-            FlashSystemError: If the block completed but a host came back at a
-                different SCSI id than it had. The exception from a failing
-                block always wins over this one - that is the diagnosis the
-                caller came for, and the mappings are restored either way.
+            FlashSystemError: If the restore fails, or if the block completed
+                but a host came back at a different SCSI id than it had.
+
+        Note:
+            Nothing raised while cleaning up can displace an exception from
+            the block itself. That exception is the diagnosis the caller came
+            for, and a restore problem reported in its place would send them
+            looking at the array instead of at their own failure. When the
+            block has already failed, cleanup trouble is logged at error
+            level and the original propagates.
 
         """
         removed = self.detach_lun(wwn, **kwargs)
         block_failed = False
         try:
             yield removed
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception: a Ctrl-C or a timeout killing the
+            # test is precisely when the LUN most needs putting back, and it
+            # is also the failure the caller has to be shown.
             block_failed = True
             raise
         finally:
-            drifted = self._restore_missing(wwn, removed)
-            if drifted:
-                detail = ", ".join(
-                    f"{m['host_name']} was SCSI id {m['scsi_id']}" for m in drifted
+            try:
+                drifted = self._restore_missing(wwn, removed)
+            except Exception:
+                if not block_failed:
+                    raise
+                log.exception(
+                    "Could not restore the mappings for volume with WWN %s "
+                    "while unwinding a failed block; it may still be detached "
+                    "from %s",
+                    normalize_wwn(wwn),
+                    [m["host_name"] for m in removed],
                 )
-                message = (
-                    f"Volume with WWN {normalize_wwn(wwn)} came back at a "
-                    f"different SCSI id than it was detached at: {detail}. The "
-                    f"mapping was left as the array has it."
-                )
-                if block_failed:
-                    log.error(message)
-                else:
-                    raise FlashSystemError(message)
+            else:
+                if drifted:
+                    detail = ", ".join(
+                        f"{m['host_name']} was SCSI id {m['scsi_id']}" for m in drifted
+                    )
+                    message = (
+                        f"Volume with WWN {normalize_wwn(wwn)} came back at a "
+                        f"different SCSI id than it was detached at: {detail}. "
+                        f"The mapping was left as the array has it."
+                    )
+                    if block_failed:
+                        log.error(message)
+                    else:
+                        raise FlashSystemError(message)
 
     def attach_lun(self, wwn, mappings=None, host=None, scsi_id=None):
         """

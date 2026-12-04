@@ -327,3 +327,37 @@ class TestFlashSystemLib:
                 f"the LUN was not restored after a failing block: "
                 f"{before} -> {after}"
             )
+
+    def test_a_failing_restore_does_not_hide_the_block_failure(
+        self, flashsystem, wwn, monkeypatch
+    ):
+        """
+        Cleanup trouble must not displace the exception from the block.
+
+        An exception raised in a ``finally`` replaces the one travelling
+        through it. If a broken restore did that, a failing failover test
+        would report an array problem and send the reader looking at the
+        storage instead of at the assertion that actually failed.
+
+        The restore itself is stubbed out, so this only runs under dry run -
+        letting it loose against a live array is how you leave a LUN
+        unmapped for real.
+        """
+        if not flashsystem.dry_run:
+            pytest.skip("Stubbing the restore would leave a live LUN unmapped")
+
+        def exploding_restore(*_args, **_kwargs):
+            raise FlashSystemError("restore could not reach the array")
+
+        monkeypatch.setattr(flashsystem, "_restore_missing", exploding_restore)
+
+        # The block fails: its exception wins, the restore failure is logged.
+        with pytest.raises(RuntimeError, match="deliberate"):
+            with flashsystem.detached_lun(wwn):
+                raise RuntimeError("deliberate failure inside the detached block")
+
+        # The block succeeds: now there is nothing to hide, so the restore
+        # failure has to surface rather than pass silently.
+        with pytest.raises(FlashSystemError, match="could not reach the array"):
+            with flashsystem.detached_lun(wwn):
+                pass
