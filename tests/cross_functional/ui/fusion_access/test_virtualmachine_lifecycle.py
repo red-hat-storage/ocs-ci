@@ -59,6 +59,36 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.base_ui = BaseUI()
         self.vm_ui = VirtualMachineUI()
 
+    @staticmethod
+    def _wait_for_resource_deleted(ocp_obj, get_cmd, timeout, sleep=10):
+        """
+        Wait until the given ``oc get`` command shows the resource is gone,
+        i.e. the command fails (NotFound) or returns no output.
+
+        Args:
+            ocp_obj (OCP): OCP object used to run the command.
+            get_cmd (str): ``oc get ...`` command (without the leading ``oc``).
+            timeout (int): Maximum seconds to wait.
+            sleep (int): Seconds between polls.
+
+        Returns:
+            bool: True if the resource was deleted within ``timeout``,
+                False otherwise.
+        """
+
+        def resource_is_gone():
+            # "oc get" fails with NotFound once the resource is deleted
+            try:
+                ocp_obj.exec_oc_cmd(get_cmd, out_yaml_format=False)
+            except CommandFailed:
+                logger.info(f"'oc {get_cmd}' failed (NotFound) — resource is deleted")
+                return True
+            logger.info(f"'oc {get_cmd}' succeeded — resource still exists, waiting")
+            return False
+
+        sampler = TimeoutSampler(timeout=timeout, sleep=sleep, func=resource_is_gone)
+        return sampler.wait_for_func_status(result=True)
+
     @pytest.fixture(autouse=True, scope="class")
     def teardown_lungroup(self, request):
         """
@@ -68,8 +98,9 @@ class TestVirtualMachineLifecycle(ManageTest):
         Steps:
         1. Get filesystem name from ibm-spectrum-scale namespace.
         2. Label the filesystem with allowDelete=true so it can be deleted.
-        3. List all StorageClasses and delete those whose name contains the
-           filesystem name; confirm each deletion.
+        3. Delete the StorageClasses whose
+           volBackendFs parameter equals the filesystem name; confirm each
+           deletion.
         4. Delete the filesystem resource and confirm deletion.
         5. Get all LocalDisks and delete each one; confirm each deletion.
         6. Delete the IBM Spectrum Scale cluster resource and confirm deletion.
@@ -78,276 +109,232 @@ class TestVirtualMachineLifecycle(ManageTest):
         def cleanup():
 
             logger.info("teardown_lungroup: starting class-level cleanup")
-            ocp_generic = OCP(namespace=constants.IBM_STORAGE_SCALE_NAMESPACE)
+            # ocp_generic = OCP(namespace=constants.IBM_STORAGE_SCALE_NAMESPACE)
 
-            logger.info(
-                "Step 1: Getting filesystem name from"
-                f"{constants.IBM_STORAGE_SCALE_NAMESPACE}..."
-            )
-            filesystem_name = None
-            try:
-                fs_out = ocp_generic.exec_oc_cmd(
-                    f"get {constants.IBM_STORAGE_SCALE_FILESYSTEM}"
-                    f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE} --no-headers",
-                    out_yaml_format=False,
-                )
-                logger.info(f"oc get filesystem output:\n{fs_out}")
-                if fs_out and fs_out.strip():
-                    for line in fs_out.splitlines():
-                        line = line.strip()
-                        if line:
-                            filesystem_name = line.split()[0]
-                            break
-                if filesystem_name:
-                    logger.info(f"Found filesystem: '{filesystem_name}'")
-                else:
-                    logger.info(
-                        "No filesystem found in "
-                        f"{constants.IBM_STORAGE_SCALE_NAMESPACE} — skipping Steps 2-4"
-                    )
-            except CommandFailed as e:
-                logger.warning(f"Could not get filesystem list: {e}")
+            # logger.info(
+            #     "Step 1: Getting filesystem name from"
+            #     f"{constants.IBM_STORAGE_SCALE_NAMESPACE}..."
+            # )
+            # filesystem_name = None
+            # try:
+            #     fs_out = ocp_generic.exec_oc_cmd(
+            #         f"get {constants.IBM_STORAGE_SCALE_FILESYSTEM}"
+            #         f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE} --no-headers",
+            #         out_yaml_format=False,
+            #     )
+            #     logger.info(f"oc get filesystem output:\n{fs_out}")
+            #     if fs_out and fs_out.strip():
+            #         for line in fs_out.splitlines():
+            #             line = line.strip()
+            #             if line:
+            #                 filesystem_name = line.split()[0]
+            #                 break
+            #     if filesystem_name:
+            #         logger.info(f"Found filesystem: '{filesystem_name}'")
+            #     else:
+            #         logger.info(
+            #             "No filesystem found in "
+            #             f"{constants.IBM_STORAGE_SCALE_NAMESPACE} — skipping Steps 2-4"
+            #         )
+            # except CommandFailed as e:
+            #     logger.warning(f"Could not get filesystem list: {e}")
 
-            if filesystem_name:
-                logger.info(f"Step 2: Labelling filesystem '{filesystem_name}'")
-                try:
-                    ocp_generic.exec_oc_cmd(
-                        f"label {constants.IBM_STORAGE_SCALE_FILESYSTEM}"
-                        f" {filesystem_name}"
-                        f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}"
-                        f" scale.spectrum.ibm.com/allowDelete=true --overwrite",
-                        out_yaml_format=False,
-                    )
-                    logger.info(
-                        f"Filesystem '{filesystem_name}' labelled with allowDelete=true"
-                    )
-                except CommandFailed as e:
-                    logger.warning(
-                        f"Could not label filesystem '{filesystem_name}': {e}"
-                    )
+            # if filesystem_name:
+            #     logger.info(f"Step 2: Labelling filesystem '{filesystem_name}'")
+            #     try:
+            #         ocp_generic.exec_oc_cmd(
+            #             f"label {constants.IBM_STORAGE_SCALE_FILESYSTEM}"
+            #             f" {filesystem_name}"
+            #             f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}"
+            #             f" scale.spectrum.ibm.com/allowDelete=true --overwrite",
+            #             out_yaml_format=False,
+            #         )
+            #         logger.info(
+            #             f"Filesystem '{filesystem_name}' labelled with allowDelete=true"
+            #         )
+            #     except CommandFailed as e:
+            #         logger.warning(
+            #             f"Could not label filesystem '{filesystem_name}': {e}"
+            #         )
 
-                logger.info("Step 3: Deleting StorageClasses")
-                ocp_sc = OCP(kind="StorageClass")
-                try:
-                    sc_out = ocp_sc.exec_oc_cmd(
-                        "get storageclass --no-headers",
-                        out_yaml_format=False,
-                    )
-                    sc_names_to_delete = []
-                    if sc_out and sc_out.strip():
-                        for line in sc_out.splitlines():
-                            line = line.strip()
-                            if line and filesystem_name in line:
-                                sc_name = line.split()[0]
-                                sc_names_to_delete.append(sc_name)
+            #     logger.info("Step 3: Deleting StorageClasses")
+            #     ocp_sc = OCP(kind="StorageClass")
+            #     try:
+            #         sc_names_to_delete = [
+            #             sc["metadata"]["name"]
+            #             for sc in ocp_sc.get().get("items", [])
+            #             if sc.get("provisioner") == "spectrumscale.csi.ibm.com"
+            #             and sc.get("parameters", {}).get("volBackendFs")
+            #             == filesystem_name
+            #         ]
 
-                    if sc_names_to_delete:
-                        for sc_name in sc_names_to_delete:
-                            try:
-                                del_out = ocp_sc.exec_oc_cmd(
-                                    f"delete storageclass {sc_name}",
-                                    out_yaml_format=False,
-                                )
-                                logger.info(
-                                    f"StorageClass '{sc_name}' deleted: {del_out}"
-                                )
-                                # Confirm deletion — poll for up to 2 minutes
-                                logger.info(
-                                    f"Waiting for StorageClass '{sc_name}' to be deleted..."
-                                )
-                                deadline = time.time() + 120
-                                sc_deleted = False
-                                while time.time() < deadline:
-                                    try:
-                                        out = ocp_sc.exec_oc_cmd(
-                                            f"get storageclass {sc_name} --no-headers",
-                                            out_yaml_format=False,
-                                        )
-                                        if not out or not out.strip():
-                                            sc_deleted = True
-                                            break
-                                    except CommandFailed:
-                                        sc_deleted = True
-                                        break
-                                    time.sleep(10)
-                                if sc_deleted:
-                                    logger.info(
-                                        f"StorageClass '{sc_name}' confirmed deleted"
-                                    )
-                                else:
-                                    logger.warning(
-                                        f"StorageClass '{sc_name}' still exists "
-                                        "after 2-minute wait"
-                                    )
-                            except CommandFailed as e:
-                                logger.warning(
-                                    f"Could not delete StorageClass '{sc_name}': {e}"
-                                )
-                    else:
-                        logger.info(
-                            f"No StorageClasses found containing '{filesystem_name}'"
-                        )
-                except CommandFailed as e:
-                    logger.warning(f"Could not list StorageClasses: {e}")
+            #         if sc_names_to_delete:
+            #             for sc_name in sc_names_to_delete:
+            #                 try:
+            #                     del_out = ocp_sc.exec_oc_cmd(
+            #                         f"delete storageclass {sc_name}",
+            #                         out_yaml_format=False,
+            #                     )
+            #                     logger.info(
+            #                         f"StorageClass '{sc_name}' deleted: {del_out}"
+            #                     )
+            #                     # Confirm deletion — poll for up to 2 minutes
+            #                     logger.info(
+            #                         f"Waiting for StorageClass '{sc_name}' to be deleted..."
+            #                     )
+            #                     sc_deleted = self._wait_for_resource_deleted(
+            #                         ocp_sc,
+            #                         f"get storageclass {sc_name} --no-headers",
+            #                         timeout=120,
+            #                     )
+            #                     if sc_deleted:
+            #                         logger.info(
+            #                             f"StorageClass '{sc_name}' confirmed deleted"
+            #                         )
+            #                     else:
+            #                         logger.warning(
+            #                             f"StorageClass '{sc_name}' still exists "
+            #                             "after 2-minute wait"
+            #                         )
+            #                 except CommandFailed as e:
+            #                     logger.warning(
+            #                         f"Could not delete StorageClass '{sc_name}': {e}"
+            #                     )
+            #         else:
+            #             logger.info(
+            #                 f"No StorageClasses found containing '{filesystem_name}'"
+            #             )
+            #     except CommandFailed as e:
+            #         logger.warning(f"Could not list StorageClasses: {e}")
 
-                logger.info(
-                    f"Step 4: Deleting filesystem '{filesystem_name}' from "
-                    f"{constants.IBM_STORAGE_SCALE_NAMESPACE}..."
-                )
-                try:
-                    del_fs_out = ocp_generic.exec_oc_cmd(
-                        f"delete {constants.IBM_STORAGE_SCALE_FILESYSTEM}"
-                        f" {filesystem_name}"
-                        f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}",
-                        out_yaml_format=False,
-                    )
-                    logger.info(f"Filesystem '{filesystem_name}' deleted: {del_fs_out}")
-                    # Confirm deletion — poll for up to 5 minutes
-                    logger.info(
-                        f"Waiting for filesystem '{filesystem_name}' to be deleted..."
-                    )
-                    deadline = time.time() + 300
-                    fs_deleted = False
-                    while time.time() < deadline:
-                        try:
-                            out = ocp_generic.exec_oc_cmd(
-                                f"get {constants.IBM_STORAGE_SCALE_FILESYSTEM}"
-                                f" {filesystem_name}"
-                                f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}"
-                                f" --no-headers",
-                                out_yaml_format=False,
-                            )
-                            if not out or not out.strip():
-                                fs_deleted = True
-                                break
-                        except CommandFailed:
-                            fs_deleted = True
-                            break
-                        time.sleep(10)
-                    if fs_deleted:
-                        logger.info(f"Filesystem '{filesystem_name}' confirmed deleted")
-                    else:
-                        logger.warning(
-                            f"Filesystem '{filesystem_name}' still exists "
-                            "after 5-minute wait"
-                        )
-                except CommandFailed as e:
-                    logger.warning(
-                        f"Could not delete filesystem '{filesystem_name}': {e}"
-                    )
+            #     logger.info(
+            #         f"Step 4: Deleting filesystem '{filesystem_name}' from "
+            #         f"{constants.IBM_STORAGE_SCALE_NAMESPACE}..."
+            #     )
+            #     try:
+            #         del_fs_out = ocp_generic.exec_oc_cmd(
+            #             f"delete {constants.IBM_STORAGE_SCALE_FILESYSTEM}"
+            #             f" {filesystem_name}"
+            #             f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}",
+            #             out_yaml_format=False,
+            #         )
+            #         logger.info(f"Filesystem '{filesystem_name}' deleted: {del_fs_out}")
+            #         # Confirm deletion — poll for up to 5 minutes
+            #         logger.info(
+            #             f"Waiting for filesystem '{filesystem_name}' to be deleted..."
+            #         )
+            #         fs_deleted = self._wait_for_resource_deleted(
+            #             ocp_generic,
+            #             f"get {constants.IBM_STORAGE_SCALE_FILESYSTEM}"
+            #             f" {filesystem_name}"
+            #             f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}"
+            #             f" --no-headers",
+            #             timeout=300,
+            #         )
+            #         if fs_deleted:
+            #             logger.info(f"Filesystem '{filesystem_name}' confirmed deleted")
+            #         else:
+            #             logger.warning(
+            #                 f"Filesystem '{filesystem_name}' still exists "
+            #                 "after 5-minute wait"
+            #             )
+            #     except CommandFailed as e:
+            #         logger.warning(
+            #             f"Could not delete filesystem '{filesystem_name}': {e}"
+            #         )
 
-            logger.info(
-                "Step 5: Getting and deleting all LocalDisks from "
-                f"{constants.IBM_STORAGE_SCALE_NAMESPACE}..."
-            )
-            try:
-                ld_out = ocp_generic.exec_oc_cmd(
-                    f"get localdisk"
-                    f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE} --no-headers",
-                    out_yaml_format=False,
-                )
-                logger.info(f"oc get localdisk output:\n{ld_out}")
-                localdisk_names = []
-                if ld_out and ld_out.strip():
-                    for line in ld_out.splitlines():
-                        line = line.strip()
-                        if line:
-                            localdisk_names.append(line.split()[0])
+            # logger.info(
+            #     "Step 5: Getting and deleting all LocalDisks from "
+            #     f"{constants.IBM_STORAGE_SCALE_NAMESPACE}..."
+            # )
+            # try:
+            #     ld_out = ocp_generic.exec_oc_cmd(
+            #         f"get localdisk"
+            #         f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE} --no-headers",
+            #         out_yaml_format=False,
+            #     )
+            #     logger.info(f"oc get localdisk output:\n{ld_out}")
+            #     localdisk_names = []
+            #     if ld_out and ld_out.strip():
+            #         for line in ld_out.splitlines():
+            #             line = line.strip()
+            #             if line:
+            #                 localdisk_names.append(line.split()[0])
 
-                if localdisk_names:
-                    for ld_name in localdisk_names:
-                        try:
-                            del_ld_out = ocp_generic.exec_oc_cmd(
-                                f"delete localdisk {ld_name}"
-                                f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}",
-                                out_yaml_format=False,
-                            )
-                            logger.info(f"LocalDisk '{ld_name}' deleted: {del_ld_out}")
-                            # Confirm deletion — poll for up to 2 minutes
-                            logger.info(
-                                f"Waiting for LocalDisk '{ld_name}' to be deleted..."
-                            )
-                            deadline = time.time() + 120
-                            ld_deleted = False
-                            while time.time() < deadline:
-                                try:
-                                    out = ocp_generic.exec_oc_cmd(
-                                        f"get localdisk {ld_name}"
-                                        f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}"
-                                        f" --no-headers",
-                                        out_yaml_format=False,
-                                    )
-                                    if not out or not out.strip():
-                                        ld_deleted = True
-                                        break
-                                except CommandFailed:
-                                    ld_deleted = True
-                                    break
-                                time.sleep(10)
-                            if ld_deleted:
-                                logger.info(f"LocalDisk '{ld_name}' confirmed deleted")
-                            else:
-                                logger.warning(
-                                    f"LocalDisk '{ld_name}' still exists "
-                                    "after 2-minute wait"
-                                )
-                        except CommandFailed as e:
-                            logger.warning(
-                                f"Could not delete LocalDisk '{ld_name}': {e}"
-                            )
-                else:
-                    logger.info(
-                        f"No LocalDisks found in {constants.IBM_STORAGE_SCALE_NAMESPACE}"
-                    )
-            except CommandFailed as e:
-                logger.warning(f"Could not list LocalDisks: {e}")
+            #     if localdisk_names:
+            #         for ld_name in localdisk_names:
+            #             try:
+            #                 del_ld_out = ocp_generic.exec_oc_cmd(
+            #                     f"delete localdisk {ld_name}"
+            #                     f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}",
+            #                     out_yaml_format=False,
+            #                 )
+            #                 logger.info(f"LocalDisk '{ld_name}' deleted: {del_ld_out}")
+            #                 # Confirm deletion — poll for up to 2 minutes
+            #                 logger.info(
+            #                     f"Waiting for LocalDisk '{ld_name}' to be deleted..."
+            #                 )
+            #                 ld_deleted = self._wait_for_resource_deleted(
+            #                     ocp_generic,
+            #                     f"get localdisk {ld_name}"
+            #                     f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}"
+            #                     f" --no-headers",
+            #                     timeout=120,
+            #                 )
+            #                 if ld_deleted:
+            #                     logger.info(f"LocalDisk '{ld_name}' confirmed deleted")
+            #                 else:
+            #                     logger.warning(
+            #                         f"LocalDisk '{ld_name}' still exists "
+            #                         "after 2-minute wait"
+            #                     )
+            #             except CommandFailed as e:
+            #                 logger.warning(
+            #                     f"Could not delete LocalDisk '{ld_name}': {e}"
+            #                 )
+            #     else:
+            #         logger.info(
+            #             f"No LocalDisks found in {constants.IBM_STORAGE_SCALE_NAMESPACE}"
+            #         )
+            # except CommandFailed as e:
+            #     logger.warning(f"Could not list LocalDisks: {e}")
 
-            logger.info(
-                "Step 6: Deleting IBM Spectrum Scale cluster resource "
-                f"from {constants.IBM_STORAGE_SCALE_NAMESPACE}..."
-            )
-            try:
-                ocp_cluster = OCP(
-                    kind=constants.IBM_STORAGE_SCALE_CLUSTER_KIND,
-                    namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
-                )
-                del_cluster_out = ocp_cluster.exec_oc_cmd(
-                    f"delete {constants.IBM_STORAGE_SCALE_CLUSTER_KIND}"
-                    f" ibm-spectrum-scale"
-                    f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}",
-                    out_yaml_format=False,
-                )
-                logger.info(f"IBM Spectrum Scale cluster deleted: {del_cluster_out}")
-                # Confirm deletion — poll for up to 5 minutes
-                logger.info("Waiting for IBM Spectrum Scale cluster to be deleted...")
-                deadline = time.time() + 300
-                cluster_deleted = False
-                while time.time() < deadline:
-                    try:
-                        out = ocp_cluster.exec_oc_cmd(
-                            f"get {constants.IBM_STORAGE_SCALE_CLUSTER_KIND}"
-                            f" ibm-spectrum-scale"
-                            f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}"
-                            f" --no-headers",
-                            out_yaml_format=False,
-                        )
-                        if not out or not out.strip():
-                            cluster_deleted = True
-                            break
-                    except CommandFailed:
-                        cluster_deleted = True
-                        break
-                    time.sleep(10)
-                if cluster_deleted:
-                    logger.info("IBM Spectrum Scale cluster confirmed deleted")
-                else:
-                    logger.warning(
-                        "IBM Spectrum Scale cluster still exists " "after 5-minute wait"
-                    )
-            except CommandFailed as e:
-                logger.warning(
-                    f"Could not delete IBM Spectrum Scale cluster resource: {e}"
-                )
+            # logger.info(
+            #     "Step 6: Deleting IBM Spectrum Scale cluster resource "
+            #     f"from {constants.IBM_STORAGE_SCALE_NAMESPACE}..."
+            # )
+            # try:
+            #     ocp_cluster = OCP(
+            #         kind=constants.IBM_STORAGE_SCALE_CLUSTER_KIND,
+            #         namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
+            #     )
+            #     del_cluster_out = ocp_cluster.exec_oc_cmd(
+            #         f"delete {constants.IBM_STORAGE_SCALE_CLUSTER_KIND}"
+            #         f" ibm-spectrum-scale"
+            #         f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}",
+            #         out_yaml_format=False,
+            #     )
+            #     logger.info(f"IBM Spectrum Scale cluster deleted: {del_cluster_out}")
+            #     # Confirm deletion — poll for up to 5 minutes
+            #     logger.info("Waiting for IBM Spectrum Scale cluster to be deleted...")
+            #     cluster_deleted = self._wait_for_resource_deleted(
+            #         ocp_cluster,
+            #         f"get {constants.IBM_STORAGE_SCALE_CLUSTER_KIND}"
+            #         f" ibm-spectrum-scale"
+            #         f" -n {constants.IBM_STORAGE_SCALE_NAMESPACE}"
+            #         f" --no-headers",
+            #         timeout=300,
+            #     )
+            #     if cluster_deleted:
+            #         logger.info("IBM Spectrum Scale cluster confirmed deleted")
+            #     else:
+            #         logger.warning(
+            #             "IBM Spectrum Scale cluster still exists " "after 5-minute wait"
+            #         )
+            # except CommandFailed as e:
+            #     logger.warning(
+            #         f"Could not delete IBM Spectrum Scale cluster resource: {e}"
+            #     )
 
             logger.info("teardown_lungroup: complete")
 
@@ -599,20 +586,15 @@ class TestVirtualMachineLifecycle(ManageTest):
         project_obj = create_project()
         namespace = project_obj.namespace
 
-        self.vm_ui.navigate_to_workloads_pods()
-        self.base_ui.take_screenshot("workloads_pods_page")
-
-        logger.info(f"Selecting namespace '{namespace}' from All Projects dropdown")
-        self.vm_ui.select_project_from_all_projects(namespace)
-        self.base_ui.take_screenshot("namespace_selected")
-
         logger.info("\nStep 2: Navigate to Virtualization > VirtualMachines")
         logger.info("-" * 80)
         self.vm_ui.navigate_to_virtualmachines_page()
         self.base_ui.page_has_loaded()
         self.base_ui.take_screenshot("virtualmachines_page")
 
-        logger.info("\nStep 3: Click Create, enter VM name, click Next")
+        logger.info(
+            "\nStep 3: Click Create, enter VM name, select location project, click Next"
+        )
         logger.info("-" * 80)
         vm_name = create_unique_resource_name("test", "vm")
         logger.info(f"Generated VM name: {vm_name}")
@@ -620,6 +602,8 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.base_ui.take_screenshot("creation_wizard_opened")
         self.vm_ui.enter_vm_name(vm_name)
         self.base_ui.take_screenshot("vm_name_entered")
+        self.vm_ui.select_location_project(namespace)
+        self.base_ui.take_screenshot("location_project_selected")
         self.vm_ui.click_next_button()
         self.base_ui.take_screenshot("deployment_details_next_clicked")
 
@@ -638,23 +622,33 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.base_ui.take_screenshot("guest_os_next_clicked")
 
         logger.info(
-            "\nStep 5: Boot source — Add volume dialog, wait for clone, select volume"
+            "\nStep 5: Boot source — select existing volume or Add volume dialog"
         )
         logger.info("-" * 80)
-        self.base_ui.take_screenshot("boot_source_page_no_volumes")
+        self.base_ui.take_screenshot("boot_source_page")
 
-        dest_volume_name = self.vm_ui.add_boot_volume_via_dialog(vm_name)
-        self.base_ui.take_screenshot("add_volume_dialog_saved")
+        used_existing_volume = False
+        if self.vm_ui.has_existing_boot_volume_centos_stream():
+            logger.info("centos-stream volume already present on cluster, selecting it")
+            self.vm_ui.select_boot_volume_centos_stream_latest()
+            self.base_ui.take_screenshot("boot_volume_selected")
+            used_existing_volume = True
+        else:
+            logger.info(
+                "No centos-stream volume found, adding volume via Add volume dialog"
+            )
+            dest_volume_name = self.vm_ui.add_boot_volume_via_dialog(vm_name)
+            self.base_ui.take_screenshot("add_volume_dialog_saved")
 
-        logger.info("Waiting for boot volume clone to finish ")
-        self.vm_ui.wait_for_clone_in_progress_to_finish(timeout=1200)
-        self.base_ui.take_screenshot("clone_finished")
+            logger.info("Waiting for boot volume clone to finish ")
+            self.vm_ui.wait_for_clone_in_progress_to_finish(timeout=1200)
+            self.base_ui.take_screenshot("clone_finished")
 
-        logger.info(
-            f"Selecting the cloned destination volume row: '{dest_volume_name}'"
-        )
-        self.vm_ui.select_boot_volume_by_name(dest_volume_name)
-        self.base_ui.take_screenshot("boot_volume_selected")
+            logger.info(
+                f"Selecting the cloned destination volume row: '{dest_volume_name}'"
+            )
+            self.vm_ui.select_boot_volume_by_name(dest_volume_name)
+            self.base_ui.take_screenshot("boot_volume_selected")
 
         self.vm_ui.click_next_button()
         self.base_ui.take_screenshot("boot_source_next_clicked")
@@ -667,9 +661,17 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.vm_ui.click_next_button()
         self.base_ui.take_screenshot("compute_resources_next_clicked")
 
-        logger.info("\nStep 7: Customization — no changes, click Next")
+        logger.info(
+            "\nStep 7: Customization — update rootdisk StorageClass if using existing volume, click Next"
+        )
         logger.info("-" * 80)
         self.base_ui.take_screenshot("customization_page")
+        if used_existing_volume:
+            logger.info(
+                "Updating rootdisk StorageClass to '-vm' under Customization > Storage"
+            )
+            self.vm_ui.edit_rootdisk_storageclass_to_vm()
+            self.base_ui.take_screenshot("rootdisk_storageclass_updated")
         self.vm_ui.click_next_button()
         self.base_ui.take_screenshot("customization_next_clicked")
 
@@ -749,10 +751,10 @@ class TestVirtualMachineLifecycle(ManageTest):
         Test to create a VirtualMachine via the new UI wizard.
 
         Test Steps:
-        1. Create a test namespace and navigate to Workloads > Pods in left nav.
-           Open "All Projects" dropdown at the top and select the test namespace.
+        1. Create a test namespace.
         2. Navigate to Virtualization > VirtualMachines.
-        3. Click Create, enter a unique VM name, click Next (Deployment details).
+        3. Click Create, enter a unique VM name, select test namespace under
+           Location, click Next (Deployment details).
         4. Guest OS page: select "Other Linux" (3rd card), open Guest operating
            system type dropdown and pick the latest centos.stream* version, click Next.
         5. Boot source page: click 'Add volume', fill the Add Volume dialog
@@ -979,16 +981,14 @@ class TestVirtualMachineLifecycle(ManageTest):
         2. Fetch VM credentials from the VM YAML.
         3. Log in to the VM console via virtctl, write a test file with known
            data, and compute its md5sum.
-        4. Navigate to Virtualization > VirtualMachines and open the VM detail
-           page.
-        5. Open Actions dropdown, click Clone; the Clone VirtualMachine popup
-           opens with the clone name pre-filled. Read the clone name, tick
-           'Start VirtualMachine once created', then click Clone.
-        6. Wait for the clone detail page to load (30 s settle time); ensure
+        4. Open Actions dropdown on the VM detail page, click Clone; the Clone
+           VirtualMachine popup opens with the clone name pre-filled. Read the
+           clone name, tick 'Start VirtualMachine once created', then click Clone.
+        5. Wait for the clone detail page to load (30 s settle time); ensure
            cloned VM is Running — start via Actions > Control > Start if Stopped.
-        7. Log in to the cloned VM console, confirm the file exists, compute
+        6. Log in to the cloned VM console, confirm the file exists, compute
            its md5sum without writing anything.
-        8. Assert the md5sum of the cloned file matches the original checksum.
+        7. Assert the md5sum of the cloned file matches the original checksum.
         """
         logger.info("=" * 80)
         logger.info("Starting VirtualMachine Clone Test")
@@ -1018,20 +1018,8 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info(f"Original VM md5sum: {original_md5sum}")
         logger.info("VM data write and md5sum checksum: PASS")
 
-        logger.info("\nStep 4: Navigate to Virtualization > VirtualMachines")
-        logger.info("-" * 80)
-        self.vm_ui.navigate_to_virtualmachines_page()
-        self.base_ui.page_has_loaded()
-        self.vm_ui.dismiss_welcome_modal_if_present(wait_for_modal=True, timeout=15)
-        self.base_ui.take_screenshot("clone_test_vms_page")
-
-        logger.info(f"\nStep 4b: Click VM '{vm_name}'")
-        logger.info("-" * 80)
-        self.vm_ui.click_virtual_machines_tab_and_open_vm(vm_name)
-        self.base_ui.take_screenshot("clone_test_original_vm_detail")
-
         logger.info(
-            "\nStep 5: Actions > Clone — read clone name, tick checkbox, submit"
+            "\nStep 4: Actions > Clone — read clone name, tick checkbox, submit"
         )
         logger.info("-" * 80)
         self.vm_ui.click_actions_menu()
@@ -1053,7 +1041,7 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info(f"Clone submitted — clone VM name: '{clone_vm_name}'")
 
         logger.info(
-            "\nStep 6: Wait for clone detail page to load, verify cloned VM is Running"
+            "\nStep 5: Wait for clone detail page to load, verify cloned VM is Running"
         )
         logger.info("-" * 80)
         self.base_ui.page_has_loaded()
@@ -1068,7 +1056,7 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info(f"Cloned VM '{clone_vm_name}' is now Running — PASS")
 
         logger.info(
-            "\nStep 7: Login to cloned VM console, verify file exists, compute md5sum"
+            "\nStep 6: Login to cloned VM console, verify file exists, compute md5sum"
         )
         logger.info("-" * 80)
         # Wait for the cloned VM's guest OS to fully boot

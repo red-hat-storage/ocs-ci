@@ -26,49 +26,35 @@ class VirtualMachineUI(PageNavigator):
     def __init__(self):
         super().__init__()
 
-    def navigate_to_workloads_pods(self):
+    def select_location_project(self, namespace):
         """
-        Navigate to Workloads > Pods in the left-side navigation menu.
-        """
-        logger.info("Navigating to Workloads > Pods")
-        self.choose_expanded_mode(mode=True, locator=self.vm_loc["workloads_menu"])
-        self.do_click(self.vm_loc["workloads_pods_option"])
-        logger.info("Navigated to Workloads > Pods")
-
-    def select_project_from_all_projects(self, namespace):
-        """
-        Click the 'All Projects' dropdown, enable 'Show default projects',
-        search for the namespace, and select it.
+        In the VM creation wizard (Deployment details step), click the edit pencil
+        next to Location > Project, open the Project dropdown, search for the namespace,
+        and select it.
 
         Args:
-            namespace (str): The namespace/project name to select
+            namespace (str): Name of the project/namespace to select
         """
-        logger.info(f"Opening 'All Projects' dropdown for namespace: {namespace}")
-        self.do_click(self.vm_loc["project_selector_dropdown"])
+        self.scroll_into_view(self.vm_loc["location_edit_pencil"])
+        self.do_click(self.vm_loc["location_edit_pencil"])
+        logger.info("Clicked edit pencil for VM creation location")
 
-        try:
-            toggle_locator = self.vm_loc["project_show_default_toggle"]
-            if not self.get_checkbox_status(locator=toggle_locator, timeout=10):
-                self.do_click(toggle_locator)
-                logger.info("Enabled 'Show default projects' toggle")
-            else:
-                logger.info(
-                    "'Show default projects' toggle is already enabled, skipping click"
-                )
-        except (NoSuchElementException, WebDriverException, TimeoutException):
-            pass
+        self.scroll_into_view(self.vm_loc["location_project_dropdown"])
+        self.do_click(self.vm_loc["location_project_dropdown"])
+        logger.info("Opened Project dropdown under Location")
 
-        try:
-            self.do_send_keys(self.vm_loc["project_search_input"], namespace)
-        except (NoSuchElementException, WebDriverException) as e:
-            logger.warning(f"Could not type in project search field: {e}")
-
-        self.do_click(
-            format_locator(
-                self.vm_loc["project_namespace_item_tmpl"], namespace=namespace
-            )
+        wait_for_element_to_be_visible(
+            locator=self.vm_loc["location_project_search_input"], timeout=10
         )
-        logger.info(f"Selected project/namespace: {namespace}")
+        self.do_send_keys(self.vm_loc["location_project_search_input"], namespace)
+        logger.info(f"Typed '{namespace}' in project search")
+
+        project_opt_loc = format_locator(
+            self.vm_loc["location_project_option_tmpl"], namespace=namespace
+        )
+        wait_for_element_to_be_visible(locator=project_opt_loc, timeout=20)
+        self.do_click(project_opt_loc)
+        logger.info(f"Selected project '{namespace}' in VM creation location")
 
     def navigate_to_virtualmachines_page(self):
         """
@@ -198,6 +184,17 @@ class VirtualMachineUI(PageNavigator):
         self.do_click(self.vm_loc["compute_size_small_option"])
         logger.info("Selected compute size: small: 1 CPUs, 2 GiB Memory")
 
+    def has_existing_boot_volume_centos_stream(self):
+        """
+        Check if any centos-stream boot volume row is already present on the Boot source page.
+
+        Returns:
+            bool: True if at least one centos-stream boot volume is visible, False otherwise.
+        """
+        options_locator = self.vm_loc["boot_volume_centos_stream_options"]
+        elements = self.get_elements(options_locator)
+        return any(e.is_displayed() for e in elements)
+
     def select_boot_volume_centos_stream_latest(self):
         """
         On the Boot source page click on the centos-stream volume row with the
@@ -221,6 +218,32 @@ class VirtualMachineUI(PageNavigator):
         selected_text = latest.text.strip()
         latest.click()
         logger.info(f"Clicked boot volume: {selected_text} (latest centos-stream)")
+
+    def edit_rootdisk_storageclass_to_vm(self):
+        """
+        On the Customization page, navigate to the Storage tab, open the kebab
+        menu for rootdisk, click Edit, change the StorageClass to the '-vm'
+        option, and save the dialog.
+        """
+        self.do_click(self.vm_loc["customization_storage_tab"])
+        logger.info("Clicked Storage tab on Customization page")
+
+        self.do_click(self.vm_loc["rootdisk_kebab_button"])
+        logger.info("Clicked rootdisk kebab button")
+
+        self.do_click(self.vm_loc["rootdisk_kebab_edit"])
+        logger.info("Clicked Edit option in rootdisk kebab menu")
+
+        self.scroll_into_view(self.vm_loc["edit_disk_storageclass_dropdown"])
+        self.do_click(self.vm_loc["edit_disk_storageclass_dropdown"])
+        logger.info("Opened StorageClass dropdown in Edit Disk dialog")
+
+        self.do_click(self.vm_loc["edit_disk_storageclass_vm_option"])
+        logger.info("Selected StorageClass ending with '-vm'")
+
+        self.scroll_into_view(self.vm_loc["edit_disk_save_button"])
+        self.do_click(self.vm_loc["edit_disk_save_button"])
+        logger.info("Clicked Save in Edit Disk dialog")
 
     def click_create_virtualmachine_submit(self):
         """
@@ -505,8 +528,7 @@ class VirtualMachineUI(PageNavigator):
            centos-stream version).
         4. Destination Volume name: type ``<vm_name>-volume``.
         5. StorageClass: open dropdown, select the option ending with '-vm'.
-        6. Preference: open dropdown, select the latest centos.stream* option.
-        7. Click Save.
+        6. Click Save.
 
         Args:
             vm_name (str): The VM name generated for this run; used to derive
@@ -572,46 +594,6 @@ class VirtualMachineUI(PageNavigator):
 
         self.do_click(self.vm_loc["add_volume_storageclass_vm_option"])
         logger.info("Selected StorageClass ending with '-vm'")
-
-        # Preference — open dropdown, pick latest centos.stream* option
-        self.scroll_into_view(self.vm_loc["add_volume_preference_dropdown"])
-        self.do_click(self.vm_loc["add_volume_preference_dropdown"])
-        logger.info("Opened Preference dropdown")
-
-        pref_options_loc = self.vm_loc["add_volume_preference_centos_stream_options"]
-        wait_for_element_to_be_visible(locator=pref_options_loc, timeout=20)
-        pref_els = self.get_elements(pref_options_loc)
-        if not pref_els:
-            raise RuntimeError(
-                "No centos.stream* preference options found in Add Volume dialog"
-            )
-
-        def _pref_version(el):
-            # data-test-id is e.g. 'select-option-VirtualMachineClusterPreference-centos.stream10'
-            # fall back to visible text if needed
-            dt = el.get_attribute("data-test-id") or ""
-            label = el.get_attribute("label") or el.text.strip()
-            for src in (dt, label):
-                if "centos.stream" in src:
-                    suffix = src.split("centos.stream")[-1]
-                    digits = ""
-                    for ch in suffix:
-                        if ch.isdigit():
-                            digits += ch
-                        else:
-                            break
-                    if digits:
-                        return int(digits)
-            return 0
-
-        latest_pref = max(pref_els, key=_pref_version)
-        selected_pref_text = (
-            latest_pref.get_attribute("label") or latest_pref.text.strip()
-        )
-        latest_pref.click()
-        logger.info(
-            f"Selected Preference: '{selected_pref_text}' (latest centos.stream)"
-        )
 
         self.scroll_into_view(self.vm_loc["add_volume_save_button"])
         self.do_click(self.vm_loc["add_volume_save_button"])
