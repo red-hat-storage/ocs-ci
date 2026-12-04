@@ -4,11 +4,16 @@ import platform
 import xattr
 from stat import S_IEXEC
 from logging import getLogger
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from typing import Union
 
-from ocs_ci.ocs.exceptions import NotSupportedException, UnexpectedBehaviour
+from ocs_ci.ocs.exceptions import (
+    CommandFailed,
+    NotSupportedException,
+    UnexpectedBehaviour,
+)
 from ocs_ci.utility.version import (
+    get_ocs_version_from_csv,
     get_odf_image_namespace,
     get_semantic_ocs_version_from_config,
     VERSION_4_15,
@@ -30,7 +35,16 @@ log = getLogger(__name__)
 
 class ODFCLIRetriever:
     def __init__(self):
-        self.semantic_version = get_semantic_ocs_version_from_config()
+        try:
+            installed_version = get_ocs_version_from_csv(only_major_minor=True)
+        except (CommandFailed, TimeoutExpired) as exc:
+            log.warning(
+                "ODF version lookup failed. Using the configured version. %s", exc
+            )
+            installed_version = None
+        self.semantic_version = (
+            installed_version or get_semantic_ocs_version_from_config()
+        )
         self.local_cli_path = os.path.join(config.RUN["bin_dir"], "odf")
         self.version_attribute_name = (
             "user.version"  # "user." prefix is required on Linux

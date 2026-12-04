@@ -274,23 +274,26 @@ def get_ocs_version_from_csv(only_major_minor=False, ignore_pre_release=False):
     # Import ocp here to avoid circular dependency issue
     from ocs_ci.ocs import ocp
 
-    initial_index = config.cluster_ctx.MULTICLUSTER["multicluster_index"]
-    if config.ENV_DATA.get("cluster_type").lower() == constants.HCI_CLIENT:
-        context_to_switch = config.get_provider_index()
-        config.switch_ctx(context_to_switch)
-    csvs = ocp.OCP(
-        namespace=config.ENV_DATA["cluster_namespace"], kind="", resource_name="csv"
-    )
-    if get_semantic_ocs_version_from_config() >= VERSION_4_9:
-        operator_name = defaults.ODF_OPERATOR_NAME
-    else:
-        operator_name = defaults.OCS_OPERATOR_NAME
-    for item in csvs.get()["items"]:
-        if item["metadata"]["name"].startswith(operator_name):
+    is_hci_client = config.ENV_DATA.get("cluster_type").lower() == constants.HCI_CLIENT
+    if is_hci_client:
+        initial_index = config.cluster_ctx.MULTICLUSTER["multicluster_index"]
+        config.switch_ctx(config.get_provider_index())
+    try:
+        csvs = ocp.OCP(
+            namespace=config.ENV_DATA["cluster_namespace"], kind="", resource_name="csv"
+        )
+        if get_semantic_ocs_version_from_config() >= VERSION_4_9:
+            operator_name = defaults.ODF_OPERATOR_NAME
+        else:
+            operator_name = defaults.OCS_OPERATOR_NAME
+        for item in csvs.get()["items"]:
+            if item["metadata"]["name"].startswith(operator_name):
+                return get_semantic_version(
+                    item["spec"]["version"], only_major_minor, ignore_pre_release
+                )
+    finally:
+        if is_hci_client:
             config.switch_ctx(initial_index)
-            return get_semantic_version(
-                item["spec"]["version"], only_major_minor, ignore_pre_release
-            )
 
 
 def compare_versions(expression):
