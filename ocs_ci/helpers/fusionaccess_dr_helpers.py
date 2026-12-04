@@ -11,30 +11,8 @@ import logging
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.exceptions import ResourceNotFoundError
 from ocs_ci.ocs.ocp import OCP
-from ocs_ci.utility.utils import exec_cmd
 
 logger = logging.getLogger(__name__)
-
-# Prefix of the VolumeGroupReplication (VGR) resources created by Ramen for
-# every IBM Storage Scale consistency group
-GLOBAL_VGR_PREFIX = "global-"
-
-# Replication states of a VGR (``spec.replicationState`` / ``status.state``)
-VGR_STATE_PRIMARY = "Primary"
-VGR_STATE_SECONDARY = "Secondary"
-VGR_VALID_STATES = (VGR_STATE_PRIMARY, VGR_STATE_SECONDARY)
-
-# VGR labels set by the IBM Storage Scale DR integration
-VGR_DR_STATE_LABEL = "scale.spectrum.ibm.com/dr-state"
-VGR_DR_PRIMARY_LABEL = "scale.spectrum.ibm.com/dr-primary"
-VGR_DR_PRIMARY_RELOCATED = "relocated"
-VGR_VALID_DR_STATES = (
-    "Unmounting",
-    "Unmounted",
-    "recovering",
-    "Active",
-    "passive",
-)
 
 
 def get_global_vgrs(namespace=constants.OPENSHIFT_DR_SYSTEM_NAMESPACE):
@@ -52,7 +30,7 @@ def get_global_vgrs(namespace=constants.OPENSHIFT_DR_SYSTEM_NAMESPACE):
     vgrs = [
         vgr
         for vgr in vgr_ocp.get().get("items", [])
-        if vgr["metadata"]["name"].startswith(GLOBAL_VGR_PREFIX)
+        if vgr["metadata"]["name"].startswith(constants.GLOBAL_VGR_PREFIX)
     ]
     logger.info(
         f"Found {len(vgrs)} global VGR(s) in namespace {namespace}: "
@@ -117,12 +95,35 @@ def get_vgr_replication_state(
         namespace (str): Namespace of the VGR
 
     Returns:
-        str: Replication state as set in the spec, e.g. ``secondary``
+        str: Replication state as set in the spec, e.g. ``secondary``, or an
+            empty string if the VGR has no ``spec.replicationState``
 
     """
-    state = get_vgr(vgr_name, namespace)["spec"]["replicationState"]
+    state = (get_vgr(vgr_name, namespace).get("spec") or {}).get(
+        "replicationState"
+    ) or ""
     logger.info(f"VGR {vgr_name} replication state: {state}")
     return state
+
+
+def _normalize_vgr_state(state):
+    """
+    Map a VGR state to its canonical spelling, ignoring the case.
+
+    Args:
+        state (str): State to normalize, e.g. ``primary`` or ``Secondary``
+
+    Returns:
+        str: ``Primary`` or ``Secondary``
+
+    Raises:
+        AssertionError: If the state is not a valid VGR state
+
+    """
+    for valid_state in constants.VGR_VALID_STATES:
+        if str(state).lower() == valid_state.lower():
+            return valid_state
+    raise AssertionError(f"State {state!r} not in {constants.VGR_VALID_STATES}")
 
 
 def verify_vgr_replication_state(
@@ -141,10 +142,10 @@ def verify_vgr_replication_state(
         AssertionError: If the passed state is invalid or does not match
 
     """
-    assert state in VGR_VALID_STATES, f"State {state!r} not in {VGR_VALID_STATES}"
+    state = _normalize_vgr_state(state)
     vgr = get_vgr(vgr_name, namespace)
-    spec_state = vgr["spec"].get("replicationState", "")
-    status_state = vgr.get("status", {}).get("state", "")
+    spec_state = (vgr.get("spec") or {}).get("replicationState") or ""
+    status_state = (vgr.get("status") or {}).get("state") or ""
     logger.info(
         f"VGR {vgr_name}: spec.replicationState={spec_state}, "
         f"status.state={status_state}, expected={state}"
@@ -158,7 +159,10 @@ def verify_vgr_replication_state(
 
 
 def verify_vgr_labels(
-    vgr_name, dr_state, namespace=constants.OPENSHIFT_DR_SYSTEM_NAMESPACE
+    vgr_name,
+    dr_state,
+    dr_primary=constants.VGR_DR_PRIMARY_RELOCATED,
+    namespace=constants.OPENSHIFT_DR_SYSTEM_NAMESPACE,
 ):
     """
     Verify the IBM Storage Scale DR labels of a VGR.
@@ -167,31 +171,38 @@ def verify_vgr_labels(
         vgr_name (str): Name of the VGR
         dr_state (str): Expected value of the ``scale.spectrum.ibm.com/dr-state``
             label, one of Unmounting, Unmounted, recovering, Active, passive
+        dr_primary (str): Expected value of the
+            ``scale.spectrum.ibm.com/dr-primary`` label. Defaults to
+            ``relocated``. Pass None to skip checking this label, for DR
+            lifecycle phases where it holds a different value.
         namespace (str): Namespace of the VGR
 
     Raises:
-        AssertionError: If dr_state is invalid or a label is missing or does
-            not match. ``scale.spectrum.ibm.com/dr-primary`` must be relocated.
+        AssertionError: If dr_state is invalid, or a label is missing or does
+            not match
 
     """
     assert (
-        dr_state in VGR_VALID_DR_STATES
-    ), f"dr-state {dr_state!r} not in {VGR_VALID_DR_STATES}"
-    labels = get_vgr(vgr_name, namespace)["metadata"].get("labels", {})
+        dr_state in constants.VGR_VALID_DR_STATES
+    ), f"dr-state {dr_state!r} not in {constants.VGR_VALID_DR_STATES}"
+    labels = (get_vgr(vgr_name, namespace).get("metadata") or {}).get("labels") or {}
     logger.info(f"VGR {vgr_name} labels: {labels}")
-    assert labels.get(VGR_DR_STATE_LABEL) == dr_state, (
-        f"VGR {vgr_name} label {VGR_DR_STATE_LABEL} is "
-        f"{labels.get(VGR_DR_STATE_LABEL)!r}, expected {dr_state!r}"
+    actual_dr_state = labels.get(constants.VGR_DR_STATE_LABEL)
+    assert actual_dr_state == dr_state, (
+        f"VGR {vgr_name} label {constants.VGR_DR_STATE_LABEL} is "
+        f"{actual_dr_state!r}, expected {dr_state!r}"
     )
-    assert labels.get(VGR_DR_PRIMARY_LABEL) == VGR_DR_PRIMARY_RELOCATED, (
-        f"VGR {vgr_name} label {VGR_DR_PRIMARY_LABEL} is "
-        f"{labels.get(VGR_DR_PRIMARY_LABEL)!r}, expected {VGR_DR_PRIMARY_RELOCATED!r}"
-    )
+    if dr_primary is not None:
+        actual_dr_primary = labels.get(constants.VGR_DR_PRIMARY_LABEL)
+        assert actual_dr_primary == dr_primary, (
+            f"VGR {vgr_name} label {constants.VGR_DR_PRIMARY_LABEL} is "
+            f"{actual_dr_primary!r}, expected {dr_primary!r}"
+        )
 
 
 def update_vgr_status_state(
     vgr_name,
-    state=VGR_STATE_SECONDARY,
+    state=constants.VGR_STATE_SECONDARY,
     namespace=constants.OPENSHIFT_DR_SYSTEM_NAMESPACE,
 ):
     """
@@ -200,17 +211,21 @@ def update_vgr_status_state(
         oc patch VolumeGroupReplication <name> -n <namespace> \\
             --subresource status --type merge -p '{"status": {"state": "Secondary"}}'
 
+    The command is run through :class:`OCP`, so it goes to the cluster of the
+    current context in a multicluster run.
+
     Args:
         vgr_name (str): Name of the VGR
-        state (str): State to set, Primary or Secondary (default Secondary)
+        state (str): State to set, Primary or Secondary, in any case
+            (default Secondary)
         namespace (str): Namespace of the VGR
 
     """
-    assert state in VGR_VALID_STATES, f"State {state!r} not in {VGR_VALID_STATES}"
+    state = _normalize_vgr_state(state)
     patch = json.dumps({"status": {"state": state}})
-    cmd = (
-        f"oc patch {constants.VOLUME_GROUP_REPLICATION} {vgr_name} "
-        f"-n {namespace} --subresource status --type merge -p '{patch}'"
-    )
     logger.info(f"Setting status.state of VGR {vgr_name} to {state}")
-    exec_cmd(cmd)
+    OCP(kind=constants.VOLUME_GROUP_REPLICATION, namespace=namespace).exec_oc_cmd(
+        f"patch {constants.VOLUME_GROUP_REPLICATION} {vgr_name} "
+        f"--subresource status --type merge -p '{patch}'",
+        out_yaml_format=False,
+    )

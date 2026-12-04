@@ -3065,6 +3065,25 @@ IBM_STORAGE_SCALE_CLUSTER_NAME = "ibm-spectrum-scale"
 IBM_STORAGE_SCALE_CLUSTER_KIND = "Cluster.scale.spectrum.ibm.com"
 IBM_STORAGE_SCALE_REMOTECLUSTER_KIND = "RemoteCluster.scale.spectrum.ibm.com"
 IBM_STORAGE_SCALE_FILESYSTEM_KIND = "Filesystem.scale.spectrum.ibm.com"
+
+# VolumeGroupReplication (VGR) resources created by Ramen for every IBM Storage
+# Scale consistency group (Fusion Access Metro-DR)
+GLOBAL_VGR_PREFIX = "global-"
+# Replication states of a VGR (``spec.replicationState`` / ``status.state``)
+VGR_STATE_PRIMARY = "Primary"
+VGR_STATE_SECONDARY = "Secondary"
+VGR_VALID_STATES = (VGR_STATE_PRIMARY, VGR_STATE_SECONDARY)
+# VGR labels set by the IBM Storage Scale DR integration
+VGR_DR_STATE_LABEL = "scale.spectrum.ibm.com/dr-state"
+VGR_DR_PRIMARY_LABEL = "scale.spectrum.ibm.com/dr-primary"
+VGR_DR_PRIMARY_RELOCATED = "relocated"
+VGR_VALID_DR_STATES = (
+    "Unmounting",
+    "Unmounted",
+    "recovering",
+    "Active",
+    "passive",
+)
 # Pinned commit URL for the IBM Storage Scale MCO (Machine Config Operator)
 # manifest. The URL is not stable and is expected to change over time.
 IBM_STORAGE_SCALE_MCO_URL = (
