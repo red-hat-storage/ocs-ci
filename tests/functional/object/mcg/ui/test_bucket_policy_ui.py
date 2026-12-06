@@ -19,6 +19,8 @@ from ocs_ci.ocs.ui.page_objects.bucket_tab_permissions import (
     PolicyType,
     BlockPublicAccessType,
 )
+from ocs_ci.ocs.resources.objectbucket import OBC
+from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
 
@@ -80,9 +82,6 @@ class TestBucketPolicyUI:
 
         Args:
             policy_config (dict): Configuration containing policy name, method, and parameters
-
-        Raises:
-            pytest.skip: If no buckets are available for testing
         """
         setup_ui_class_factory()
         policy_name = policy_config["name"]
@@ -102,38 +101,46 @@ class TestBucketPolicyUI:
         target_bucket_name = None
 
         if policy_name in account_dependent_policies:
-            initial_buckets = set(bucket_ui.get_buckets_list())
+            obc_claim_name = bucket_ui.create_bucket_ui(method="obc", return_name=True)[
+                1
+            ]
 
-            bucket_ui.create_bucket_ui(method="obc")
+            # Resolve the actual NooBaa bucket name from the OBC resource.
+            # The OBC claim name has a suffix added by NooBaa, so we must read
+            # the actual bucket_name from the OBC ConfigMap.
+            noobaa_bucket_name = None
+            for noobaa_bucket_name in TimeoutSampler(
+                timeout=60,
+                sleep=3,
+                func=lambda cn=obc_claim_name: OBC(cn).bucket_name,
+            ):
+                if noobaa_bucket_name:
+                    break
 
+            assert noobaa_bucket_name, (
+                f"OBC bucket_name was not resolved for claim '{obc_claim_name}' "
+                "within 60s"
+            )
+
+            target_bucket_name = noobaa_bucket_name
             bucket_ui.navigate_buckets_page()
             bucket_ui.page_has_loaded(sleep_time=2)
 
             for attempt in range(6):
-                current_buckets = set(bucket_ui.get_buckets_list())
-                new_buckets = current_buckets - initial_buckets
+                current_buckets = bucket_ui.get_buckets_list()
 
-                obc_buckets = [
-                    b for b in new_buckets if b.startswith("test-bucket-obc-")
-                ]
-
-                if obc_buckets:
-                    target_bucket_name = obc_buckets[0]
+                if target_bucket_name in current_buckets:
                     break
 
                 if attempt < 5:
                     time.sleep(5)
+                    bucket_ui.refresh_page()
+                    bucket_ui.page_has_loaded(sleep_time=2)
 
-            if not target_bucket_name:
-                all_buckets = bucket_ui.get_buckets_list()
-                obc_buckets = [
-                    b for b in all_buckets if b.startswith("test-bucket-obc-")
-                ]
-
-                if obc_buckets:
-                    target_bucket_name = obc_buckets[0]
-                else:
-                    pytest.skip("No OBC bucket found for account-dependent policy test")
+            assert target_bucket_name in current_buckets, (
+                f"OBC bucket '{target_bucket_name}' (claim '{obc_claim_name}') "
+                "was created but never appeared in the buckets list within 30s"
+            )
         else:
             _, target_bucket_name = bucket_ui.create_bucket_ui("s3", return_name=True)
 
@@ -188,9 +195,6 @@ class TestBucketPolicyUI:
 
         Args:
             policy_name (str): Name of the policy to test
-
-        Raises:
-            pytest.skip: If no buckets are available for testing
         """
         setup_ui_class_factory()
         logger.info(f"Starting step-by-step test for policy: {policy_name}")

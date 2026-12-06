@@ -18,6 +18,7 @@ from ocs_ci.ocs.ocp import get_ocp_url
 from ocs_ci.ocs import exceptions
 from ocs_ci.ocs.ui.page_objects.confirm_dialog import ConfirmDialog
 from ocs_ci.ocs.ui.page_objects.object_storage import ObjectStorage
+from ocs_ci.ocs.ui.base_ui import SeleniumDriver
 from ocs_ci.utility import version
 from ocs_ci.utility.utils import generate_folder_with_files
 
@@ -56,6 +57,37 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
         from ocs_ci.ocs.ui.page_objects.s3_vector_tab import S3VectorTab
 
         return S3VectorTab()
+
+    def wait_for_bucket_creation_to_settle(self, form_url: str, timeout: int = 60):
+        """
+        Wait for the console to finish routing away from a bucket creation form.
+
+        The console redirects to the new resource's detail page asynchronously
+        after submit. Returning before that redirect lands makes the caller's next
+        navigation race the console and act on a page that is about to be replaced.
+
+        Args:
+            form_url (str): URL of the creation form, captured before clicking submit.
+            timeout (int): Seconds to wait for the console to route away from it.
+
+        Raises:
+            exceptions.TimeoutExpiredError: If the console is still on form_url
+                after the timeout, which means the submit did not go through.
+        """
+        try:
+            WebDriverWait(SeleniumDriver(), timeout).until(
+                lambda driver: driver.current_url != form_url
+            )
+        except TimeoutException as err:
+            self.take_screenshot()
+            self.copy_dom()
+            raise exceptions.TimeoutExpiredError(
+                f"Bucket creation did not complete within {timeout}s, "
+                f"still on the creation form {form_url}"
+            ) from err
+
+        self.page_has_loaded(sleep_time=2)
+        logger.info(f"Bucket creation settled on {SeleniumDriver().current_url}")
 
     def create_bucket_ui(self, method: str, return_name: bool = False):
         """
@@ -121,10 +153,11 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
             raise
 
         logger.info("Clicking submit button to create OBC")
-        time.sleep(2)  # This sleep is needed to make sure the OBC is created
+        form_url = SeleniumDriver().current_url
         self.do_click(self.bucket_tab["submit_button_obc"])
 
         logger.info("Waiting for OBC to be created")
+        self.wait_for_bucket_creation_to_settle(form_url)
 
         if return_name:
             return ObjectStorage(), name_generator
@@ -148,7 +181,11 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
 
         self.do_click(self.bucket_tab["create_bucket_button_s3"])
         self.do_send_keys(self.bucket_tab["s3_bucket_name_input"], name_generator)
+        form_url = SeleniumDriver().current_url
         self.do_click(self.bucket_tab["submit_button_obc"])
+
+        logger.info(f"Waiting for bucket {name_generator} to be created")
+        self.wait_for_bucket_creation_to_settle(form_url)
 
         if return_name:
             return ObjectStorage(), name_generator
