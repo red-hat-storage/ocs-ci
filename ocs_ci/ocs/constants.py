@@ -1081,6 +1081,15 @@ NOOBAA_CORE_STATEFULSET = "noobaa-core"
 NOOBAA_BG_WORKERS_STATEFULSET = "noobaa-bg-workers"
 NOOBAA_CORE_POD = "noobaa-core-0"
 
+# MCG core image size. RHSTOR-9572 slimmed the image for ODF 5.1 and the goal
+# was a 50% reduction. Sizes are what the container runtime reports in
+# node .status.images[].sizeBytes, which needs no registry credentials.
+# The baseline was measured on an ODF 5.0.2-1 amd64 cluster.
+MCG_CORE_IMAGE_NAME = "mcg-core"
+MCG_CORE_ODF50_IMAGE_SIZE_BYTES = 3077955234
+MCG_CORE_MAX_IMAGE_SIZE_BYTES = 1288490188  # 1.2 GiB
+MCG_CORE_MIN_SIZE_REDUCTION_PCT = 50
+
 # Noobaa db secret
 NOOBAA_DB_SECRET = "noobaa-db-pg-cluster-app"
 NOOBAA_S3_SERVING_CERT = "noobaa-s3-serving-cert"
