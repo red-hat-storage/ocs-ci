@@ -1694,12 +1694,12 @@ class BusyboxDiscoveredApps(DRWorkload):
             self.workload_pod_count,
             self.workload_namespace,
             discovered_apps=True,
-            vrg_name=drpc_name,
+            vrg_name=vrg_name or self.discovered_apps_placement_name,
             skip_replication_resources=agnostic_dr,
         )
         dr_helpers.wait_for_drpc_progression_completed(
             namespace=constants.DR_OPS_NAMESPACE,
-            resource_name=drpc_name,
+            resource_name=self.discovered_apps_placement_name,
         )
 
     def create_recipe_with_checkhooks(self):
