@@ -133,6 +133,7 @@ class TestFailoverAndRelocateWithDiscoveredApps:
         self,
         primary_cluster_down,
         pvc_interface,
+        cephfs_custom_storage_class,
         discovered_apps_dr_workload,
         nodes_multicluster,
         node_restart_teardown,
@@ -142,7 +143,6 @@ class TestFailoverAndRelocateWithDiscoveredApps:
         custom_sc,
         replica,
         compression,
-        cephfs_custom_storage_class,
     ):
         """
         Tests to verify application failover and relocate with discovered applications
@@ -155,7 +155,9 @@ class TestFailoverAndRelocateWithDiscoveredApps:
                 f"Creating custom CephFS pool and storage class "
                 f"(replica={replica}, compression={compression})"
             )
-            cephfs_custom_storage_class(replica=replica, compression=compression)
+            cephfs_custom_storage_class(
+                replica=replica, compression=compression, new_cephfs_pool=True
+            )
 
         logger.test_step(
             f"Deploying discovered apps DR workload "

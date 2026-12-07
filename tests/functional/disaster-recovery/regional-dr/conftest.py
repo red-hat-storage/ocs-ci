@@ -573,16 +573,16 @@ def cephfs_custom_storage_class(request, storageclass_factory):
 
         cephfs_sc_name = constants.CUSTOM_CEPHFS_STORAGECLASS
 
-        for cluster in get_non_acm_cluster_config():
-            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
-            # Create or verify existing SC in all clusters
-            existing_sc_list = get_all_storageclass()
-            if cephfs_sc_name in [
-                sc_info["metadata"]["name"] for sc_info in existing_sc_list
-            ]:
-                log.info(f"Storage class {cephfs_sc_name} already exists")
-            else:
-                try:
+        try:
+            for cluster in get_non_acm_cluster_config():
+                config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+                # Create or verify existing SC in all clusters
+                existing_sc_list = get_all_storageclass()
+                if cephfs_sc_name in [
+                    sc_info["metadata"]["name"] for sc_info in existing_sc_list
+                ]:
+                    log.info(f"Storage class {cephfs_sc_name} already exists")
+                else:
                     sc_obj = storageclass_factory(
                         interface=constants.CEPHFILESYSTEM,
                         sc_name=cephfs_sc_name,
@@ -592,21 +592,16 @@ def cephfs_custom_storage_class(request, storageclass_factory):
                         new_cephfs_pool=new_cephfs_pool,
                     )
                     if sc_obj is None or sc_obj.name != cephfs_sc_name:
-                        log.error(
+                        raise RuntimeError(
                             f"Failed to create SC '{cephfs_sc_name}' or name mismatch: "
                             f"Created '{sc_obj.name if sc_obj else 'None'}'"
                         )
-                    else:
-                        log.info(
-                            f"Successfully created custom CephFS SC: {cephfs_sc_name}"
-                        )
-                        time.sleep(60)
-
-                except Exception as e:
-                    log.error(f"Error creating SC '{cephfs_sc_name}': {e}")
-                    config.reset_ctx()
-                    raise
-        config.reset_ctx()
+                    log.info(f"Successfully created custom CephFS SC: {cephfs_sc_name}")
+                    # Wait for the SC to propagate to managed clusters before
+                    # workloads try to use it.
+                    time.sleep(60)
+        finally:
+            config.reset_ctx()
 
     return factory
 

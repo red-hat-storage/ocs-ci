@@ -1396,9 +1396,9 @@ def get_cephfs_data_pool_name():
 
 def create_cephfs_data_pool(
     pool_name,
-    replica=2,
+    replica=3,
     compression="none",
-    namespace=constants.OPENSHIFT_STORAGE_NAMESPACE,
+    namespace=None,
 ):
     """
     Create a new CephFS additional data pool or return the existing one.
@@ -1407,7 +1407,8 @@ def create_cephfs_data_pool(
         pool_name (str): Name of the data pool to create
         replica (int): Number of replicas for the pool
         compression (str): Compression mode (none, passive, aggressive, force)
-        namespace (str): Namespace where the StorageCluster exists
+        namespace (str): Namespace where the StorageCluster exists.
+            Defaults to config.ENV_DATA["cluster_namespace"].
 
     Returns:
         str: Pool name if created or already existing, None on failure
@@ -1421,15 +1422,17 @@ def create_cephfs_data_pool(
     )
 
     compression = (compression or "none").lower()
-    allowed = {"none", "passive", "aggressive", "force", ""}
+    allowed = {"none", "passive", "aggressive", "force"}
     if compression not in allowed:
         raise ValueError(
             f"Invalid compressionMode '{compression}'. Supported values: {allowed}"
         )
 
-    cephfs_spec = storage_cluster_obj.data["spec"]["managedResources"][
-        "cephFilesystems"
-    ]
+    cephfs_spec = (
+        storage_cluster_obj.data.get("spec", {})
+        .get("managedResources", {})
+        .get("cephFilesystems", {})
+    )
     if "additionalDataPools" in cephfs_spec:
         data_pools_available = cephfs_spec["additionalDataPools"]
         pool_names = {p.get("name") for p in data_pools_available}
@@ -1477,20 +1480,25 @@ def create_cephfs_data_pool(
 
 def check_additional_cephfs_data_pool_exists(
     pool_name,
-    namespace=constants.OPENSHIFT_STORAGE_NAMESPACE,
+    namespace=None,
 ):
     """
     Check if a CephFS additional data pool exists in the StorageCluster.
 
+    Utility for callers that need to test existence before create/delete
+    (e.g. to avoid deleting pools that pre-existed the fixture).
+
     Args:
         pool_name (str): Name of the data pool to check
-        namespace (str): Namespace where the StorageCluster exists
+        namespace (str): Namespace where the StorageCluster exists.
+            Defaults to config.ENV_DATA["cluster_namespace"].
 
     Returns:
         bool: True if the data pool exists, False otherwise
     """
     if not pool_name:
         return False
+    namespace = namespace or config.ENV_DATA["cluster_namespace"]
     try:
         storage_cluster_obj = ocp.OCP(
             kind=constants.STORAGECLUSTER,
@@ -1549,8 +1557,12 @@ def delete_cephfs_data_pool(
                     ),
                 }
             ]
-            storage_cluster_obj.patch(params=patch, format_type="json")
-            logger.info(f"CephFS data pool '{pool_name}' deleted")
+            try:
+                storage_cluster_obj.patch(params=patch, format_type="json")
+                logger.info(f"CephFS data pool '{pool_name}' deleted")
+            except Exception as e:
+                logger.error(f"Failed to delete CephFS data pool '{pool_name}': {e}")
+                raise
             return True
 
     logger.info(f"CephFS data pool '{pool_name}' not found")

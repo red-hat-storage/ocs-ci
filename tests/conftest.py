@@ -1530,15 +1530,27 @@ def storageclass_factory_fixture(
                         ec_pool_short, data_chunks, coding_chunks
                     )
                 elif ocsci_config.ENV_DATA.get("new_cephfs_pool") or new_cephfs_pool:
+                    pool_existed = helpers.check_additional_cephfs_data_pool_exists(
+                        constants.CUSTOM_CEPHFS_POOL
+                    )
                     new_data_pool_name = helpers.create_cephfs_data_pool(
                         pool_name=constants.CUSTOM_CEPHFS_POOL,
                         compression=ocsci_config.ENV_DATA.get("compression")
                         or compression,
                         replica=ocsci_config.ENV_DATA.get("replica") or replica,
                     )
-                    if new_data_pool_name:
+                    if not new_data_pool_name:
+                        raise RuntimeError(
+                            f"Failed to create CephFS data pool '{constants.CUSTOM_CEPHFS_POOL}'"
+                        )
+                    if not pool_existed:
                         additional_cephfs_data_pools.append(
                             (ocsci_config.cur_index, new_data_pool_name)
+                        )
+                    else:
+                        log.info(
+                            f"CephFS pool '{new_data_pool_name}' pre-existed; "
+                            "skipping teardown registration to avoid deleting it"
                         )
                     interface_name = (
                         f"ocs-storagecluster-cephfilesystem-{new_data_pool_name}"
@@ -8284,7 +8296,7 @@ def create_workload_factory():
         for index in range(num_of_appset):
             workload_key = "dr_workload_appset"
             is_mdr_specific = ocsci_config.ENV_DATA.get(workload_key, False)
-            if pvc_interface == constants.CEPHFILESYSTEM and custom_sc:
+            if custom_sc:
                 workload_key = "dr_workload_appset_with_custom_pool"
             else:
                 workload_key = "dr_workload_appset"
