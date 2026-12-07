@@ -2107,7 +2107,8 @@ def create_multipart_with_retention(
     Returns:
         tuple: (complete_response, version_id, retention_response)
 
-    Example:
+    Example::
+
         response, version_id, retention = create_multipart_with_retention(
             mcg_obj, awscli_pod, "bucket", "key", "/tmp/file.bin",
             "GOVERNANCE", retain_date

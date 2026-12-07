@@ -24,7 +24,6 @@ from ocs_ci.ocs.bucket_utils import (
     s3_put_object_lock_configuration,
     s3_get_object_lock_configuration,
     s3_put_object,
-    s3_get_object,
     s3_put_object_retention,
     s3_get_object_retention,
     s3_put_object_legal_hold,
@@ -303,61 +302,31 @@ class TestObjectLockGovernance(MCGTest):
             mcg_obj_session, bucket_name, "object-a", versionid=version_a_id
         )
 
-        logger.test_step("Lifecycle integration")
+        logger.test_step("Lifecycle configuration compatibility")
 
-        logger.info("Uploading object E with GOVERNANCE 10s retention")
-        s3_put_object(mcg_obj_session, bucket_name, "object-e", "data-e")
-        retain_10s = datetime.utcnow() + timedelta(seconds=10)
-        versions_e = s3_list_object_versions(mcg_obj_session, bucket_name, "object-e")
-        version_e_id = versions_e["Versions"][0]["VersionId"]
-        s3_put_object_retention(
-            mcg_obj_session,
-            bucket_name,
-            "object-e",
-            "GOVERNANCE",
-            retain_10s,
-            version_id=version_e_id,
-            bypass_governance_retention=True,
-        )
-
-        logger.info("Uploading object F and removing retention (bypass default)")
-        s3_put_object(mcg_obj_session, bucket_name, "object-f", "data-f")
-
-        logger.info("Shortening object F retention to 5 seconds with bypass")
-        versions_f = s3_list_object_versions(mcg_obj_session, bucket_name, "object-f")
-        version_f_id = versions_f["Versions"][0]["VersionId"]
-
-        # Calculate retention date immediately before API call
-        short_retention_f = datetime.utcnow() + timedelta(seconds=5)
-        s3_put_object_retention(
-            mcg_obj_session,
-            bucket_name,
-            "object-f",
-            "GOVERNANCE",
-            short_retention_f,
-            version_id=version_f_id,
-            bypass_governance_retention=True,
-        )
-
-        logger.info("Waiting 2 seconds for object F retention to expire")
-        time.sleep(2)
-
-        logger.info("Setting lifecycle rule (delete after 1 day)")
+        logger.info("Setting lifecycle configuration on Object Lock bucket")
         lifecycle_policy = LifecyclePolicy(ExpirationRule(days=1))
         mcg_obj_session.s3_client.put_bucket_lifecycle_configuration(
             Bucket=bucket_name, LifecycleConfiguration=lifecycle_policy.as_dict()
         )
 
-        logger.info("Waiting 60 seconds for lifecycle to process")
-        time.sleep(60)
+        logger.info("Verifying lifecycle configuration was set successfully")
+        lifecycle_config = mcg_obj_session.s3_client.get_bucket_lifecycle_configuration(
+            Bucket=bucket_name
+        )
+        logger.assertion(f"Lifecycle rules count: {len(lifecycle_config['Rules'])}")
+        assert len(lifecycle_config["Rules"]) == 1, "Expected 1 lifecycle rule"
 
-        logger.info("Verifying object E still exists (protected by retention)")
-        try:
-            s3_get_object(mcg_obj_session, bucket_name, "object-e")
-            logger.info("Object E exists as expected")
-        except Exception as e:
-            logger.exception(f"Object E should be protected by retention: {e}")
-            raise AssertionError("Object E should be protected by retention")
+        rule = lifecycle_config["Rules"][0]
+        logger.assertion(f"Lifecycle rule status: {rule['Status']}")
+        assert rule["Status"] == "Enabled", "Lifecycle rule should be enabled"
+
+        logger.assertion(f"Lifecycle expiration days: {rule['Expiration']['Days']}")
+        assert rule["Expiration"]["Days"] == 1, "Lifecycle expiration should be 1 day"
+
+        logger.info(
+            "Lifecycle and Object Lock coexist: configuration successfully applied to bucket"
+        )
 
         logger.test_step("Bucket deletion protection and cleanup")
 

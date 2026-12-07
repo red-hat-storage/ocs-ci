@@ -576,9 +576,10 @@ class MCGS3Bucket(ObjectBucket):
                     # 1. Try to delete each version with BypassGovernanceRetention=True
                     # 2. GOVERNANCE objects → deleted successfully
                     # 3. COMPLIANCE/Legal Hold → fails, create delete marker instead
-                    failed_keys = (
+                    retention_protected_keys = (
                         set()
-                    )  # Track keys that couldn't be deleted by version
+                    )  # Track COMPLIANCE/legal hold objects
+                    other_failed_keys = set()  # Track failures from other errors
 
                     for page in page_iterator:
                         for obj_version in page.get("Versions", []):
@@ -603,19 +604,21 @@ class MCGS3Bucket(ObjectBucket):
                                         f"Cannot delete {key} (version {version_id}) - "
                                         f"COMPLIANCE retention or legal hold. Will create delete marker."
                                     )
-                                    failed_keys.add(key)
+                                    retention_protected_keys.add(key)
                                 else:
+                                    # Other errors (network, permissions, etc.) - track separately
                                     logger.warning(
                                         f"Unexpected error deleting {key} (version {version_id}): {e}"
                                     )
-                                    failed_keys.add(key)
+                                    other_failed_keys.add(key)
 
-                    # Create delete markers for COMPLIANCE objects
-                    if failed_keys:
+                    # Create delete markers for retention-protected objects only
+                    if retention_protected_keys:
                         logger.info(
-                            f"Creating delete markers for {len(failed_keys)} COMPLIANCE/protected objects"
+                            f"Creating delete markers for {len(retention_protected_keys)} "
+                            f"COMPLIANCE/protected objects"
                         )
-                        for key in failed_keys:
+                        for key in retention_protected_keys:
                             try:
                                 self.s3client.delete_object(Bucket=self.name, Key=key)
                                 logger.debug(f"Created delete marker for {key}")
@@ -663,15 +666,26 @@ class MCGS3Bucket(ObjectBucket):
                 logger.info(f"Bucket {self.name} deleted successfully")
             except botocore.exceptions.ClientError as delete_err:
                 if delete_err.response["Error"]["Code"] == "BucketNotEmpty":
-                    logger.warning(
-                        f"Bucket {self.name} not empty - COMPLIANCE objects or legal holds remain. "
-                        f"This is expected for Object Lock buckets with active retention. "
-                        f"Bucket will be cleaned up when retention expires."
-                    )
-                    # Raise custom exception to skip verification step (saves 180s timeout)
-                    raise BucketNotEmptyDueToRetention(
-                        f"Bucket {self.name} has protected objects with active retention"
-                    )
+                    # Only treat as retention-related if we actually found retention-protected objects
+                    if has_object_lock and retention_protected_keys:
+                        logger.warning(
+                            f"Bucket {self.name} not empty - {len(retention_protected_keys)} "
+                            f"COMPLIANCE objects or legal holds remain. "
+                            f"This is expected for Object Lock buckets with active retention. "
+                            f"Bucket will be cleaned up when retention expires."
+                        )
+                        # Raise custom exception to skip verification step (saves 180s timeout)
+                        raise BucketNotEmptyDueToRetention(
+                            f"Bucket {self.name} has {len(retention_protected_keys)} "
+                            f"protected objects with active retention"
+                        )
+                    else:
+                        # BucketNotEmpty for other reasons - propagate the error
+                        logger.error(
+                            f"Bucket {self.name} deletion failed: BucketNotEmpty "
+                            f"(not due to retention - check logs for deletion errors)"
+                        )
+                        raise
                 else:
                     raise
 
