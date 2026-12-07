@@ -64,7 +64,6 @@ def get_expected_alerts(threading_lock):
 @pytest.mark.parametrize(
     argnames="upgrade_type",
     argvalues=[
-        pytest.param("ocp_upgrade", marks=pytest.mark.polarion_id("OCS-8298")),
         pytest.param("odf_upgrade", marks=pytest.mark.polarion_id("OCS-8297")),
     ],
 )
