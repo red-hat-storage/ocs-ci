@@ -28,7 +28,6 @@ from ocs_ci.helpers.dr_helpers import (
     get_current_secondary_cluster_name,
     get_passive_acm_index,
     wait_for_all_resources_creation,
-    verify_drcluster_validated_on_hub,
     verify_drpolicy_cli,
     verify_restore_is_completed,
     wait_for_all_resources_deletion,
@@ -180,14 +179,34 @@ class TestSiteFailureRecoveryAndFailover:
                 f"Verifying secondary DRCluster '{secondary_cluster_name}' "
                 "is in 'Validated' status"
             )
-            for _ in TimeoutSampler(
+            secondary_drcluster_ocp = ocp.OCP(
+                kind=constants.DRCLUSTER,
+                resource_name=secondary_cluster_name,
+            )
+            for dc_data in TimeoutSampler(
                 timeout=600,
                 sleep=15,
-                func=verify_drcluster_validated_on_hub,
-                drcluster_name=secondary_cluster_name,
-                switch_ctx=get_passive_acm_index(),
+                func=secondary_drcluster_ocp.get,
             ):
-                break
+                conditions = (dc_data.get("status") or {}).get("conditions") or []
+                validated_cond = next(
+                    (
+                        c
+                        for c in conditions
+                        if c.get("type") == "Validated" and c.get("status") == "True"
+                    ),
+                    None,
+                )
+                if validated_cond:
+                    logger.info(
+                        f"Secondary DRCluster '{secondary_cluster_name}' "
+                        "is in 'Validated' status"
+                    )
+                    break
+                logger.debug(
+                    f"Secondary DRCluster '{secondary_cluster_name}' conditions: "
+                    f"{conditions}, waiting for Validated=True..."
+                )
 
             logger.info(
                 f"Verifying primary DRCluster '{primary_cluster_name}' has "
@@ -227,13 +246,15 @@ class TestSiteFailureRecoveryAndFailover:
 
         # Verify MirrorPeer status on the passive hub post restore.
         # On OCS < 4.19 the tokenexchange ManagedClusterAddon is still functional
-        # even with the primary cluster down, so MirrorPeer should reach 'Ready'.
+        # even with the primary cluster down, so MirrorPeer should reach a healthy
+        # phase: 'Ready' on OCP >= 4.22, 'ExchangedSecret' on older OCP.
         # From OCS 4.19 the addon requires both managed clusters to be reachable;
         # with the primary cluster down MirrorPeer is expected to remain stuck in
         # 'Configuring' with a 'ManagedClusterAddon configuration failed' message —
         # this is correct behaviour, not a regression.
         logger.info("Verifying MirrorPeer status on passive hub post restore")
         config.switch_ctx(get_passive_acm_index())
+        ocp_ver = version.get_semantic_ocp_version_from_config()
         mirror_peers = (
             ocp.OCP(kind="MirrorPeer").get(all_namespaces=True).get("items", [])
         )
@@ -273,12 +294,18 @@ class TestSiteFailureRecoveryAndFailover:
                         "waiting for expected Configuring state"
                     )
             else:
+                expected_phase = (
+                    "Ready" if ocp_ver >= version.VERSION_4_22 else "ExchangedSecret"
+                )
                 logger.info(
-                    f"OCS < 4.19: MirrorPeer '{mp_name}' should reach 'Ready' phase"
+                    f"OCS < 4.19: MirrorPeer '{mp_name}' should reach "
+                    f"'{expected_phase}' phase"
                 )
                 mp_ocp._has_phase = True
-                mp_ocp.wait_for_phase(phase="Ready", timeout=600)
-                logger.info(f"MirrorPeer '{mp_name}' reached 'Ready' phase as expected")
+                mp_ocp.wait_for_phase(phase=expected_phase, timeout=600)
+                logger.info(
+                    f"MirrorPeer '{mp_name}' reached '{expected_phase}' phase as expected"
+                )
 
         # Verify that MCO-managed peer secrets are synced to the passive hub.
         # Each managed cluster has a namespace named after it on the hub where
