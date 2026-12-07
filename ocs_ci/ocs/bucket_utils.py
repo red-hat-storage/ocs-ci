@@ -7,8 +7,12 @@ import logging
 import os
 import shlex
 import time
+from string import Template
+
+from subprocess import TimeoutExpired
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import boto3
@@ -34,10 +38,18 @@ from ocs_ci.utility.utils import (
     exec_cmd,
 )
 from ocs_ci.helpers.helpers import create_resource, remove_port_from_url
+from ocs_ci.ocs.resources.pod import (
+    get_pods_having_label,
+    Pod,
+)
 from ocs_ci.utility import version
 from ocs_ci.utility.prometheus import PrometheusAPI
 
 logger = logging.getLogger(__name__)
+
+# The noobaa CLI waits for the backingstore to become healthy by itself. It only needs
+# to stay alive long enough to create the CR, so cap its share of the create timeout
+PV_BACKINGSTORE_CLI_CREATE_TIMEOUT = 120
 
 
 def craft_s3_command(
@@ -763,6 +775,7 @@ def cli_create_aws_backingstore(mcg_obj, cld_mgr, backingstore_name, uls_name, r
         region (str): which region to create backingstore (should be the same as uls)
 
     """
+    region = region or "us-east-1"
     mcg_obj.exec_mcg_cmd(
         f"backingstore create aws-s3 {backingstore_name} "
         f"--secret-name {cld_mgr.aws_client.secret.name} "
@@ -785,6 +798,7 @@ def cli_create_aws_sts_backingstore(
         region (str): which region to create backingstore (should be the same as uls)
 
     """
+    region = region or "us-east-1"
     mcg_obj.exec_mcg_cmd(
         f"backingstore create aws-sts-s3 {backingstore_name} "
         f"--aws-sts-arn {cld_mgr.aws_sts_client.role_arn} "
@@ -813,6 +827,33 @@ def cli_create_azure_sts_backingstore(
         f"--tenant-id {cld_mgr.azure_sts_client.tenant_id} "
         f"--client-id {cld_mgr.azure_sts_client.client_id} "
         f"--account-name {cld_mgr.azure_sts_client.account_name}",
+        use_yes=True,
+    )
+
+
+def cli_create_gcp_sts_backingstore(
+    mcg_obj, cld_mgr, backingstore_name, uls_name, region
+):
+    """
+    Create a new backingstore of type google-cloud-storage-sts via the NooBaa
+    CLI, passing the four WIF parameters inline so NooBaa auto-creates a new
+    secret with external_account credentials.
+
+    Args:
+        mcg_obj (MCG): Used for execution for the NooBaa CLI command
+        cld_mgr (CloudManager): holds GCP STS (WIF) credentials for backingstore creation
+        backingstore_name (str): backingstore name
+        uls_name (str): underlying storage name
+        region (str): which region to create backingstore (should be the same as uls)
+
+    """
+    mcg_obj.exec_mcg_cmd(
+        f"backingstore create google-cloud-storage-sts {backingstore_name} "
+        f"--target-bucket {uls_name} "
+        f"--project-number {cld_mgr.gcp_sts_client.project_number} "
+        f"--pool-id {cld_mgr.gcp_sts_client.pool_id} "
+        f"--provider-id {cld_mgr.gcp_sts_client.provider_id} "
+        f"--service-account-email {cld_mgr.gcp_sts_client.service_account_email}",
         use_yes=True,
     )
 
@@ -1144,7 +1185,16 @@ def cli_create_self_ref_mcg_backingstore(
     )
 
 
-def oc_create_pv_backingstore(backingstore_name, vol_num, size, storage_class):
+def oc_create_pv_backingstore(
+    backingstore_name,
+    vol_num,
+    size,
+    storage_class,
+    req_cpu=None,
+    req_mem=None,
+    lim_cpu=None,
+    lim_mem=None,
+):
     """
     Create a new backingstore with pv underlying storage using oc create command
 
@@ -1153,6 +1203,10 @@ def oc_create_pv_backingstore(backingstore_name, vol_num, size, storage_class):
         vol_num (int): number of pv volumes
         size (int): each volume size in GB
         storage_class (str): which storage class to use
+        req_cpu (str): requested cpu value for the agent pods
+        req_mem (str): requested memory value for the agent pods
+        lim_cpu (str): cpu limit for the agent pods
+        lim_mem (str): memory limit for the agent pods
 
     """
     bs_data = templating.load_yaml(constants.PV_BACKINGSTORE_YAML)
@@ -1162,6 +1216,21 @@ def oc_create_pv_backingstore(backingstore_name, vol_num, size, storage_class):
     bs_data["spec"]["pvPool"]["numVolumes"] = vol_num
     if storage_class:
         bs_data["spec"]["pvPool"]["storageClass"] = storage_class
+    # spec.pvPool.resources is a VolumeResources: its cpu/memory keys override
+    # the performance profile's pvPoolResources for the agent pods, while its
+    # storage key sizes the PVC. requests.storage is always set above, which is
+    # required - the noobaa admission webhook rejects a backingstore whose
+    # volume size is unset or below the minimum.
+    if req_cpu:
+        bs_data["spec"]["pvPool"]["resources"]["requests"]["cpu"] = req_cpu
+    if req_mem:
+        bs_data["spec"]["pvPool"]["resources"]["requests"]["memory"] = req_mem
+    if lim_cpu or lim_mem:
+        limits = bs_data["spec"]["pvPool"]["resources"].setdefault("limits", {})
+        if lim_cpu:
+            limits["cpu"] = lim_cpu
+        if lim_mem:
+            limits["memory"] = lim_mem
     create_resource(**bs_data)
     wait_for_pv_backingstore(backingstore_name, config.ENV_DATA["cluster_namespace"])
 
@@ -1176,6 +1245,7 @@ def cli_create_pv_backingstore(
     req_mem=None,
     lim_cpu=None,
     lim_mem=None,
+    timeout=600,
 ):
     """
     Create a new backingstore with pv underlying storage using noobaa cli command
@@ -1189,6 +1259,7 @@ def cli_create_pv_backingstore(
         req_mem (str): requested memory value
         lim_cpu (str): limit cpu value
         lim_mem (str): limit memory value
+        timeout (int): total time to wait for the backingstore to become healthy
 
     """
     cmd = (
@@ -1205,23 +1276,41 @@ def cli_create_pv_backingstore(
         cmd += f" --limit-cpu {lim_cpu}"
     if lim_mem:
         cmd += f" --limit-memory {lim_mem}"
-    mcg_obj.exec_mcg_cmd(cmd)
-    wait_for_pv_backingstore(backingstore_name, config.ENV_DATA["cluster_namespace"])
+
+    # The noobaa CLI blocks until the backingstore is healthy, so on a slow cluster
+    # the subprocess timeout kills it and raises an opaque TimeoutExpired even though
+    # the backingstore CR itself was created. Keep the CLI on a short leash and let
+    # wait_for_pv_backingstore decide whether the creation actually succeeded.
+    cli_timeout = min(PV_BACKINGSTORE_CLI_CREATE_TIMEOUT, timeout // 2)
+    try:
+        mcg_obj.exec_mcg_cmd(cmd, timeout=cli_timeout)
+    except TimeoutExpired:
+        logger.warning(
+            f"The noobaa CLI did not return within {cli_timeout} seconds while waiting "
+            f"for backingstore {backingstore_name} to become healthy. Falling back to "
+            "polling the backingstore CR."
+        )
+    wait_for_pv_backingstore(
+        backingstore_name,
+        config.ENV_DATA["cluster_namespace"],
+        timeout=max(timeout - cli_timeout, 60),
+    )
 
 
-def wait_for_pv_backingstore(backingstore_name, namespace=None):
+def wait_for_pv_backingstore(backingstore_name, namespace=None, timeout=360):
     """
     wait for existing pv backing store to reach OPTIMAL state
 
     Args:
         backingstore_name (str): backingstore name
         namespace (str): backing store's namespace
+        timeout (int): time to wait for the backing store to become healthy
 
     """
 
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
     sample = TimeoutSampler(
-        timeout=360,
+        timeout=timeout,
         sleep=15,
         func=check_pv_backingstore_status,
         backingstore_name=backingstore_name,
@@ -1229,10 +1318,67 @@ def wait_for_pv_backingstore(backingstore_name, namespace=None):
     )
     if not sample.wait_for_func_status(result=True):
         raise TimeoutExpiredError(
-            f"Backing Store {backingstore_name} never reached OPTIMAL state"
+            f"Backing Store {backingstore_name} never reached OPTIMAL state. "
+            f"{get_pv_backingstore_unhealthy_reason(backingstore_name, namespace)}"
         )
     else:
         logger.info(f"Backing Store {backingstore_name} created successfully")
+
+
+def get_pv_backingstore_unhealthy_reason(backingstore_name, namespace=None):
+    """
+    Collect why a pv backing store hasn't become healthy.
+
+    Meant for enriching timeout messages, so it never raises - a failure to collect
+    the details is reported in the returned string instead.
+
+    Args:
+        backingstore_name (str): backingstore name
+        namespace (str): backing store's namespace
+
+    Returns:
+        str: The backing store phase and conditions, plus the phase and the
+            scheduling reason of every pv pool pod that isn't running
+
+    """
+    namespace = namespace or config.ENV_DATA["cluster_namespace"]
+    details = []
+    try:
+        status = (
+            OCP(
+                kind=constants.BACKINGSTORE,
+                namespace=namespace,
+                resource_name=backingstore_name,
+            )
+            .get()
+            .get("status", {})
+        )
+        details.append(f"Backing store phase: {status.get('phase')}")
+        for condition in status.get("conditions", []):
+            details.append(
+                f"condition {condition.get('type')}={condition.get('status')} "
+                f"({condition.get('reason')}): {condition.get('message')}"
+            )
+
+        pods = OCP(kind=constants.POD, namespace=namespace).get(
+            selector=f"pool={backingstore_name}"
+        )["items"]
+        for pod_data in pods:
+            pod_status = pod_data.get("status", {})
+            if pod_status.get("phase") == constants.STATUS_RUNNING:
+                continue
+            reasons = [
+                f"{cond.get('reason')}: {cond.get('message')}"
+                for cond in pod_status.get("conditions", [])
+                if cond.get("reason")
+            ]
+            details.append(
+                f"pod {pod_data['metadata']['name']} is "
+                f"{pod_status.get('phase')} - {'; '.join(reasons) or 'no reason given'}"
+            )
+    except Exception as ex:
+        details.append(f"Could not collect the backing store details: {ex}")
+    return " | ".join(details)
 
 
 def check_pv_backingstore_status(
@@ -1507,7 +1653,13 @@ def delete_bucket_policy(s3_obj, bucketname):
 
 @retry(boto3exception.ClientError, tries=4, delay=15)
 def s3_put_object(
-    s3_obj, bucketname, object_key, data, content_type="", content_encoding=""
+    s3_obj,
+    bucketname,
+    object_key,
+    data,
+    content_type="",
+    content_encoding="",
+    **kwargs,
 ):
     """
     Simple Boto3 client based Put object
@@ -1518,6 +1670,9 @@ def s3_put_object(
         object_key (str): Unique object Identifier
         data (str): string content to write to a new S3 object
         content_type (str): Type of object data. eg: html, txt etc,
+        content_encoding (str): Content encoding of the object data
+        **kwargs: Additional boto3 put_object parameters, e.g.
+            StorageClass="DEEP_ARCHIVE"
 
     Returns:
         dict : Put object response
@@ -1529,6 +1684,7 @@ def s3_put_object(
         Body=data,
         ContentType=content_type,
         ContentEncoding=content_encoding,
+        **kwargs,
     )
 
 
@@ -1574,6 +1730,79 @@ def s3_delete_object(s3_obj, bucketname, object_key, versionid=None):
         )
     else:
         return s3_obj.s3_client.delete_object(Bucket=bucketname, Key=object_key)
+
+
+def s3_restore_object(s3_obj, bucketname, object_key, days=1, tier="Bulk"):
+    """
+    Initiate restore of a Glacier/Deep Archive object
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Unique object Identifier
+        days (int): Number of days the restored copy should be available
+        tier (str): Retrieval tier - Bulk, Standard, or Expedited
+
+    Returns:
+        dict : Restore object response
+
+    """
+    return s3_obj.s3_client.restore_object(
+        Bucket=bucketname,
+        Key=object_key,
+        RestoreRequest={
+            "Days": days,
+            "GlacierJobParameters": {"Tier": tier},
+        },
+    )
+
+
+def nsfs_simulate_archive_restore(nsfs_obj, object_key, days):
+    """
+    Simulate completion of an archive restore on an NSFS bucket.
+
+    In a real deployment, the archive target is IBM Deep Archive backed by
+    tape storage via noobaa-non-containerized (NSFS). When S3 RestoreObject
+    is called, NSFS sets a ``user.noobaa.restore.request`` xattr on the file,
+    signaling the tape backend to recall the data. Once the tape backend
+    finishes the recall, it removes the request xattr and sets
+    ``user.noobaa.restore.expiry`` with an expiration timestamp - indicating
+    the object is now available for reads.
+
+    This helper replaces the tape recall step by directly manipulating
+    the xattrs on the NSFS PVC via a noobaa-endpoint pod (which mounts
+    the PVC at /nsfs/<nss_name>/<bucket_name>), allowing the RestoreWorker
+    to detect the restore as complete and copy the data back to the
+    standard tier.
+
+    Args:
+        nsfs_obj (NSFS): The NSFS object with nss and bucket_name attributes
+        object_key (str): The S3 object key (used for logging only)
+        days (int): Number of days the restored copy should remain available
+
+    """
+    base_path = f"/nsfs/{nsfs_obj.nss.name}/{nsfs_obj.bucket_name}"
+    expiry = (datetime.now(timezone.utc) + timedelta(days=days)).strftime(
+        "%Y-%m-%dT%H:%M:%S.000Z"
+    )
+    logger.info(
+        f"Simulating archive restore for object '{object_key}' under "
+        f"{base_path}, expiry={expiry}"
+    )
+
+    # Pick a Running endpoint pod to avoid Terminating or not-yet-Ready pods
+    # that may exist while the endpoint deployment is rolling
+    endpoint_pod = Pod(
+        **get_pods_having_label(
+            label=constants.NOOBAA_ENDPOINT_POD_LABEL,
+            namespace=config.ENV_DATA["cluster_namespace"],
+            statuses=[constants.STATUS_RUNNING],
+        )[0]
+    )
+    with open(constants.NSFS_RESTORE_XATTR_SCRIPT) as f:
+        script = Template(f.read()).substitute(base_path=base_path, expiry=expiry)
+    result = endpoint_pod.exec_cmd_on_pod(f"python3 -c {shlex.quote(script)}")
+    logger.info(f"Simulated restore completion on NSFS file: {result}")
 
 
 def s3_put_object_tagging(s3_obj, bucketname, object_key, tags):
@@ -1888,6 +2117,64 @@ def write_random_objects_in_pod(io_pod, file_dir, amount, pattern="ObjKey-", bs=
     )
     io_pod.exec_sh_cmd_on_pod(command=command, sh="sh")
     return obj_lst
+
+
+def start_background_object_upload(
+    mcg_obj, awscli_pod, bucket_name, origin_dir, size="1G", max_attempts=20
+):
+    """
+    Create a random object on the awscli pod and start uploading it to the given
+    bucket in the background.
+
+    Object creation reuses ``write_random_objects_in_pod``. The upload is run
+    directly rather than via ``sync_object_directory`` because this is meant for
+    scenarios that need two things that helper does not offer: a configurable
+    (here >2 minute) retry window - ``sync_object_directory`` always uses
+    ``craft_s3_command``'s default ~1 minute ``max_attempts`` - and a background,
+    non-blocking run so the caller can disrupt the cluster (e.g. kill a pod or
+    shut down a node) while the upload is in flight. ``aws s3 cp`` auto-switches
+    to a multipart upload for a file this size, and AWS_MAX_ATTEMPTS drives the
+    retry window (~1 minute per 8 attempts), so the default 20 attempts gives the
+    in-flight part uploads over 2 minutes to ride out a disruption.
+
+    The caller owns the returned executor and future: resolve the future with
+    ``future.result()`` to surface any upload error, and shut the executor down.
+
+    Args:
+        mcg_obj (MCG): MCG object holding the S3 credentials
+        awscli_pod (Pod): Pod running the AWS CLI tools
+        bucket_name (str): Bucket to upload the object to
+        origin_dir (str): Directory on the awscli pod to create the object in
+        size (str): Size of the object to create (``dd`` block size, e.g. ``"1G"``)
+        max_attempts (int): AWS CLI retry attempts for the upload
+
+    Returns:
+        tuple: ``(executor, future, object_key, local_path, s3_path)``
+
+    """
+    object_key = write_random_objects_in_pod(awscli_pod, origin_dir, amount=1, bs=size)[
+        0
+    ]
+    local_path = f"{origin_dir}/{object_key}"
+    s3_path = f"s3://{bucket_name}/{object_key}"
+    secrets = [
+        mcg_obj.access_key_id,
+        mcg_obj.access_key,
+        mcg_obj.s3_internal_endpoint,
+    ]
+    upload_cmd = craft_s3_command(
+        f"cp {local_path} {s3_path}", mcg_obj, max_attempts=max_attempts
+    )
+    executor = ThreadPoolExecutor(max_workers=1)
+    logger.info(f"Starting the background upload of {local_path} to {s3_path}")
+    future = executor.submit(
+        awscli_pod.exec_cmd_on_pod,
+        command=upload_cmd,
+        out_yaml_format=False,
+        secrets=secrets,
+        timeout=900,
+    )
+    return executor, future, object_key, local_path, s3_path
 
 
 def setup_base_objects(awscli_pod, original_dir, amount=2):
@@ -3776,18 +4063,39 @@ def get_noobaa_bucket_replication_metrics_in_prometheus(
     query = f"{metric_name} {{bucket_name='{bucket_name}'}}"
     api = PrometheusAPI(threading_lock=threading_lock)
     logger.info(f"Prometheus query: {query}")
-    resp = api.get("query", payload={"query": query}, timeout=1200)
 
-    if resp.ok:
+    def _query_metric():
+        """
+        Query Prometheus API and extract metric results.
+
+        Returns:
+            list: The result list from Prometheus response (may be empty)
+
+        Raises:
+            Exception: If the Prometheus query fails (non-200 response)
+        """
+        resp = api.get("query", payload={"query": query}, timeout=1200)
+        if not resp.ok:
+            raise Exception(
+                f"Failed to query Prometheus for metric {metric_name}: {resp.text}"
+            )
         logger.info(f"Prometheus response: {resp.text}")
-        metrics_output = json.loads(resp.text)
-        got_metrics_value = int(metrics_output["data"]["result"][0]["value"][1])
-        logger.info(f"Metrics {metric_name} : {got_metrics_value}")
-        return got_metrics_value
-    else:
-        raise Exception(
-            f"Failed to query Prometheus for metric {metric_name}: {resp.text}"
+        return json.loads(resp.text)["data"]["result"]
+
+    # Prometheus returns an empty result until it scrapes the bucket's series
+    try:
+        for result in TimeoutSampler(timeout=300, sleep=15, func=_query_metric):
+            if result:
+                break
+    except TimeoutExpiredError:
+        raise UnexpectedBehaviour(
+            f"Prometheus returned no data for metric {metric_name} "
+            f"of bucket {bucket_name}"
         )
+
+    got_metrics_value = int(result[0]["value"][1])
+    logger.info(f"Metrics {metric_name} : {got_metrics_value}")
+    return got_metrics_value
 
 
 def get_bucket_mode(mcg_obj, bucket_name):
@@ -3946,3 +4254,139 @@ def assert_store_phase_and_mode(
             f"{expected_mode} within {timeout}s"
         )
         raise
+
+
+def restore_archived_object(
+    s3_obj,
+    nsfs_obj,
+    bucketname,
+    object_key,
+    days=1,
+    restore_timeout=300,
+    ongoing_timeout=120,
+    completion_timeout=600,
+):
+    """
+    Restore an archived (DEEP_ARCHIVE/GLACIER) object and wait until it is readable.
+
+    Initiates RestoreObject - retrying while the object's archive or transition
+    source data is still pending reclaim, which briefly blocks a restore - then
+    waits for the restore to be reported as ongoing, simulates the NSFS tape recall
+    via nsfs_simulate_archive_restore, and waits for the restore to complete.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        nsfs_obj (NSFS): The NSFS object backing the archive target
+        bucketname (str): Name of the bucket
+        object_key (str): The object key to restore
+        days (int): Number of days the restored copy should remain available
+        restore_timeout (int): Timeout in seconds for RestoreObject to be accepted
+        ongoing_timeout (int): Timeout in seconds for the restore to become ongoing
+        completion_timeout (int): Timeout in seconds for the restore to complete
+
+    Returns:
+        str: The completed Restore response header
+            (contains ongoing-request="false" and an expiry-date)
+
+    """
+    logger.info(f"Restoring archived object '{object_key}' for {days} day(s)")
+
+    def _initiate_restore():
+        """
+        Call RestoreObject, treating an already-ongoing restore as accepted.
+
+        For a deep-archive object NooBaa raises RestoreAlreadyInProgress (HTTP
+        409) while a restore is ongoing, which means the restore is already
+        running, so proceed to polling. Other errors (for example the archive or
+        transition source data still pending reclaim, which briefly blocks a
+        restore) propagate so the TimeoutSampler retries.
+        """
+        try:
+            resp = s3_restore_object(s3_obj, bucketname, object_key, days=days)
+        except boto3exception.ClientError as ex:
+            if ex.response["Error"]["Code"] == "RestoreAlreadyInProgress":
+                return True
+            raise
+        # 202: restore initiated; 200: object already restored (active copy).
+        return resp["ResponseMetadata"]["HTTPStatusCode"] in (200, 202)
+
+    for accepted in TimeoutSampler(restore_timeout, 15, _initiate_restore):
+        if accepted:
+            break
+
+    # Wait for the restore to be reported as ongoing before simulating the tape
+    # recall (the NSFS restore-request xattr must exist for the simulation to run).
+    # If the restore already completed (fast path), return without simulating.
+    for head_resp in TimeoutSampler(
+        ongoing_timeout,
+        5,
+        s3_head_object,
+        s3_obj=s3_obj,
+        bucketname=bucketname,
+        object_key=object_key,
+    ):
+        restore_header = head_resp.get("Restore", "")
+        if 'ongoing-request="false"' in restore_header:
+            logger.info(
+                f"Restore of '{object_key}' already complete: {restore_header!r}"
+            )
+            return restore_header
+        if 'ongoing-request="true"' in restore_header:
+            break
+
+    nsfs_simulate_archive_restore(nsfs_obj, object_key, days)
+
+    for head_resp in TimeoutSampler(
+        completion_timeout,
+        20,
+        s3_head_object,
+        s3_obj=s3_obj,
+        bucketname=bucketname,
+        object_key=object_key,
+    ):
+        restore_header = head_resp.get("Restore", "")
+        if 'ongoing-request="false"' in restore_header:
+            logger.info(f"Restore of '{object_key}' completed: {restore_header!r}")
+            return restore_header
+
+
+def wait_for_mcg_namespacestore_not_in_use(
+    mcg_obj, namespacestore_name, timeout=600, interval=10
+):
+    """
+    Wait until a NamespaceStore is no longer reported as IN_USE by NooBaa.
+
+    read_namespace_resource reports ``undeletable='IN_USE'`` while any bucket
+    still references the store. A deep-archive bucket keeps referencing its
+    archive store until the bucket is fully removed, which only happens once the
+    asynchronous deep-archive backend copies are reclaimed (using the archive
+    account's credentials). Once reclaim completes and the bucket is gone,
+    ``undeletable`` clears, which is the authoritative signal that the store is
+    safe to delete.
+
+    Args:
+        mcg_obj (MCG): An MCG object with management API (RPC) access
+        namespacestore_name (str): Name of the NamespaceStore to wait on
+        timeout (int): Maximum time to wait, in seconds
+        interval (int): Polling interval, in seconds
+
+    Raises:
+        TimeoutExpiredError: If the store is still IN_USE within timeout
+
+    """
+
+    def _is_in_use():
+        resp = mcg_obj.send_rpc_query(
+            "pool_api",
+            "read_namespace_resource",
+            params={"name": namespacestore_name},
+        )
+        return resp.json()["reply"].get("undeletable") == "IN_USE"
+
+    logger.info(
+        f"Waiting for namespacestore '{namespacestore_name}' to no longer be IN_USE"
+    )
+    for in_use in TimeoutSampler(timeout, interval, _is_in_use):
+        if not in_use:
+            logger.info(f"Namespacestore '{namespacestore_name}' is no longer IN_USE")
+            return

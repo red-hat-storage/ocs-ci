@@ -12,6 +12,7 @@ import pytest
 from ocs_ci.framework.pytest_customization.marks import (
     green_squad,
     skipif_ocs_version,
+    skipif_cephfs_disabled,
     skipif_mcg_only,
     skipif_managed_service,
     skipif_rosa_hcp,
@@ -60,7 +61,10 @@ MAX_LAST_CHECKED_AGE_SECONDS = 120
     argvalues=[
         pytest.param(
             constants.CEPHFILESYSTEM,
-            marks=pytest.mark.polarion_id("OCS-8219"),
+            marks=[
+                pytest.mark.polarion_id("OCS-8219"),
+                skipif_cephfs_disabled,
+            ],
         ),
         pytest.param(
             constants.CEPHBLOCKPOOL,
@@ -320,10 +324,59 @@ class PVCVolumeHealthTestHelpers:
             f"{sorted(targets - set(restarted))}"
         )
 
+    def _assert_pvc_health_state(
+        self, pvc_obj, expected_key, expected_state, pvc_label="PVC"
+    ):
+        """
+        Validate PVC volume health annotation key exists and has expected state.
+
+        Volume health annotations are added by the CSI driver's csi-addons
+        sidecar to track the health of mounted volumes on each node. Each
+        annotation key is unique per-node and contains JSON with health
+        metadata including state ('healthy' or 'unhealthy').
+
+        This helper performs two validations:
+        1. Checks that the expected annotation key exists on the PVC
+        2. Parses the JSON value and verifies the 'state' field matches
+
+        Args:
+            pvc_obj: PVC object to check for health annotations
+            expected_key (str): The full annotation key to validate.
+                Format: "volumehealth.storage.openshift.io/<node-uid>"
+            expected_state (str): Expected health state value.
+                Valid values: 'healthy', 'unhealthy'
+            pvc_label (str): Human-readable label for logging context.
+                Used to distinguish multiple PVCs in tests (e.g., "PVC-A")
+
+        Returns:
+            dict: Parsed annotation JSON (contains 'state', 'type', 'message')
+                for additional validation if needed by the caller.
+        """
+        ann = pvc_obj.get_volume_health_annotations()
+
+        logger.assertion(f"{pvc_label} annotation key {expected_key} present")
+        assert expected_key in ann, (
+            f"{pvc_label} {pvc_obj.name}: expected key {expected_key} missing. "
+            f"Found: {list(ann.keys())}"
+        )
+
+        parsed = json.loads(ann[expected_key])
+        actual_state = parsed.get("state")
+
+        logger.assertion(
+            f"{pvc_label} state: expected='{expected_state}', actual='{actual_state}'"
+        )
+        assert actual_state == expected_state, (
+            f"{pvc_label} {pvc_obj.name}: expected '{expected_state}', "
+            f"got {actual_state}"
+        )
+        return parsed
+
 
 @green_squad
 @skipif_ocs_version("<4.23")
 @skipif_mcg_only
+@skipif_cephfs_disabled
 class TestPVCVolumeHealthUnhealthy(PVCVolumeHealthTestHelpers, ManageTest):
     """
     Test PVC volume health annotation transitions to unhealthy state
@@ -332,6 +385,7 @@ class TestPVCVolumeHealthUnhealthy(PVCVolumeHealthTestHelpers, ManageTest):
 
     @tier1
     @ui
+    @skipif_external_mode
     @pytest.mark.polarion_id("OCS-8228")
     def test_pvc_health_unhealthy_via_ceph_blocklist(
         self, pvc_factory, pod_factory, request, setup_ui_class_factory
@@ -468,7 +522,7 @@ class TestPVCVolumeHealthUnhealthy(PVCVolumeHealthTestHelpers, ManageTest):
         logger.test_step("UI: Verify card returns to healthy state after recovery")
         card.nav_storage_cluster_default_page()
         logger.info("Check unhealthy PVC removed from table")
-        pvc_cleared = card.wait_for_pvc_not_in_table(pvc_obj.name, timeout=60)
+        pvc_cleared = card.wait_for_pvc_not_in_table(pvc_obj.name, timeout=120)
         assert pvc_cleared, f"PVC {pvc_obj.name} still in table after recovery"
         card_healthy = card.wait_for_healthy(timeout=300)
         logger.assertion(f"Card healthy: expected=True, actual={card_healthy}")
@@ -479,10 +533,6 @@ class TestPVCVolumeHealthUnhealthy(PVCVolumeHealthTestHelpers, ManageTest):
             f"No issues text: expected='No issues found.', actual='{no_issues_text}'"
         )
         assert no_issues_text == "No issues found."
-
-        pvc_cleared = card.wait_for_pvc_not_in_table(pvc_obj.name, timeout=60)
-        logger.assertion(f"PVC cleared from table: expected=True, actual={pvc_cleared}")
-        assert pvc_cleared, f"PVC {pvc_obj.name} still in table after recovery"
 
         card.take_screenshot("recovery_confirmed")
         logger.info("Recovery UI verification passed")
@@ -807,6 +857,190 @@ class TestPVCVolumeHealthUnhealthy(PVCVolumeHealthTestHelpers, ManageTest):
         card.take_screenshot("mds_recovery_confirmed")
         logger.info("PVC health unhealthy via MDS scale-down test passed")
 
+    @tier2
+    @pytest.mark.polarion_id("OCS-8318")
+    @skipif_external_mode
+    def test_rwo_cephfs_dual_pvc_same_node_health(
+        self, pvc_factory, pod_factory, request
+    ):
+        """
+        Verify that blocklisting the CephFS client for one RWO PVC on a
+        shared node causes only that PVC to transition to 'unhealthy'
+        while a second RWO PVC on the same node remains 'healthy'.
+
+        Steps:
+            1. Verify Ceph health is HEALTH_OK.
+            2. Create PVC-A and PVC-B (CephFS, RWO, 5Gi).
+            3. Create pod-A and pod-B, both pinned to the same
+               worker node; run FIO I/O on both.
+            4. Wait ~1 min for reporter tick.
+            5. Assert both PVCs have a volumehealth annotation keyed by
+               the same node UID suffix and state == 'healthy'.
+            6. Blocklist the CephFS client for PVC-A only (evicts it
+               from the active MDS).
+            7. Wait ~1 min for reporter tick.
+            8. Assert PVC-A state == 'unhealthy', PVC-B state == 'healthy'.
+        """
+        logger.test_step("Verify Ceph health is HEALTH_OK")
+        ceph_health_check(tries=3, delay=10)
+
+        logger.test_step("Create PVC-A and PVC-B (CephFS, RWO, 5Gi)")
+        pvc_a = pvc_factory(
+            interface=constants.CEPHFILESYSTEM,
+            size=5,
+            access_mode=constants.ACCESS_MODE_RWO,
+        )
+        logger.info(f"PVC-A {pvc_a.name} created and Bound")
+        pvc_b = pvc_factory(
+            interface=constants.CEPHFILESYSTEM,
+            size=5,
+            access_mode=constants.ACCESS_MODE_RWO,
+        )
+        logger.info(f"PVC-B {pvc_b.name} created and Bound")
+
+        logger.test_step("Pin pod-A and pod-B to the same worker node")
+        worker_nodes = node.get_worker_nodes()
+        logger.assertion(
+            f"Worker node count: expected >= 1, actual={len(worker_nodes)}"
+        )
+        assert (
+            len(worker_nodes) >= 1
+        ), f"Need at least 1 worker node, found {len(worker_nodes)}"
+        target_node = worker_nodes[0]
+
+        pod_a = pod_factory(
+            pvc=pvc_a,
+            interface=constants.CEPHFILESYSTEM,
+            node_name=target_node,
+        )
+        pod_b = pod_factory(
+            pvc=pvc_b,
+            interface=constants.CEPHFILESYSTEM,
+            node_name=target_node,
+        )
+        actual_node_a = pod_a.get()["spec"]["nodeName"]
+        actual_node_b = pod_b.get()["spec"]["nodeName"]
+        logger.info(
+            f"Pod-A {pod_a.name} on {actual_node_a}, "
+            f"Pod-B {pod_b.name} on {actual_node_b}"
+        )
+        logger.assertion(
+            f"Both pods on same node: "
+            f"expected={target_node}, "
+            f"actual_a={actual_node_a}, actual_b={actual_node_b}"
+        )
+        assert (
+            actual_node_a == target_node
+        ), f"Pod-A landed on {actual_node_a}, expected {target_node}"
+        assert (
+            actual_node_b == target_node
+        ), f"Pod-B landed on {actual_node_b}, expected {target_node}"
+
+        logger.test_step("Run FIO I/O on both pods")
+        pod_a.run_io(
+            storage_type="fs",
+            size="512M",
+            fio_filename=pod_a.name,
+        )
+        pod_b.run_io(
+            storage_type="fs",
+            size="512M",
+            fio_filename=pod_b.name,
+        )
+        pod.get_fio_rw_iops(pod_a)
+        pod.get_fio_rw_iops(pod_b)
+        logger.info("FIO I/O completed on both pods")
+
+        logger.test_step(f"Wait {REPORTER_TICK_WAIT}s for reporter tick")
+        time.sleep(REPORTER_TICK_WAIT)
+
+        logger.test_step(
+            "Resolve node UID and assert both PVCs have "
+            "a healthy annotation keyed by the same node UID"
+        )
+        node_ocp = ocp.OCP(kind="node", resource_name=target_node)
+        uid = node_ocp.get()["metadata"]["uid"]
+        expected_key = f"{constants.VOLUME_HEALTH_ANNOTATION_PREFIX}{uid}"
+        logger.info(f"Node {target_node} UID={uid}, expected_key={expected_key}")
+
+        pvc_a.wait_for_volume_health_state(
+            expected_state="healthy",
+            timeout=ANNOTATION_POLL_TIMEOUT,
+            interval=ANNOTATION_POLL_INTERVAL,
+        )
+        pvc_b.wait_for_volume_health_state(
+            expected_state="healthy",
+            timeout=ANNOTATION_POLL_TIMEOUT,
+            interval=ANNOTATION_POLL_INTERVAL,
+        )
+
+        self._assert_pvc_health_state(pvc_a, expected_key, "healthy", "PVC-A")
+        self._assert_pvc_health_state(pvc_b, expected_key, "healthy", "PVC-B")
+        logger.info("Both PVCs carry healthy annotation with same node UID suffix")
+
+        initial_cluster_index = config.cur_index
+        is_hci = (
+            config.ENV_DATA["platform"].lower()
+            in constants.HCI_PROVIDER_CLIENT_PLATFORMS
+        )
+
+        subvolume_path = None
+        if is_hci:
+            pvc_a.reload()
+            pv_name = pvc_a.backed_pv
+            pv_ocp = ocp.OCP(kind="pv", resource_name=pv_name)
+            pv_data = pv_ocp.get()
+            subvolume_path = pv_data["spec"]["csi"]["volumeAttributes"]["subvolumePath"]
+            logger.info(f"Pre-resolved subvolume path for HCI: {subvolume_path}")
+
+        logger.test_step(
+            "Blocklist CephFS client for PVC-A only (evicts it from the active MDS)"
+        )
+        try:
+            if is_hci:
+                logger.info("HCI platform: switching to provider for blocklisting")
+                config.switch_to_provider()
+
+            _, client_addr = blocklist_cephfs_client(
+                pvc_a, subvolume_path=subvolume_path
+            )
+            logger.info(f"PVC-A client blocklisted; addr={client_addr}")
+        finally:
+            if is_hci:
+                config.switch_ctx(initial_cluster_index)
+
+        def finalizer():
+            logger.info("Finalizer: remove CephFS client blocklist")
+            try:
+                if is_hci:
+                    config.switch_to_provider()
+                remove_cephfs_client_blocklist(client_addr)
+            finally:
+                if is_hci:
+                    config.switch_ctx(initial_cluster_index)
+
+        request.addfinalizer(finalizer)
+
+        logger.test_step(
+            "Wait for PVC-A to transition to 'unhealthy' "
+            "while PVC-B remains 'healthy'"
+        )
+        pvc_a.wait_for_volume_health_state(
+            expected_state="unhealthy",
+            timeout=UNHEALTHY_POLL_TIMEOUT,
+            interval=ANNOTATION_POLL_INTERVAL,
+        )
+        pvc_b.wait_for_volume_health_state(
+            expected_state="healthy",
+            timeout=ANNOTATION_POLL_TIMEOUT,
+            interval=ANNOTATION_POLL_INTERVAL,
+        )
+
+        self._assert_pvc_health_state(pvc_a, expected_key, "unhealthy", "PVC-A")
+        self._assert_pvc_health_state(pvc_b, expected_key, "healthy", "PVC-B")
+
+        logger.info("RWO CephFS dual-PVC same-node health isolation test passed")
+
 
 @tier2
 @green_squad
@@ -814,6 +1048,7 @@ class TestPVCVolumeHealthUnhealthy(PVCVolumeHealthTestHelpers, ManageTest):
 @skipif_managed_service
 @skipif_rosa_hcp
 @skipif_external_mode
+@skipif_cephfs_disabled
 @skipif_mcg_only
 class TestPVCVolumeHealthStaleAnnotation(PVCVolumeHealthTestHelpers, ManageTest):
     """
@@ -1226,3 +1461,244 @@ class TestPVCVolumeHealthStaleAnnotation(PVCVolumeHealthTestHelpers, ManageTest)
         )
 
         logger.info("RWX multi-node stale volume health annotation cleanup test passed")
+
+    @tier2
+    @pytest.mark.polarion_id("OCS-8373")
+    def test_rwx_per_node_annotation_dedup_and_cleanup(self, pvc_factory, pod_factory):
+        """
+        Verify per-node annotation deduplication and shared-mount
+        retention on a CephFS RWX PVC across three pods and two nodes.
+
+        Steps:
+            1. Verify Ceph health is HEALTH_OK.
+            2. Create CephFS RWX PVC (5Gi).
+            3. Assert >= 2 worker nodes.
+            4. Create pod-A on node-1 and pod-B on node-2; run FIO I/O.
+            5. Wait for reporter tick (~60s).
+            6. Poll for exactly 2 healthy per-node annotation keys.
+            7. Assert both key suffixes match node UIDs; both states
+               'healthy'; node hostnames differ.
+            8. Create pod-C on node-1; run FIO I/O.
+            9. Wait for reporter tick.
+            10. Assert annotation count still == 2 (dedup verified).
+            11. Delete pod-A (pod-C still running on node-1).
+            12. Wait for reporter tick.
+            13. Assert both annotation keys still present and healthy
+                (node-1 key retained via pod-C's active mount).
+            14. Delete pod-C (last pod on node-1).
+            15. Configure stale threshold=2m, cleanup interval=1m.
+            16. Poll until node-1 annotation key disappears.
+            17. Assert node-1 key gone; node-2 key present and healthy.
+        """
+        logger.test_step("Verify Ceph health OK; create CephFS RWX PVC")
+        ceph_health_check(tries=3, delay=10)
+        pvc_obj = pvc_factory(
+            interface=constants.CEPHFILESYSTEM,
+            size=5,
+            access_mode=constants.ACCESS_MODE_RWX,
+        )
+        logger.info(f"RWX PVC {pvc_obj.name} created and Bound")
+
+        logger.test_step("Assert >= 2 worker nodes")
+        worker_nodes = node.get_worker_nodes()
+        if len(worker_nodes) < 2:
+            pytest.skip(f"Need >= 2 worker nodes, found {len(worker_nodes)}")
+
+        logger.test_step("Create pod-A on node-1 and pod-B on node-2")
+        pod_a = pod_factory(
+            pvc=pvc_obj,
+            interface=constants.CEPHFILESYSTEM,
+            node_name=worker_nodes[0],
+        )
+        pod_b = pod_factory(
+            pvc=pvc_obj,
+            interface=constants.CEPHFILESYSTEM,
+            node_name=worker_nodes[1],
+        )
+        node_a = pod_a.get()["spec"]["nodeName"]
+        node_b = pod_b.get()["spec"]["nodeName"]
+        logger.info(
+            f"Pod-A {pod_a.name} on {node_a}, " f"Pod-B {pod_b.name} on {node_b}"
+        )
+        logger.assertion(f"Pods on different nodes: {node_a} != {node_b}")
+        assert node_a != node_b, f"Both pods scheduled on same node: {node_a}"
+
+        logger.test_step("Phase 1: Run FIO I/O on pod-A and pod-B")
+        for p in (pod_a, pod_b):
+            p.run_io(
+                storage_type="fs",
+                size="512M",
+                fio_filename=p.name,
+            )
+        for p in (pod_a, pod_b):
+            pod.get_fio_rw_iops(p)
+        logger.info("FIO I/O completed on pod-A and pod-B")
+
+        logger.test_step(f"Wait {REPORTER_TICK_WAIT}s for reporter tick")
+        time.sleep(REPORTER_TICK_WAIT)
+
+        logger.test_step("Poll for exactly 2 healthy per-node " "annotation keys")
+        health_annotations = pvc_obj.wait_for_volume_health_state(
+            expected_state="healthy",
+            timeout=ANNOTATION_POLL_TIMEOUT,
+            interval=ANNOTATION_POLL_INTERVAL,
+            expected_count=2,
+        )
+        logger.assertion(f"Annotation count == 2; " f"actual={len(health_annotations)}")
+        assert len(health_annotations) == 2, (
+            f"Expected 2 annotation keys, "
+            f"got {len(health_annotations)}: "
+            f"{list(health_annotations.keys())}"
+        )
+
+        logger.test_step("Resolve node UIDs and validate annotation keys")
+        uid_a = ocp.OCP(kind="node", resource_name=node_a).get()["metadata"]["uid"]
+        uid_b = ocp.OCP(kind="node", resource_name=node_b).get()["metadata"]["uid"]
+        key_a = f"{constants.VOLUME_HEALTH_ANNOTATION_PREFIX}{uid_a}"
+        key_b = f"{constants.VOLUME_HEALTH_ANNOTATION_PREFIX}{uid_b}"
+
+        logger.assertion(f"key_a ({key_a}) present in annotations")
+        assert key_a in health_annotations, (
+            f"Missing key_a {key_a}. " f"Found: {list(health_annotations.keys())}"
+        )
+        logger.assertion(f"key_b ({key_b}) present in annotations")
+        assert key_b in health_annotations, (
+            f"Missing key_b {key_b}. " f"Found: {list(health_annotations.keys())}"
+        )
+
+        parsed_a = json.loads(health_annotations[key_a])
+        parsed_b = json.loads(health_annotations[key_b])
+        logger.assertion(f"key_a state == 'healthy'; actual='{parsed_a.get('state')}'")
+        assert parsed_a.get("state") == "healthy", (
+            f"key_a state expected 'healthy', " f"got '{parsed_a.get('state')}'"
+        )
+        logger.assertion(
+            f"key_b state == 'healthy'; " f"actual='{parsed_b.get('state')}'"
+        )
+        assert parsed_b.get("state") == "healthy", (
+            f"key_b state expected 'healthy', " f"got '{parsed_b.get('state')}'"
+        )
+
+        hostname_a = parsed_a.get("node", "")
+        hostname_b = parsed_b.get("node", "")
+        logger.assertion(f"Node hostnames differ: {hostname_a} != {hostname_b}")
+        assert hostname_a != hostname_b, (
+            f"Both annotations carry the same node hostname: " f"{hostname_a!r}"
+        )
+        logger.test_step("Create pod-C on node-1 (same as pod-A)")
+        pod_c = pod_factory(
+            pvc=pvc_obj,
+            interface=constants.CEPHFILESYSTEM,
+            node_name=worker_nodes[0],
+        )
+        node_c = pod_c.get()["spec"]["nodeName"]
+        logger.info(f"Pod-C {pod_c.name} on {node_c}")
+
+        logger.test_step("Run FIO I/O on pod-C")
+        pod_c.run_io(
+            storage_type="fs",
+            size="512M",
+            fio_filename=pod_c.name,
+        )
+        pod.get_fio_rw_iops(pod_c)
+        logger.info("FIO I/O completed on pod-C")
+
+        logger.test_step(f" Wait {REPORTER_TICK_WAIT}s for reporter tick")
+        time.sleep(REPORTER_TICK_WAIT)
+
+        logger.test_step("Assert annotation count is still 2 (dedup)")
+        ann = pvc_obj.get_volume_health_annotations()
+        logger.assertion(
+            f"Annotation count still == 2 after pod-C; " f"actual={len(ann)}"
+        )
+        assert len(ann) == 2, (
+            f"Expected 2 annotation keys after pod-C creation, "
+            f"got {len(ann)}: {list(ann.keys())}"
+        )
+        parsed_a2 = json.loads(ann[key_a])
+        logger.assertion(
+            f"key_a still present and healthy after pod-C; "
+            f"state='{parsed_a2.get('state')}'"
+        )
+        assert parsed_a2.get("state") == "healthy", (
+            f"key_a state expected 'healthy' after pod-C, "
+            f"got '{parsed_a2.get('state')}'"
+        )
+        logger.test_step(" Delete pod-A (pod-C still on node-1)")
+        pod_a.delete(wait=True)
+        pod_a.ocp.wait_for_delete(pod_a.name)
+        logger.info(
+            f"Pod-A {pod_a.name} deleted; "
+            f"pod-C {pod_c.name} still running on {node_c}"
+        )
+
+        logger.test_step(f"Wait {REPORTER_TICK_WAIT}s for reporter tick")
+        time.sleep(REPORTER_TICK_WAIT)
+
+        logger.test_step(
+            "Assert both annotation keys still present "
+            "(node-1 retained via pod-C's active mount)"
+        )
+        ann = pvc_obj.get_volume_health_annotations()
+        logger.assertion(
+            f"Annotation count == 2 after pod-A deletion; " f"actual={len(ann)}"
+        )
+        assert len(ann) == 2, (
+            f"Expected 2 annotation keys after pod-A deletion, "
+            f"got {len(ann)}: {list(ann.keys())}"
+        )
+        logger.assertion(f"key_a ({key_a}) still present after pod-A deletion")
+        assert key_a in ann, (
+            f"key_a {key_a} missing after pod-A deletion — "
+            f"should be retained by pod-C. "
+            f"Found: {list(ann.keys())}"
+        )
+        logger.assertion(f"key_b ({key_b}) still present after pod-A deletion")
+        assert key_b in ann, (
+            f"key_b {key_b} missing after pod-A deletion. " f"Found: {list(ann.keys())}"
+        )
+        logger.assertion(
+            f"key_a state == 'healthy' after pod-A deletion; "
+            f"actual='{json.loads(ann[key_a]).get('state')}'"
+        )
+        assert json.loads(ann[key_a]).get("state") == "healthy", (
+            f"key_a state expected 'healthy' after pod-A deletion, "
+            f"got '{json.loads(ann[key_a]).get('state')}'"
+        )
+        logger.assertion(
+            f"key_b state == 'healthy' after pod-A deletion; "
+            f"actual='{json.loads(ann[key_b]).get('state')}'"
+        )
+        assert json.loads(ann[key_b]).get("state") == "healthy", (
+            f"key_b state expected 'healthy' after pod-A deletion, "
+            f"got '{json.loads(ann[key_b]).get('state')}'"
+        )
+        logger.test_step("Delete pod-C (last pod on node-1)")
+        pod_c.delete(wait=True)
+        pod_c.ocp.wait_for_delete(pod_c.name)
+        logger.info(f"Pod-C {pod_c.name} deleted; node-1 has no more mounts")
+
+        logger.test_step(
+            "Configure stale threshold=2m, "
+            "cleanup interval=1m on CSI Addons controller"
+        )
+        update_csi_addons_config("volume-health-stale-threshold", "2m", restart=False)
+        update_csi_addons_config("volume-health-cleanup-interval", "1m", restart=True)
+        logger.info("CSI Addons config updated; controller restarted")
+        self._validate_stale_cleanup(
+            pvc_stale=pvc_obj,
+            stale_key=key_a,
+            active_key=key_b,
+        )
+
+        logger.test_step("Verify surviving annotation key_b is still healthy")
+        remaining_ann = pvc_obj.get_volume_health_annotations()
+        key_b_state = json.loads(remaining_ann[key_b]).get("state")
+        logger.assertion(
+            f"key_b state == 'healthy' after cleanup; actual='{key_b_state}'"
+        )
+        assert key_b_state == "healthy", (
+            f"key_b state expected 'healthy' after stale cleanup, "
+            f"got '{key_b_state}'"
+        )
+        logger.info("RWX per-node annotation dedup and cleanup test passed")

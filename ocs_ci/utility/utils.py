@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import sys
 import platform
 import random
 import re
@@ -45,13 +46,16 @@ from jinja2 import FileSystemLoader, Environment
 from ocs_ci.framework import config
 from ocs_ci.framework import GlobalVariables as GV
 from ocs_ci.ocs import constants, defaults
+from ocs_ci.utility.proxy import update_kubeconfig_with_proxy_url_for_client
 from ocs_ci.utility.yaml_log_filter import filter_verbose_yaml
 from ocs_ci.ocs.exceptions import (
+    AuthError,
     CephHealthException,
     CephHealthRecoveredException,
     CephHealthNotRecoveredException,
     CommandFailed,
     ConfigurationError,
+    NotFoundError,
     ResourceNotFoundError,
     TagNotFoundException,
     TimeoutException,
@@ -60,7 +64,6 @@ from ocs_ci.ocs.exceptions import (
     UnknownCloneTypeException,
     UnsupportedOSType,
     InteractivePromptException,
-    NotFoundError,
     CephToolBoxNotFoundException,
     NoRunningCephToolBoxException,
     ClusterNotInSTSModeException,
@@ -750,6 +753,7 @@ def run_cmd_multicluster(
         "proxyconnect tcp",
         "i/o timeout",
         "websocket: close 1006",
+        "Service Unavailable",
     ),
 )
 def exec_cmd(
@@ -762,7 +766,7 @@ def exec_cmd(
     cluster_config=None,
     lock_timeout=7200,
     output_file=None,
-    cmd_log_level=logging.DEBUG,
+    cmd_log_level=None,
     **kwargs,
 ):
     """
@@ -786,8 +790,10 @@ def exec_cmd(
                 will be non-null
         lock_timeout (int): maximum timeout to wait for lock to prevent deadlocks (default 2 hours)
         output_file (str): path where to write output of stderr from command - apply only when silent mode is True
-        cmd_log_level (int): Log level for the "Executing command" message.
-            Defaults to logging.DEBUG. Use logging.INFO, logging.WARNING, etc. to override.
+        cmd_log_level (int or str): Log level for the "Executing command" message.
+            Accepts a logging level int (logging.INFO) or a level name (``"INFO"``).
+            When None (default), the level is read from the ``RUN["cmd_log_level"]``
+            config value, which can be overridden via ``--ocsci-conf`` yaml files.
 
     Raises:
         CommandFailed: In case the command execution fails
@@ -801,6 +807,14 @@ def exec_cmd(
         stderr     (str): The standard error (None if not captured).
 
     """
+    if cmd_log_level is None:
+        cmd_log_level = config.RUN.get("cmd_log_level", "DEBUG")
+    if isinstance(cmd_log_level, str):
+        resolved_level = logging.getLevelName(cmd_log_level.upper())
+        # getLevelName returns a "Level X" string for unknown names
+        cmd_log_level = (
+            resolved_level if isinstance(resolved_level, int) else logging.DEBUG
+        )
     _env = kwargs.pop("env", os.environ.copy())
     kubeconfig_path = config.RUN.get("kubeconfig")
     if kubeconfig_path:
@@ -1325,24 +1339,64 @@ def download_ga_oc_client_as_bootstrap(bin_dir, target_version):
         os.chdir(previous_dir)
 
 
-def get_registry_svc(version):
+def get_registry_svc(version, ga=False):
     """
-    Get the CI registry image path for the given OCP version.
+    Get the release registry image path for the given OCP version.
+
+    By default the CI registry (registry.ci.openshift.org) is used, which hosts
+    nightly/CI payloads. When ``ga`` is True the officially published GA release
+    registry (quay.io/openshift-release-dev/ocp-release) is used instead, so that
+    a GA deployment records the GA pullspec in clusterversion rather than the CI
+    registry (which only mirrors the same content).
 
     OCP 5.x uses a different image stream name (release-5) than
     OCP 4.x (release).
 
     Args:
         version (str): OCP version string (e.g. "5.0.0-0.nightly-2026-06-18-000016")
+        ga (bool): When True, return the GA release registry
+            (quay.io/openshift-release-dev/ocp-release) instead of the CI registry.
+            quay hosts both 4.x and 5.x GA payloads in the same repo, so unlike
+            the CI registry there is no separate release-5 path for GA.
 
     Returns:
         str: Registry image path (e.g. "registry.ci.openshift.org/ocp/release-5")
 
     """
+    if ga:
+        return constants.QUAY_REGISTRY_SVC
     major = version.split(".")[0]
     if int(major) == 5:
         return constants.REGISTRY_SVC_V5
     return constants.REGISTRY_SVC
+
+
+def get_ocp_release_image_ref(version, ga=False):
+    """
+    Build the full OCP release image pullspec for the given resolved version.
+
+    For CI/nightly (ga=False) the CI registry is used with a plain version tag
+    (e.g. registry.ci.openshift.org/ocp/release:4.22.0-0.nightly-...). For GA
+    (ga=True) the quay GA registry is used and the architecture suffix required
+    by quay GA tags is appended (e.g.
+    quay.io/openshift-release-dev/ocp-release:4.22.22-x86_64). The arch defaults
+    to the host architecture (x86_64/aarch64/ppc64le/s390x, which match quay's
+    suffixes) and can be overridden via ENV_DATA['release_image_arch']
+    (e.g. "multi" for heterogeneous clusters).
+
+    Args:
+        version (str): Resolved OCP version (e.g. "4.22.22", not "4.22-ga").
+        ga (bool): When True, target the quay GA registry with an arch suffix.
+
+    Returns:
+        str: Full release image reference (registry:tag).
+
+    """
+    registry = get_registry_svc(version, ga=ga)
+    if ga:
+        arch = config.ENV_DATA.get("release_image_arch") or get_architecture_host()
+        return f"{registry}:{version}-{arch}"
+    return f"{registry}:{version}"
 
 
 def get_ocp_release_mirror_path(version):
@@ -1385,6 +1439,8 @@ def get_openshift_installer(
 
     """
     version = version or config.DEPLOYMENT["installer_version"]
+    # capture GA intent before expose_ocp_version_safe() resolves "-ga" away
+    is_ga = str(version).endswith("-ga")
     bin_dir_rel_path = os.path.expanduser(bin_dir or config.RUN["bin_dir"])
     bin_dir = os.path.abspath(bin_dir_rel_path)
     if (
@@ -1423,7 +1479,7 @@ def get_openshift_installer(
         pull_secret_path = os.path.join(constants.DATA_DIR, "pull-secret")
         cmd = (
             f"oc adm release extract --registry-config {pull_secret_path} --command={installer_filename} "
-            f"--to ./ {get_registry_svc(version)}:{version}"
+            f"--to ./ {get_ocp_release_image_ref(version, ga=is_ga)}"
         )
         exec_cmd(cmd)
         # return to the previous working directory
@@ -2642,6 +2698,67 @@ def is_cluster_running(cluster_path):
     )
 
 
+def is_fresh_ocp_deployment():
+    """
+    True when this run is deploying OCP from scratch.
+    In that case kubeconfig is not expected to exist yet.
+
+    OCS-only deploy uses skip_ocp_deployment=True -> returns False
+    (kubeconfig must already exist).
+
+    Returns:
+        bool: True if fresh OCP deploy is in progress
+    """
+    deploy = config.RUN.get("cli_params", {}).get("deploy")
+    if deploy is None:
+        # marks import happens before cli_params is fully ready
+        deploy = "--deploy" in sys.argv
+    return bool(deploy) and not config.ENV_DATA.get("skip_ocp_deployment")
+
+
+def get_kubeconfig_path(kubeconfig_path=None):
+    """
+    Resolve kubeconfig path for current (or provided) cluster context.
+
+    Args:
+        kubeconfig_path (str): Optional explicit kubeconfig path
+
+    Returns:
+        str | None: Resolved kubeconfig path, or None if unavailable
+    """
+    if kubeconfig_path:
+        return kubeconfig_path
+    path = config.RUN.get("kubeconfig")
+    if path:
+        return path
+    cluster_path = config.ENV_DATA.get("cluster_path")
+    if not cluster_path:
+        return None
+    return os.path.join(
+        cluster_path,
+        config.RUN.get("kubeconfig_location", defaults.KUBECONFIG_LOCATION),
+    )
+
+
+def should_probe_cluster(kubeconfig_path=None):
+    """
+    Whether live oc/cluster probes are valid right now.
+
+    Returns False only for fresh OCP deploy while kubeconfig is missing.
+    Teardown, OCS-only deploy, and normal runs return True.
+
+    Args:
+        kubeconfig_path (str): Optional explicit kubeconfig path (e.g. provider)
+
+    Returns:
+        bool: True if cluster probes should run
+    """
+    if not is_fresh_ocp_deployment():
+        return True
+    path = get_kubeconfig_path(kubeconfig_path)
+    return bool(path and os.path.isfile(path))
+
+
 def decompose_html_attributes(soup, attributes):
     """
     Decomposes the given html attributes
@@ -2800,6 +2917,11 @@ def add_squad_analysis_to_email(session, soup):
     h4.squad-yellow {
         color: black;
         background-color: yellow;
+        display: inline;
+    }
+    h4.squad-white {
+        color: black;
+        background-color: white;
         display: inline;
     }
     """
@@ -3027,6 +3149,38 @@ def get_cluster_version_info():
     return cluster_version_info
 
 
+@retry(
+    CommandFailed,
+    tries=10,
+    delay=30,
+    backoff=1,
+)
+def label_nodes_platform_type(platform_type="vsphere"):
+    """
+    Label all nodes with the given platform-type.
+
+    Retries the command on failure to handle transient errors (e.g. "infra
+    config cache not synchronized") that can occur shortly after the nodes join
+    the cluster (OCPBUGS-100052).
+
+    Args:
+        platform_type (str): Platform type value to set on the
+            node.openshift.io/platform-type label (default: "vsphere").
+
+    Raises:
+        CommandFailed: If labeling the nodes keeps failing after all retries.
+
+    """
+    # importing here to avoid circular imports
+    from ocs_ci.ocs.ocp import OCP
+
+    ocp = OCP()
+    ocp.exec_oc_cmd(
+        f"label node --all node.openshift.io/platform-type={platform_type}"
+        " --overwrite"
+    )
+
+
 def get_ocs_build_number():
     """
     Gets the build number for ocs operator
@@ -3035,6 +3189,21 @@ def get_ocs_build_number():
         str: build number for ocs operator version
 
     """
+    # OCP-only deploy (skip_ocs_deployment): openshift-storage / OCS CSV are not
+    # expected yet — skip live lookup. OCS-only deploy and normal test runs still probe.
+    if config.ENV_DATA.get("skip_ocs_deployment"):
+        log.info(
+            "Skipping OCS build number query: OCS deployment is skipped "
+            "(OCP-only / no openshift-storage yet)"
+        )
+        return ""
+    if not should_probe_cluster():
+        log.info(
+            "Skipping OCS build number query: kubeconfig not available during "
+            "fresh OCP deploy"
+        )
+        return ""
+
     # Importing here to avoid circular dependency
     from ocs_ci.ocs.resources.csv import get_csvs_start_with_prefix
     from ocs_ci.ocs.resources.catalog_source import CatalogSource
@@ -4034,6 +4203,7 @@ def clone_repo(
     force_checkout=False,
     clone_token=None,
     sparse_checkout_dirs=None,
+    timeout=3600,
 ):
     """
     Clone a repository or checkout latest changes if it already exists at
@@ -4054,6 +4224,8 @@ def clone_repo(
         sparse_checkout_dirs (list): list of directories to include in sparse
             checkout. When provided, only the specified directories will be
             checked out, significantly reducing disk usage for large repos.
+        timeout (int): Timeout in seconds for git clone/fetch commands.
+            Defaults to 3600 (60 minutes).
 
     Raises:
         UnknownCloneTypeException: In case of incorrect clone_type is used
@@ -4081,7 +4253,9 @@ def clone_repo(
     if ("installer" in location) and installer_path_exist:
         if "coreos" not in location:
             installer_dir = os.path.join(constants.EXTERNAL_DIR, "installer")
-            remote_output = exec_cmd(f"git -C {installer_dir} remote -v")
+            remote_output = exec_cmd(
+                f"git -C {installer_dir} remote -v"
+            ).stdout.decode()
             if (("srozen" in remote_output) and ("openshift" in url)) or (
                 ("openshift" in remote_output) and ("srozen" in url)
             ):
@@ -4099,7 +4273,11 @@ def clone_repo(
         if clone_token:
             url = url.replace("https://", f"https://{clone_token}@")
             clone_token = [clone_token]
-        exec_cmd(cmd=f"git clone {git_params} {url} {location}", secrets=clone_token)
+        exec_cmd(
+            cmd=f"git clone {git_params} {url} {location}",
+            secrets=clone_token,
+            timeout=timeout,
+        )
         if sparse_checkout_dirs:
             sparse_paths = " ".join(sparse_checkout_dirs)
             log.info("Setting sparse checkout for directories: %s", sparse_paths)
@@ -4107,7 +4285,7 @@ def clone_repo(
     else:
         log.info("Repository already cloned at %s, skipping clone", location)
         log.info("Fetching latest changes from repository")
-        exec_cmd("git fetch --all", cwd=location)
+        exec_cmd("git fetch --all", cwd=location, timeout=timeout)
     log.info("Checking out repository to specific branch: %s", branch)
     if force_checkout:
         exec_cmd(f"git checkout --force {branch}", cwd=location)
@@ -4497,7 +4675,9 @@ def read_file_as_str(filepath):
     return content
 
 
-def replace_content_in_file(file, old, new, match_and_replace_line=False):
+def replace_content_in_file(
+    file, old, new, match_and_replace_line=False, fail_if_not_found=False
+):
     """
     Replaces contents in file, if old value is not found, it adds
     new value to the file
@@ -4511,6 +4691,14 @@ def replace_content_in_file(file, old, new, match_and_replace_line=False):
             with `new` content.
             Otherwise it will replace only `old` string with `new` string but
             the rest of the line will be intact. This is the default option.
+        fail_if_not_found (bool): If True, raise NotFoundError when `old`
+            pattern is not found in the file, instead of silently adding
+            `new` as the first line of the file. Defaults to False, which
+            preserves the original behavior.
+
+    Raises:
+        NotFoundError: if `fail_if_not_found` is True and `old` pattern is
+            not found in the file
 
     """
     # Read the file
@@ -4527,8 +4715,12 @@ def replace_content_in_file(file, old, new, match_and_replace_line=False):
             line.replace(old, new) if old in line else line for line in file_data
         ]
     updated_data = [line for line in file_data if new in line]
-    # In case the old pattern wasn't found it will be added as first line
     if not updated_data:
+        if fail_if_not_found:
+            raise NotFoundError(
+                f"Pattern '{old}' not found in file '{file}', nothing was replaced"
+            )
+        # In case the old pattern wasn't found it will be added as first line
         file_data.insert(0, new)
     file_data = [f"{line}\n" for line in file_data]
     # Write the file out again
@@ -6078,13 +6270,47 @@ def clone_notify():
 
 def add_chrony_to_ocp_deployment():
     """
-    Create and Add necessary chrony resources
+    Create and Add necessary chrony resources with dynamic NTP server configuration.
+
+    The NTP server is read from ENV_DATA['ntp_server'], with 'clock.redhat.com'
+    as the default. For disconnected deployments, ENV_DATA['disconnected_ntp_server']
+    takes precedence if defined.
+
+    This ensures the NTP server is set correctly from deployment start via MachineConfig,
+    avoiding conflicts with Machine Config Operator (MCO) that would occur if the file
+    is edited directly on nodes later.
 
     """
+    # Get NTP server from config, fallback to default
+    ntp_server = config.ENV_DATA.get("ntp_server", "clock.redhat.com")
+
+    # Handle disconnected mode
+    if config.ENV_DATA.get("disconnected_installation"):
+        ntp_server = config.ENV_DATA.get("disconnected_ntp_server", ntp_server)
+
+    log.info(f"Configuring chrony with NTP server: {ntp_server}")
+
+    # Generate chrony.conf content dynamically
+    chrony_conf_content = (
+        f"server {ntp_server} iburst\n\n"
+        "driftfile /var/lib/chrony/drift\n\n"
+        "makestep 1.0 3\n\n"
+        "rtcsync\n"
+    )
+
+    # Encode to base64 for data URL
+    chrony_conf_base64 = base64.b64encode(chrony_conf_content.encode()).decode()
+
     for role in ["master", "worker"]:
-        log.info(f"Creating and Adding Chrony file for {role}")
+        log.info(f"Creating Chrony MachineConfig for {role}")
         with open(constants.CHRONY_TEMPLATE) as file_stream:
             chrony_template_obj = yaml.safe_load(file_stream)
+
+        # Update the base64 content with dynamic NTP server
+        chrony_template_obj["spec"]["config"]["storage"]["files"][0]["contents"][
+            "source"
+        ] = f"data:text/plain;charset=utf-8;base64,{chrony_conf_base64}"
+
         chrony_template_obj["metadata"]["labels"][
             "machineconfiguration.openshift.io/role"
         ] = role
@@ -7543,7 +7769,7 @@ def apply_oadp_workaround(namespace):
         oadp_wa_yaml = tempfile.NamedTemporaryFile(
             mode="w+", prefix="oadp_wa", delete=False
         )
-        templating.dump_data_to_temp_yaml(oadp_csv_dict, oadp_wa_yaml.name)
+        templating.dump_data_to_temp_yaml(oadp_csv_dict, oadp_wa_yaml.name, log=False)
         run_cmd(f"oc apply -f {oadp_wa_yaml.name}")
     except IndexError:
         log.error(f"OADP not found in given Namespace {namespace}")
@@ -7568,6 +7794,13 @@ def create_kubeconfig(kubeconfig_path):
         if ":6443" not in ocp_api_url:
             ocp_api_url = ocp_api_url.rstrip("/") + ":6443"
 
+        kubeconfig_dir = os.path.dirname(kubeconfig_path)
+        os.makedirs(kubeconfig_dir, exist_ok=True)
+
+        # `oc login` creates a token-based kubeconfig directly at
+        # kubeconfig_path. This token expires after 24h, but it's a known
+        # working fallback in case the permanent kubeconfig creation below
+        # fails.
         cmd = (
             f"oc login --username {config.RUN['username']} "
             f"--password {config.RUN['kubeadmin_password']} "
@@ -7575,14 +7808,49 @@ def create_kubeconfig(kubeconfig_path):
             f"--kubeconfig {kubeconfig_path} "
             "--insecure-skip-tls-verify=true"
         )
-        result = exec_cmd(cmd, secrets=(config.RUN["kubeadmin_password"],))
+        secrets = (config.RUN["kubeadmin_password"],)
+        # ignore_error is required here, otherwise exec_cmd raises CommandFailed
+        # on its own and the more descriptive AuthError below is never raised
+        result = exec_cmd(cmd, secrets=secrets, ignore_error=True)
+        if result.returncode:
+            log.warning(f"executed command: {mask_secrets(cmd, secrets)}")
+            log.warning(f"returncode: {result.returncode}")
+            log.warning(f"stdout: {mask_secrets(result.stdout.decode(), secrets)}")
+            log.warning(f"stderr: {mask_secrets(result.stderr.decode(), secrets)}")
+            raise AuthError(f"Failed to login to OCP cluster at {ocp_api_url}")
+        log.info(f"Kubeconfig file was created: {kubeconfig_path}.")
+
+        # Try to upgrade the token-based kubeconfig to a permanent
+        # (certificate-based) one that never expires. `oc config
+        # new-admin-kubeconfig` doesn't actually honor its own --kubeconfig
+        # flag, only the KUBECONFIG env var, and exec_cmd always overwrites
+        # KUBECONFIG from the global config.RUN["kubeconfig"], which in a
+        # multicluster run may not be the cluster this function was called
+        # for. Prefix KUBECONFIG inline in the shell command instead, which
+        # overrides the inherited env var for this one invocation only.
+        # Capture the output in Python instead of shell-redirecting it
+        # (`> {kubeconfig_path}`) directly to kubeconfig_path: the shell
+        # truncates the redirection target before `oc` starts, and since
+        # KUBECONFIG also points at kubeconfig_path, `oc` would read an
+        # already-emptied file and silently fall back to the in-cluster
+        # service account instead of the intended cluster.
+        cmd = f"KUBECONFIG={kubeconfig_path} oc config new-admin-kubeconfig"
+        result = exec_cmd(cmd, shell=True, ignore_error=True)
         if result.returncode:
             log.warning(f"executed command: {cmd}")
             log.warning(f"returncode: {result.returncode}")
-            log.warning(f"stdout: {result.stdout}")
-            log.warning(f"stderr: {result.stderr}")
+            log.warning(f"stdout: {result.stdout.decode()}")
+            log.warning(f"stderr: {result.stderr.decode()}")
+            log.warning(
+                "Failed to create permanent kubeconfig via 'oc config "
+                "new-admin-kubeconfig', falling back to the token-based "
+                f"kubeconfig created by 'oc login' at {kubeconfig_path}."
+            )
         else:
-            log.warning(f"Kubeconfig file were created: {kubeconfig_path}.")
+            with open(kubeconfig_path, "wb") as fd:
+                fd.write(result.stdout)
+            log.info(f"Permanent kubeconfig file was created: {kubeconfig_path}.")
+        update_kubeconfig_with_proxy_url_for_client(kubeconfig_path)
 
         kubeadmin_password_file = os.path.join(
             config.ENV_DATA["cluster_path"], config.RUN["password_location"]

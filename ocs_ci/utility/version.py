@@ -76,6 +76,7 @@ VERSION_4_21 = get_semantic_version("4.21", True)
 VERSION_4_22 = get_semantic_version("4.22", True)
 VERSION_4_23 = get_semantic_version("4.23", True)
 VERSION_5_0 = get_semantic_version("5.0", True)
+VERSION_5_1 = get_semantic_version("5.1", True)
 
 # Fusion version constants
 VERSION_2_11 = get_semantic_version("2.11", True)
@@ -94,6 +95,28 @@ def get_semantic_ocs_version_from_config(cluster_config=None):
     if not cluster_config:
         cluster_config = config
     return get_semantic_version(cluster_config.ENV_DATA["ocs_version"], True)
+
+
+def get_odf_image_namespace(ocs_version=None):
+    """
+    Returning the container image namespace used by ODF builds.
+
+    ODF images are published under a namespace derived from the ODF major
+    version - ODF 4.y.z builds use odf4 (e.g.
+    registry.redhat.io/odf4/odf-cli-rhel9 and
+    quay.io/rhceph-dev/odf4-odf-cli-rhel9), ODF 5.y.z builds use odf5.
+
+    Args:
+        ocs_version (semantic_version.base.Version): ODF version to get the
+            namespace for. If not provided, the version from config is used.
+
+    Returns:
+        str: ODF container image namespace (e.g. "odf4" or "odf5")
+
+    """
+    if not ocs_version:
+        ocs_version = get_semantic_ocs_version_from_config()
+    return f"odf{ocs_version.major}"
 
 
 def get_semantic_ocp_version_from_config():
@@ -251,23 +274,26 @@ def get_ocs_version_from_csv(only_major_minor=False, ignore_pre_release=False):
     # Import ocp here to avoid circular dependency issue
     from ocs_ci.ocs import ocp
 
-    initial_index = config.cluster_ctx.MULTICLUSTER["multicluster_index"]
-    if config.ENV_DATA.get("cluster_type").lower() == constants.HCI_CLIENT:
-        context_to_switch = config.get_provider_index()
-        config.switch_ctx(context_to_switch)
-    csvs = ocp.OCP(
-        namespace=config.ENV_DATA["cluster_namespace"], kind="", resource_name="csv"
-    )
-    if get_semantic_ocs_version_from_config() >= VERSION_4_9:
-        operator_name = defaults.ODF_OPERATOR_NAME
-    else:
-        operator_name = defaults.OCS_OPERATOR_NAME
-    for item in csvs.get()["items"]:
-        if item["metadata"]["name"].startswith(operator_name):
+    is_hci_client = config.ENV_DATA.get("cluster_type").lower() == constants.HCI_CLIENT
+    if is_hci_client:
+        initial_index = config.cluster_ctx.MULTICLUSTER["multicluster_index"]
+        config.switch_ctx(config.get_provider_index())
+    try:
+        csvs = ocp.OCP(
+            namespace=config.ENV_DATA["cluster_namespace"], kind="", resource_name="csv"
+        )
+        if get_semantic_ocs_version_from_config() >= VERSION_4_9:
+            operator_name = defaults.ODF_OPERATOR_NAME
+        else:
+            operator_name = defaults.OCS_OPERATOR_NAME
+        for item in csvs.get()["items"]:
+            if item["metadata"]["name"].startswith(operator_name):
+                return get_semantic_version(
+                    item["spec"]["version"], only_major_minor, ignore_pre_release
+                )
+    finally:
+        if is_hci_client:
             config.switch_ctx(initial_index)
-            return get_semantic_version(
-                item["spec"]["version"], only_major_minor, ignore_pre_release
-            )
 
 
 def compare_versions(expression):
