@@ -185,16 +185,17 @@ def approve_ocs_client_operator_upgrade(
             f"Subscription uses Automatic approval — deleting catalog source pod "
             f"'{catalog_source_name}' in '{catalog_source_namespace}' to force OLM reinit"
         )
-        catalog_pods = OCP(
+        catalog_pod_kwargs = dict(
             kind="Pod",
             namespace=catalog_source_namespace,
             selector=f"olm.catalogSource={catalog_source_name}",
         )
+        if cluster_kubeconfig:
+            catalog_pod_kwargs["cluster_kubeconfig"] = cluster_kubeconfig
+        catalog_pods = OCP(**catalog_pod_kwargs)
         for pod in catalog_pods.get().get("items", []):
             pod_name = pod["metadata"]["name"]
-            OCP(kind="Pod", namespace=catalog_source_namespace).delete(
-                resource_name=pod_name, wait=False
-            )
+            catalog_pods.delete(resource_name=pod_name, wait=False)
             log.info(f"Deleted catalog source pod '{pod_name}'")
 
     log.info(f"Waiting for ocs-client-operator to reach Succeeded in '{new_channel}'")
@@ -202,11 +203,7 @@ def approve_ocs_client_operator_upgrade(
     for sub_data in TimeoutSampler(
         timeout=csv_timeout,
         sleep=20,
-        func=lambda: OCP(
-            resource_name=constants.OCS_CLIENT_OPERATOR,
-            kind="subscription.operators.coreos.com",
-            namespace=namespace,
-        ).data,
+        func=lambda: OCP(**kwargs).data,
     ):
         installed_csv = sub_data.get("status", {}).get("installedCSV", "")
         state = sub_data.get("status", {}).get("state", "")
