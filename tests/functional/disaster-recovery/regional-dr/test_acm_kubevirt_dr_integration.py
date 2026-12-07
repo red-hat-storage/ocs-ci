@@ -23,7 +23,6 @@ from ocs_ci.helpers.dr_helpers import (
 )
 from ocs_ci.ocs import constants, ocp
 from ocs_ci.ocs.acm.acm import AcmAddClusters, login_to_acm
-from ocs_ci.ocs.ui.base_ui import close_browser
 from ocs_ci.helpers.dr_helpers_ui import (
     check_or_assign_drpolicy_for_discovered_vms_via_ui,
     navigate_using_fleet_virtualization,
@@ -370,10 +369,6 @@ class TestACMKubevirtDRIntergration:
 
         logger.test_step("Verify VM status via ACM UI after failover")
         logger.info("Refreshing browser session before UI verification")
-        try:
-            close_browser()
-        except Exception:
-            logger.warning("Browser already closed or crashed, proceeding")
         config.switch_acm_ctx()
         login_to_acm()
         acm_obj = AcmAddClusters()
@@ -443,10 +438,6 @@ class TestACMKubevirtDRIntergration:
 
         logger.test_step("Verify VM status via ACM UI after relocate")
         logger.info("Refreshing browser session before UI verification")
-        try:
-            close_browser()
-        except Exception:
-            logger.warning("Browser already closed or crashed, proceeding")
         config.switch_acm_ctx()
         login_to_acm()
         acm_obj = AcmAddClusters()
@@ -562,14 +553,10 @@ class TestACMKubevirtDRIntergration:
             )
             logger.info("Standalone VM DR protection removed and DRPC deleted")
 
-        try:
-            close_browser()
-        except Exception:
-            logger.warning("Browser already closed or crashed, proceeding")
-
     @pytest.mark.polarion_id("OCS-8045")
     def test_acm_kubevirt_mixed_protection_types(
         self,
+        request,
         setup_acm_ui,
         discovered_apps_dr_workload_cnv,
         nodes_multicluster,
@@ -682,6 +669,16 @@ class TestACMKubevirtDRIntergration:
         )
         dump_data_to_temp_yaml(dr_policy_data, dr_policy_yaml.name)
         exec_cmd(f"oc create -f {dr_policy_yaml.name}")
+
+        def _cleanup_dr_policy_6m():
+            try:
+                dr_helpers.delete_drpolicy(dr_policy_6m_name)
+            except Exception as ex:
+                logger.warning(
+                    f"Failed to delete DRPolicy {dr_policy_6m_name} in finalizer: {ex}"
+                )
+
+        request.addfinalizer(_cleanup_dr_policy_6m)
         drpolicy_ocp = ocp.OCP(
             kind=constants.DRPOLICY,
             resource_name=dr_policy_6m_name,
@@ -707,6 +704,8 @@ class TestACMKubevirtDRIntergration:
         # VM 1: Standalone (creates new DRPC)
         logger.test_step("DR protect VM 1 with Standalone protection")
         protection_name_1 = f"{workload_namespace}-s1"
+        # Set early so teardown can find the custom DRPC even if enrollment fails later.
+        all_cnv_workloads[0].discovered_apps_placement_name = protection_name_1
         assert check_or_assign_drpolicy_for_discovered_vms_via_ui(
             acm_obj,
             vms=[all_cnv_workloads[0]],
@@ -783,6 +782,8 @@ class TestACMKubevirtDRIntergration:
             "DR protect VM 2 with Standalone protection " f"using {dr_policy_6m_name}"
         )
         protection_name_2 = f"{workload_namespace}-s2"
+        # Set early so teardown can find the custom DRPC even if enrollment fails later.
+        all_cnv_workloads[1].discovered_apps_placement_name = protection_name_2
         resource_name_2 = f"{protection_name_2}-drpc"
         for attempt in range(3):
             try:
@@ -820,15 +821,6 @@ class TestACMKubevirtDRIntergration:
             [_pvc_name(all_cnv_workloads[1].vm_name)],
         )
         config.switch_acm_ctx()
-
-        # Override discovered_apps_placement_name on the Standalone workload objects
-        # so delete_workload can find the custom UI-created DRPCs at teardown.
-        # delete_workload tries {name} and {name}-drpc — by setting the base name
-        # to protection_name_X (without -drpc), it resolves to resource_name_X.
-        # VM 3 and VM 4 use shared_drpc_protection=True so delete_workload skips
-        # DRPC deletion for them entirely.
-        all_cnv_workloads[0].discovered_apps_placement_name = protection_name_1
-        all_cnv_workloads[1].discovered_apps_placement_name = protection_name_2
 
         # Wait for VM 2's DRPC to be present before enrolling VM 4 as Shared.
         logger.info(

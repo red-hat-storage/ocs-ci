@@ -1904,68 +1904,62 @@ def remove_drprotection_for_discovered_vm_via_ui(
                 log.warning(f"Failed to send Escape key: {esc_err}")
 
     vm_locator = format_locator(acm_loc["cnv-vm-name"], vm.vm_name)
-    vm_already_visible = acm_obj.check_element_presence(
-        (vm_locator[1], vm_locator[0]), timeout=10
+    # Always navigate through the cluster tree for removal — a VM name may be
+    # visible from a different cluster, so the name-only shortcut is unsafe here.
+    log.info("Look for 'All Clusters'")
+    all_clusters = acm_obj.wait_until_expected_text_is_found(
+        acm_loc["all-clusters"], expected_text="All clusters"
     )
-    if vm_already_visible:
-        log.info(
-            f"VM {vm.vm_name} already visible on the page, " "skipping tree navigation"
+    assert all_clusters, "'All Clusters' not found on the VMs page"
+
+    ns_locator = format_locator(acm_loc["cnv-workload-namespace"], namespace)
+    ns_already_visible = acm_obj.check_element_presence(
+        (ns_locator[1], ns_locator[0]), timeout=10
+    )
+    if not ns_already_visible:
+        log.info(f"Select cluster '{managed_cluster_name}'")
+        acm_obj.do_click(
+            format_locator(acm_loc["managed-cluster-name"], managed_cluster_name)
         )
     else:
-        log.info("Look for 'All Clusters'")
-        all_clusters = acm_obj.wait_until_expected_text_is_found(
-            acm_loc["all-clusters"], expected_text="All clusters"
+        log.info("Namespace already visible, skipping managed cluster click")
+    log.info(f"Select namespace '{namespace}'")
+    acm_obj.do_click(
+        format_locator(acm_loc["cnv-workload-namespace"], namespace),
+        enable_screenshot=True,
+    )
+    # Guard: the namespace sidebar button occasionally triggers a navigation to
+    # the ACM Search page instead of filtering the Fleet Virtualization VM list.
+    # Detect this by checking the perspective switcher text or the Fleet
+    # Virtualization nav and re-navigate if we've been taken to the wrong page.
+    still_in_fleet_virt = False
+    switcher_found = False
+    try:
+        switcher_el = acm_obj.driver.find_element(
+            By.XPATH,
+            "//button[@data-test-id='perspective-switcher-toggle']"
+            " | //*[contains(@class, 'perspective-switcher')]//button",
         )
-        assert all_clusters, "'All Clusters' not found on the VMs page"
-
-        ns_locator = format_locator(acm_loc["cnv-workload-namespace"], namespace)
-        ns_already_visible = acm_obj.check_element_presence(
-            (ns_locator[1], ns_locator[0]), timeout=10
+        switcher_found = True
+        switcher_text = switcher_el.text.strip().lower()
+        if (
+            "fleet virtualization" in switcher_text
+            or "fleet management" in switcher_text
+        ):
+            still_in_fleet_virt = True
+    except NoSuchElementException:
+        pass
+    if not switcher_found and not still_in_fleet_virt:
+        still_in_fleet_virt = acm_obj.check_element_presence(
+            acm_loc["fleet-virt-nav"],
+            timeout=5,
         )
-        if not ns_already_visible:
-            log.info(f"Select cluster '{managed_cluster_name}'")
-            acm_obj.do_click(
-                format_locator(acm_loc["managed-cluster-name"], managed_cluster_name)
-            )
-        else:
-            log.info("Namespace already visible, skipping managed cluster click")
-        log.info(f"Select namespace '{namespace}'")
-        acm_obj.do_click(
-            format_locator(acm_loc["cnv-workload-namespace"], namespace),
-            enable_screenshot=True,
+    if not still_in_fleet_virt:
+        log.warning(
+            "Namespace button click navigated away from Fleet "
+            "Virtualization page. Re-navigating."
         )
-        # Guard: the namespace sidebar button occasionally triggers a navigation to
-        # the ACM Search page instead of filtering the Fleet Virtualization VM list.
-        # Detect this by checking the perspective switcher text or the Fleet
-        # Virtualization nav and re-navigate if we've been taken to the wrong page.
-        still_in_fleet_virt = False
-        switcher_found = False
-        try:
-            switcher_el = acm_obj.driver.find_element(
-                By.XPATH,
-                "//button[@data-test-id='perspective-switcher-toggle']"
-                " | //*[contains(@class, 'perspective-switcher')]//button",
-            )
-            switcher_found = True
-            switcher_text = switcher_el.text.strip().lower()
-            if (
-                "fleet virtualization" in switcher_text
-                or "fleet management" in switcher_text
-            ):
-                still_in_fleet_virt = True
-        except NoSuchElementException:
-            pass
-        if not switcher_found and not still_in_fleet_virt:
-            still_in_fleet_virt = acm_obj.check_element_presence(
-                acm_loc["fleet-virt-nav"],
-                timeout=5,
-            )
-        if not still_in_fleet_virt:
-            log.warning(
-                "Namespace button click navigated away from Fleet "
-                "Virtualization page. Re-navigating."
-            )
-            navigate_using_fleet_virtualization(acm_obj)
+        navigate_using_fleet_virtualization(acm_obj)
     log.info(f"Click on VM '{vm.vm_name}'")
     acm_obj.do_click(
         vm_locator,
@@ -2066,14 +2060,21 @@ def navigate_using_fleet_virtualization(acm_obj):
             "skipping perspective switch"
         )
     else:
-        acm_obj.do_click(acm_loc["switch-perspective"])
-        # Wait for the dropdown to render before the next do_click call.
-        # Without this sleep, do_click(fleet-virtual) finds no matching
-        # element and calls page_has_loaded() internally, which scrolls the
-        # page and causes Chrome to close the dropdown immediately.
-        time.sleep(2)
-        acm_obj.do_click(acm_loc["fleet-virtual"])
-        acm_obj.page_has_loaded(retries=10, sleep_time=5)
+        switch_perspective_loc = acm_loc.get("switch-perspective")
+        if switch_perspective_loc:
+            acm_obj.do_click(switch_perspective_loc)
+            # Wait for the dropdown to render before the next do_click call.
+            # Without this sleep, do_click(fleet-virtual) finds no matching
+            # element and calls page_has_loaded() internally, which scrolls the
+            # page and causes Chrome to close the dropdown immediately.
+            time.sleep(2)
+            acm_obj.do_click(acm_loc["fleet-virtual"])
+            acm_obj.page_has_loaded(retries=10, sleep_time=5)
+        else:
+            log.info(
+                "switch-perspective locator not in OCP version dict "
+                "(OCP < 4.20); relying on URL navigation to Fleet Virtualization"
+            )
     if compare_versions(f"{acm_version_str} >= 2.16"):
         if acm_obj.check_element_presence(
             (
@@ -2099,13 +2100,14 @@ def navigate_using_fleet_virtualization(acm_obj):
                     log.warning(f"Failed to send Escape key: {esc_err}")
             acm_obj.page_has_loaded(retries=10, sleep_time=5)
     log.info("From side nav bar, navigate to VirtualMachines page")
+    nav_bar_vms_loc = acm_loc.get("nav-bar-vms-page")
     nav_clicked = False
-    if acm_obj.check_element_presence(
-        (acm_loc["nav-bar-vms-page"][1], acm_loc["nav-bar-vms-page"][0]),
+    if nav_bar_vms_loc and acm_obj.check_element_presence(
+        (nav_bar_vms_loc[1], nav_bar_vms_loc[0]),
         timeout=30,
     ):
         try:
-            acm_obj.do_click(acm_loc["nav-bar-vms-page"])
+            acm_obj.do_click(nav_bar_vms_loc)
             nav_clicked = True
         except SeleniumTimeoutException:
             log.warning(

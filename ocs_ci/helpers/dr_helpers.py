@@ -1746,11 +1746,8 @@ def delete_drpolicy(drpolicy_name):
     """
     config.switch_acm_ctx()
     drpolicy_obj = ocp.OCP(kind=constants.DRPOLICY)
-    try:
-        drpolicy_obj.delete(resource_name=drpolicy_name)
-        logger.info(f"DRPolicy {drpolicy_name} deleted")
-    except Exception as ex:
-        logger.warning(f"Failed to delete DRPolicy {drpolicy_name}: {ex}")
+    drpolicy_obj.delete(resource_name=drpolicy_name)
+    logger.info(f"DRPolicy {drpolicy_name} deleted")
 
 
 @retry(UnexpectedBehaviour, tries=10, delay=30, backoff=2, max_delay=120)
