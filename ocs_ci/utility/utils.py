@@ -878,6 +878,11 @@ def exec_cmd(
     finally:
         if threading_lock and cmd[0] == "oc":
             threading_lock.release()
+        # Overwrite the local variable holding the raw command so that
+        # secrets are not exposed if a traceback with local variables is
+        # printed (e.g. pytest --showlocals) after an exception below or
+        # one raised by subprocess.run itself (e.g. TimeoutExpired).
+        cmd = mask_secrets(cmd, secrets)
     masked_stdout = mask_secrets(completed_process.stdout.decode(), secrets)
     log_stdout = filter_verbose_yaml(masked_stdout)
     truncated_stdout = truncate_long_lines(log_stdout)
@@ -888,6 +893,11 @@ def exec_cmd(
         log.debug("Command stdout is empty")
 
     masked_stderr = mask_secrets(completed_process.stderr.decode(), secrets)
+    # Overwrite the raw secrets now that every use of them is done, so they
+    # can't be exposed via a local-variable traceback dump. Keep the list
+    # shape (same length) rather than None, so it's still clear how many
+    # secrets were passed in.
+    secrets = ["*****" for _ in secrets] if secrets else secrets
     if len(completed_process.stderr) > 0:
         if not silent:
             truncated_stderr = truncate_large_base64(masked_stderr)

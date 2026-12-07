@@ -78,6 +78,33 @@ def test_run_cmd_simple_positive_with_secrets(caplog):
         assert secret not in caplog.text
 
 
+def test_exec_cmd_scrubs_secrets_from_locals_on_failure():
+    """
+    Check that exec_cmd does not leave raw secrets in its ``cmd`` and
+    ``secrets`` local variables once it is done with them, so a
+    local-variable traceback dump (e.g. pytest --showlocals) cannot expose
+    the secret value when the command fails.
+    """
+    secret = "topsecretvalue123"
+    cmd = f"ls /no/such/path-{secret}"
+    with pytest.raises(CommandFailed) as exc_info:
+        utils.exec_cmd(cmd, secrets=[secret])
+
+    exec_cmd_frame = None
+    tb = exc_info.value.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "exec_cmd":
+            exec_cmd_frame = tb.tb_frame
+        tb = tb.tb_next
+    assert exec_cmd_frame is not None, "exec_cmd frame not found in traceback"
+
+    frame_locals = exec_cmd_frame.f_locals
+    assert secret not in repr(frame_locals.get("cmd"))
+    assert secret not in repr(frame_locals.get("secrets"))
+    # the number of secrets should still be visible, just masked
+    assert frame_locals.get("secrets") == ["*****"]
+
+
 def test_run_cmd_simple_negative(caplog):
     """
     Check simple negative use case for run_cmd, including logging.
