@@ -19,7 +19,7 @@ from ocs_ci.ocs.acm.acm import (
     get_clusters_env,
     copy_kubeconfig,
 )
-from ocs_ci.ocs import constants
+from ocs_ci.ocs import constants, ocp
 from ocs_ci.ocs.node import get_node_objs, wait_for_nodes_status
 from ocs_ci.helpers.dr_helpers import (
     failover,
@@ -28,6 +28,7 @@ from ocs_ci.helpers.dr_helpers import (
     get_current_secondary_cluster_name,
     get_passive_acm_index,
     wait_for_all_resources_creation,
+    verify_drcluster_validated_on_hub,
     verify_drpolicy_cli,
     verify_restore_is_completed,
     wait_for_all_resources_deletion,
@@ -40,9 +41,13 @@ from ocs_ci.helpers.dr_helpers import (
 from ocs_ci.ocs.exceptions import UnexpectedBehaviour
 from ocs_ci.ocs.resources.drpc import DRPC
 from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
-from ocs_ci.ocs.utils import get_active_acm_index, get_primary_cluster_config
+from ocs_ci.ocs.utils import (
+    get_active_acm_index,
+    get_non_acm_cluster_config,
+    get_primary_cluster_config,
+)
 
-from ocs_ci.utility import templating
+from ocs_ci.utility import templating, version
 from ocs_ci.utility.utils import TimeoutSampler, run_cmd
 
 logger = logging.getLogger(__name__)
@@ -160,6 +165,151 @@ class TestSiteFailureRecoveryAndFailover:
         logger.info("Verify if backup restore is successful or not")
         verify_restore_is_completed()
 
+        config.switch_ctx(get_passive_acm_index())
+        ocs_ver = version.get_semantic_ocs_version_from_config()
+
+        # On OCS >= 4.19: verify DRCluster statuses reflect the site-failure state.
+        # The secondary (surviving) DRCluster should reach Validated=True; the
+        # primary (down) DRCluster should report Validated=False with reason
+        # s3BucketNotFound because ramen cannot reach its S3 bucket.
+        if ocs_ver >= version.VERSION_4_19:
+            logger.info(
+                "OCS >= 4.19: verifying DRCluster statuses on passive hub post restore"
+            )
+            logger.info(
+                f"Verifying secondary DRCluster '{secondary_cluster_name}' "
+                "is in 'Validated' status"
+            )
+            for _ in TimeoutSampler(
+                timeout=600,
+                sleep=15,
+                func=verify_drcluster_validated_on_hub,
+                drcluster_name=secondary_cluster_name,
+                switch_ctx=get_passive_acm_index(),
+            ):
+                break
+
+            logger.info(
+                f"Verifying primary DRCluster '{primary_cluster_name}' has "
+                "Validated=False with s3BucketNotFound reason"
+            )
+            primary_drcluster_ocp = ocp.OCP(
+                kind=constants.DRCLUSTER,
+                resource_name=primary_cluster_name,
+            )
+            for dc_data in TimeoutSampler(
+                timeout=600,
+                sleep=15,
+                func=primary_drcluster_ocp.get,
+            ):
+                conditions = (dc_data.get("status") or {}).get("conditions") or []
+                validated_cond = next(
+                    (
+                        c
+                        for c in conditions
+                        if c.get("type") == "Validated"
+                        and c.get("status") == "False"
+                        and c.get("reason") == "s3BucketNotFound"
+                    ),
+                    None,
+                )
+                if validated_cond:
+                    logger.info(
+                        f"Primary DRCluster '{primary_cluster_name}' has expected "
+                        f"Validated=False/s3BucketNotFound condition: "
+                        f"{validated_cond.get('message', '')}"
+                    )
+                    break
+                logger.debug(
+                    f"Primary DRCluster '{primary_cluster_name}' conditions: "
+                    f"{conditions}, waiting for s3BucketNotFound..."
+                )
+
+        # Verify MirrorPeer status on the passive hub post restore.
+        # On OCS < 4.19 the tokenexchange ManagedClusterAddon is still functional
+        # even with the primary cluster down, so MirrorPeer should reach 'Ready'.
+        # From OCS 4.19 the addon requires both managed clusters to be reachable;
+        # with the primary cluster down MirrorPeer is expected to remain stuck in
+        # 'Configuring' with a 'ManagedClusterAddon configuration failed' message —
+        # this is correct behaviour, not a regression.
+        logger.info("Verifying MirrorPeer status on passive hub post restore")
+        config.switch_ctx(get_passive_acm_index())
+        mirror_peers = (
+            ocp.OCP(kind="MirrorPeer").get(all_namespaces=True).get("items", [])
+        )
+        assert (
+            mirror_peers
+        ), "No MirrorPeer resources found on the passive hub after restore"
+        for mp in mirror_peers:
+            mp_name = mp["metadata"]["name"]
+            mp_ocp = ocp.OCP(
+                kind="MirrorPeer",
+                resource_name=mp_name,
+                namespace=constants.DR_DEFAULT_NAMESPACE,
+            )
+            if ocs_ver >= version.VERSION_4_19:
+                logger.info(
+                    f"OCS >= 4.19: MirrorPeer '{mp_name}' should be stuck in "
+                    "'Configuring' with tokenexchange addon failure"
+                )
+                for mp_data in TimeoutSampler(
+                    timeout=600,
+                    sleep=15,
+                    func=mp_ocp.get,
+                ):
+                    mp_phase = mp_data.get("status", {}).get("phase", "")
+                    mp_message = mp_data.get("status", {}).get("message", "")
+                    if (
+                        mp_phase == "Configuring"
+                        and "ManagedClusterAddon configuration failed" in mp_message
+                    ):
+                        logger.info(
+                            f"MirrorPeer '{mp_name}' is in expected 'Configuring' phase "
+                            f"with failure message: {mp_message}"
+                        )
+                        break
+                    logger.debug(
+                        f"MirrorPeer '{mp_name}' phase='{mp_phase}' message='{mp_message}', "
+                        "waiting for expected Configuring state"
+                    )
+            else:
+                logger.info(
+                    f"OCS < 4.19: MirrorPeer '{mp_name}' should reach 'Ready' phase"
+                )
+                mp_ocp._has_phase = True
+                mp_ocp.wait_for_phase(phase="Ready", timeout=600)
+                logger.info(f"MirrorPeer '{mp_name}' reached 'Ready' phase as expected")
+
+        # Verify that MCO-managed peer secrets are synced to the passive hub.
+        # Each managed cluster has a namespace named after it on the hub where
+        # MCO places secrets of type 'multicluster.odf.openshift.io/secret-type'.
+        # After restore, both secrets (one per managed cluster) must already be
+        # present — their absence would mean ramen cannot reach the S3 store.
+        logger.info(
+            "Verifying MCO-managed peer secrets are synced to managedcluster "
+            "namespaces on the passive hub"
+        )
+        config.switch_ctx(get_passive_acm_index())
+        _PEER_SECRET_TYPE = "multicluster.odf.openshift.io/secret-type"
+        for cluster_config in get_non_acm_cluster_config():
+            cluster_name = cluster_config.ENV_DATA["cluster_name"]
+            secret_ocp_hub = ocp.OCP(
+                kind=constants.SECRET,
+                namespace=cluster_name,
+            )
+            all_secrets = secret_ocp_hub.get().get("items", [])
+            peer_secrets = [
+                s for s in all_secrets if s.get("type") == _PEER_SECRET_TYPE
+            ]
+            assert peer_secrets, (
+                f"No MCO-managed peer secret of type {_PEER_SECRET_TYPE!r} found "
+                f"in namespace {cluster_name!r} on the passive hub after restore"
+            )
+            logger.info(
+                f"Found {len(peer_secrets)} MCO-managed peer secret(s) in namespace "
+                f"'{cluster_name}' on the passive hub"
+            )
+
         # Validate the surviving managed cluster is successfully imported on the new hub
         for sample in TimeoutSampler(
             timeout=1800,
@@ -230,6 +380,42 @@ class TestSiteFailureRecoveryAndFailover:
                 wl.workload_pod_count,
                 wl.workload_namespace,
             )
+
+        # Verify lastGroupSyncTime is populated on the passive hub after failover.
+        # With the primary cluster down, ramen must retrieve lastGroupSyncTime from
+        # the S3 store of the surviving secondary cluster instead of the primary's VRG.
+        # A non-null value confirms the S3-based recovery path is working; a null value
+        # would indicate the information was lost due to the cluster's unavailability.
+        logger.info(
+            "Verifying lastGroupSyncTime is fetched from S3 store of "
+            "surviving cluster (not from primary VRG) after failover"
+        )
+        config.switch_ctx(get_passive_acm_index())
+        for wl in rdr_workload:
+            drpc_obj = DRPC(
+                namespace=wl.workload_namespace,
+                resource_name=(
+                    f"{wl.appset_placement_name}-drpc"
+                    if wl.workload_type != constants.SUBSCRIPTION
+                    else None
+                ),
+                switch_ctx=get_passive_acm_index(),
+            )
+            for last_sync_time in TimeoutSampler(
+                timeout=600,
+                sleep=15,
+                func=drpc_obj.get_last_group_sync_time,
+            ):
+                if last_sync_time:
+                    logger.info(
+                        f"DRPC '{drpc_obj.resource_name}': lastGroupSyncTime is "
+                        f"populated from S3 store: {last_sync_time}"
+                    )
+                    break
+                logger.debug(
+                    f"DRPC '{drpc_obj.resource_name}': lastGroupSyncTime is not yet "
+                    "set, waiting..."
+                )
 
         config.switch_ctx(get_passive_acm_index())
         drpc_cmd = run_cmd("oc get drpc -o wide -A")
