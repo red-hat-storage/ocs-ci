@@ -5407,7 +5407,7 @@ def node_restart_teardown(request, nodes_multicluster, nodes):
             try:
                 nodes_multicluster[index].restart_nodes_by_stop_and_start_teardown()
             except CommandFailed:
-                nodes_multicluster[index].start_nodes(cluster_node_objs[index])
+                nodes_multicluster[index].start_nodes(nodes=cluster_node_objs[index])
                 ocp.wait_for_cluster_connectivity()
 
             # Restart the nodes if in NotReady state
