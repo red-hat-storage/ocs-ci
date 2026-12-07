@@ -1856,6 +1856,7 @@ def s3_put_object_lock_configuration(
 
     Example:
         s3_put_object_lock_configuration(mcg_obj, "my-bucket", mode="GOVERNANCE", days=30)
+
     """
     config = {"ObjectLockEnabled": "Enabled"}
 
@@ -1915,9 +1916,8 @@ def s3_put_object_retention(
         dict: PutObjectRetention response
 
     Example:
-        from datetime import datetime, timedelta
-        retain_date = datetime.utcnow() + timedelta(days=30)
         s3_put_object_retention(mcg_obj, "bucket", "key", "GOVERNANCE", retain_date)
+
     """
     client = s3_client if s3_client else s3_obj.s3_client
 
@@ -2108,12 +2108,11 @@ def create_multipart_with_retention(
         tuple: (complete_response, version_id, retention_response)
 
     Example:
-        from datetime import datetime, timedelta
-        retain_date = datetime.utcnow() + timedelta(days=30)
         response, version_id, retention = create_multipart_with_retention(
             mcg_obj, awscli_pod, "bucket", "key", "/tmp/file.bin",
             "GOVERNANCE", retain_date
         )
+
     """
     upload_id = create_multipart_upload(mcg_obj, bucketname, object_key)
     logger.info(f"Created multipart upload with ID: {upload_id}")

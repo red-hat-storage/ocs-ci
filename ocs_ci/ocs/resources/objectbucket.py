@@ -36,6 +36,17 @@ from time import sleep
 logger = logging.getLogger(__name__)
 
 
+class BucketNotEmptyDueToRetention(Exception):
+    """
+    Exception raised when a bucket cannot be deleted because it contains
+    objects with active COMPLIANCE retention or legal holds.
+    This is expected behavior for Object Lock buckets and should skip
+    the deletion verification step to avoid unnecessary timeout delays.
+    """
+
+    pass
+
+
 class OBC(object):
     """
     Wrapper class for Object Bucket Claim credentials
@@ -251,6 +262,12 @@ class ObjectBucket(ABC):
             self.internal_delete()
         except NotFoundError:
             logger.warning(f"{self.name} was not found, or already deleted.")
+        except BucketNotEmptyDueToRetention:
+            logger.info(
+                f"Skipping deletion verification for {self.name} - "
+                f"bucket has COMPLIANCE objects or legal holds that cannot be deleted"
+            )
+            verify = False
         except TimeoutError:
             logger.warning(f"{self.name} deletion timed out. Verifying deletion.")
             verify = True
@@ -554,44 +571,110 @@ class MCGS3Bucket(ObjectBucket):
                 paginator = self.s3client.get_paginator("list_object_versions")
                 page_iterator = paginator.paginate(Bucket=self.name)
 
-                for page in page_iterator:
-                    # Delete object versions from this page
-                    for obj_version in page.get("Versions", []):
-                        delete_kwargs = {
-                            "Bucket": self.name,
-                            "Key": obj_version["Key"],
-                            "VersionId": obj_version["VersionId"],
-                        }
-                        if has_object_lock:
-                            delete_kwargs["BypassGovernanceRetention"] = True
+                if has_object_lock:
+                    # For Object Lock buckets:
+                    # 1. Try to delete each version with BypassGovernanceRetention=True
+                    # 2. GOVERNANCE objects → deleted successfully
+                    # 3. COMPLIANCE/Legal Hold → fails, create delete marker instead
+                    failed_keys = (
+                        set()
+                    )  # Track keys that couldn't be deleted by version
 
-                        try:
-                            self.s3client.delete_object(**delete_kwargs)
-                        except botocore.exceptions.ClientError as e:
-                            logger.warning(
-                                f"Cannot delete {obj_version['Key']} (version {obj_version['VersionId']}): {e}. "
-                                f"Object may have COMPLIANCE retention or legal hold."
-                            )
+                    for page in page_iterator:
+                        for obj_version in page.get("Versions", []):
+                            version_id = obj_version["VersionId"]
+                            key = obj_version["Key"]
+                            try:
+                                # Attempt to delete with bypass (works for GOVERNANCE)
+                                self.s3client.delete_object(
+                                    Bucket=self.name,
+                                    Key=key,
+                                    VersionId=version_id,
+                                    BypassGovernanceRetention=True,
+                                )
+                                logger.debug(
+                                    f"Deleted GOVERNANCE object {key} (version {version_id})"
+                                )
+                            except botocore.exceptions.ClientError as e:
+                                error_code = e.response["Error"]["Code"]
+                                if error_code == "AccessDenied":
+                                    # COMPLIANCE retention or legal hold - cannot delete by version
+                                    logger.debug(
+                                        f"Cannot delete {key} (version {version_id}) - "
+                                        f"COMPLIANCE retention or legal hold. Will create delete marker."
+                                    )
+                                    failed_keys.add(key)
+                                else:
+                                    logger.warning(
+                                        f"Unexpected error deleting {key} (version {version_id}): {e}"
+                                    )
+                                    failed_keys.add(key)
 
-                    # Delete delete markers from this page
-                    for marker in page.get("DeleteMarkers", []):
-                        try:
-                            self.s3client.delete_object(
-                                Bucket=self.name,
-                                Key=marker["Key"],
-                                VersionId=marker["VersionId"],
-                            )
-                        except botocore.exceptions.ClientError as e:
-                            logger.warning(
-                                f"Cannot delete marker for {marker['Key']}: {e}"
-                            )
+                    # Create delete markers for COMPLIANCE objects
+                    if failed_keys:
+                        logger.info(
+                            f"Creating delete markers for {len(failed_keys)} COMPLIANCE/protected objects"
+                        )
+                        for key in failed_keys:
+                            try:
+                                self.s3client.delete_object(Bucket=self.name, Key=key)
+                                logger.debug(f"Created delete marker for {key}")
+                            except botocore.exceptions.ClientError as e:
+                                logger.warning(
+                                    f"Cannot create delete marker for {key}: {e}"
+                                )
+                else:
+                    # For regular versioned buckets: delete by version
+                    for page in page_iterator:
+                        # Delete object versions from this page
+                        for obj_version in page.get("Versions", []):
+                            try:
+                                self.s3client.delete_object(
+                                    Bucket=self.name,
+                                    Key=obj_version["Key"],
+                                    VersionId=obj_version["VersionId"],
+                                )
+                            except botocore.exceptions.ClientError as e:
+                                logger.warning(
+                                    f"Cannot delete {obj_version['Key']} (version {obj_version['VersionId']}): {e}"
+                                )
+
+                        # Delete delete markers from this page
+                        for marker in page.get("DeleteMarkers", []):
+                            try:
+                                self.s3client.delete_object(
+                                    Bucket=self.name,
+                                    Key=marker["Key"],
+                                    VersionId=marker["VersionId"],
+                                )
+                            except botocore.exceptions.ClientError as e:
+                                logger.warning(
+                                    f"Cannot delete marker for {marker['Key']}: {e}"
+                                )
             else:
                 delete_all_objects_in_batches(
                     s3_resource=self.s3resource, bucket_name=self.name
                 )
             if any("scale" in mark for mark in get_current_test_marks()):
                 sleep(1800)
-            self.s3resource.Bucket(self.name).delete()
+
+            try:
+                self.s3resource.Bucket(self.name).delete()
+                logger.info(f"Bucket {self.name} deleted successfully")
+            except botocore.exceptions.ClientError as delete_err:
+                if delete_err.response["Error"]["Code"] == "BucketNotEmpty":
+                    logger.warning(
+                        f"Bucket {self.name} not empty - COMPLIANCE objects or legal holds remain. "
+                        f"This is expected for Object Lock buckets with active retention. "
+                        f"Bucket will be cleaned up when retention expires."
+                    )
+                    # Raise custom exception to skip verification step (saves 180s timeout)
+                    raise BucketNotEmptyDueToRetention(
+                        f"Bucket {self.name} has protected objects with active retention"
+                    )
+                else:
+                    raise
+
         except botocore.exceptions.ClientError as e:
             if e.response["Error"]["Code"] == "NoSuchBucket":
                 logger.info(f"Bucket {self.name} doesn't exist")
