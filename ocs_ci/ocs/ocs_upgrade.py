@@ -1031,12 +1031,30 @@ def run_ocs_upgrade(
     # in rook-ceph-operator-config configmap
     set_update_strategy()
     if upgrade_stats:
+        # Since ODF 4.19 the CSI nodeplugin daemonsets are created by the
+        # cephcsi-operator and their names differ from the older ones created
+        # by the rook-ceph operator. On HCI provider/client platforms the new
+        # names are used regardless of the ODF version.
+        if (
+            version.get_semantic_version(original_ocs_version, only_major_minor=True)
+            >= version.VERSION_4_19
+            or platform in constants.HCI_PROVIDER_CLIENT_PLATFORMS
+        ):
+            cephfs_daemonset_name = constants.DAEMONSET_CSI_CEPHFS
+            rbd_daemonset_name = constants.DAEMONSET_CSI_RBD
+        else:
+            cephfs_daemonset_name = constants.DAEMONSET_CSI_CEPHFS_PRE_419
+            rbd_daemonset_name = constants.DAEMONSET_CSI_RBD_PRE_419
+        log.info(
+            f"Collecting upgrade statistics from daemonsets {rbd_daemonset_name} "
+            f"and {cephfs_daemonset_name}"
+        )
         cephfs_daemonset = DaemonSet(
-            resource_name="csi-cephfsplugin",
+            resource_name=cephfs_daemonset_name,
             namespace=config.ENV_DATA["cluster_namespace"],
         )
         rbd_daemonset = DaemonSet(
-            resource_name="csi-rbdplugin",
+            resource_name=rbd_daemonset_name,
             namespace=config.ENV_DATA["cluster_namespace"],
         )
         upgrade_stats["odf_upgrade"]["rbd_max_unavailable"] = 0

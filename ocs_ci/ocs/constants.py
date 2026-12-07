@@ -4233,6 +4233,10 @@ NFS_DEFAULT_SERVICE_NAME = "ocs-storagecluster-cephnfs-service"
 NFS_SNAPSHOT_CLASS_NAME = "ocs-storagecluster-nfsplugin-snapclass"
 DAEMONSET_CSI_CEPHFS = "openshift-storage.cephfs.csi.ceph.com-nodeplugin"
 DAEMONSET_CSI_RBD = "openshift-storage.rbd.csi.ceph.com-nodeplugin"
+# CSI nodeplugin daemonset names used before ODF 4.19, where the daemonsets
+# were created by rook-ceph operator instead of cephcsi-operator
+DAEMONSET_CSI_CEPHFS_PRE_419 = "csi-cephfsplugin"
+DAEMONSET_CSI_RBD_PRE_419 = "csi-rbdplugin"
 DAEMONSET_CSI_RBD_CSI_ADDONS = (
     "openshift-storage.rbd.csi.ceph.com-nodeplugin-csi-addons"
 )
