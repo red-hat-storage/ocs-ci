@@ -63,7 +63,9 @@ class TestSiteFailureRecoveryAndFailover:
     running on the down managed cluster to the secondary managed cluster.
     """
 
-    def test_site_failure_and_failover(self, dr_workload, nodes_multicluster):
+    def test_site_failure_and_failover(
+        self, dr_workload, nodes_multicluster, node_restart_teardown
+    ):
         """
         Test to verify failover of all workloads after site-failure where the active hub along with
         the primary managed cluster is down
