@@ -1413,6 +1413,14 @@ def create_cephfs_data_pool(
     Returns:
         str: Pool name if created or already existing, None on failure
     """
+    if config.DEPLOYMENT.get("arbiter_deployment"):
+        # Arbiter/stretch clusters require a minimum of 4 replicas to satisfy
+        # the zone-spread requirement (2 data zones + arbiter zone).
+        replica = 4
+        logger.info(
+            f"Arbiter deployment detected: overriding replica count to {replica} "
+            f"for CephFS data pool '{pool_name}'"
+        )
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
 
     storage_cluster_obj = ocp.OCP(
