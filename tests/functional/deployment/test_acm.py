@@ -52,6 +52,11 @@ def test_acm_import():
         clusters_applied_idms = []
         # Step 1: Apply IDMS to all clusters
         for cluster in config.clusters:
+            # Backport of #16325, adapted for release-4.21: upstream nests this
+            # in an else: arm of a disconnected-cluster check that does not exist
+            # on 4.21, so the clusters_applied_idms collection is folded into this
+            # flat try instead. Without the fold the list stays empty and Step 2
+            # silently never waits for the MachineConfigPool.
             try:
                 if apply_idms(cluster):
                     clusters_applied_idms.append(cluster)
