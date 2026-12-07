@@ -393,7 +393,11 @@ class TestSiteFailureRecoveryAndFailover:
         config.switch_ctx(get_passive_acm_index())
         for wl in rdr_workload:
             drpc_obj = DRPC(
-                namespace=wl.workload_namespace,
+                namespace=(
+                    constants.GITOPS_CLUSTER_NAMESPACE
+                    if wl.workload_type != constants.SUBSCRIPTION
+                    else wl.workload_namespace
+                ),
                 resource_name=(
                     f"{wl.appset_placement_name}-drpc"
                     if wl.workload_type != constants.SUBSCRIPTION
