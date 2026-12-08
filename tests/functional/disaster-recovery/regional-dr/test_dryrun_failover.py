@@ -94,16 +94,25 @@ class TestDryRunFailover:
         Each helper switches to ACM context internally and restores context on
         return or exception via try/finally guards within the helper functions.
         """
-        for info in workload_info:
-            logger.info(f"Checking lastGroupSyncTime for {info['drpc_resource_name']}")
+        logger.info(f"Verifying sync times for {len(workload_info)} workloads")
+        for idx, info in enumerate(workload_info, 1):
+            logger.info(
+                f"[{idx}/{len(workload_info)}] Checking lastGroupSyncTime for DRPC "
+                f"{info['drpc_resource_name']} in namespace {info['drpc_namespace']}"
+            )
             info["last_group_sync_time"] = dr_helpers.verify_last_group_sync_time(
                 info["drpc_obj"],
                 scheduling_interval,
                 info["last_group_sync_time"],
             )
+            logger.info(
+                f"[{idx}/{len(workload_info)}] DRPC {info['drpc_resource_name']} "
+                f"lastGroupSyncTime verified successfully"
+            )
             if info["is_discovered"]:
                 logger.info(
-                    f"Checking lastKubeObjectProtectionTime for {info['drpc_resource_name']}"
+                    f"[{idx}/{len(workload_info)}] Checking lastKubeObjectProtectionTime "
+                    f"for DRPC {info['drpc_resource_name']} in namespace {info['drpc_namespace']}"
                 )
                 info["last_kubeobj_time"] = (
                     dr_helpers.verify_last_kubeobject_protection_time(
@@ -111,6 +120,10 @@ class TestDryRunFailover:
                         info["workload"].kubeobject_capture_interval_int,
                         info["last_kubeobj_time"],
                     )
+                )
+                logger.info(
+                    f"[{idx}/{len(workload_info)}] DRPC {info['drpc_resource_name']} "
+                    f"lastKubeObjectProtectionTime verified successfully"
                 )
 
     def _setup_workload_states(
@@ -122,12 +135,15 @@ class TestDryRunFailover:
           - [1] AppSet   / [4] DiscoveredApps → FailedOver (moved to cluster_b via failover)
           - [2] AppSet   / [5] DiscoveredApps → Relocated  (moved to cluster_b via relocate)
         """
+        logger.info("Setting up pre-dryRun DR states for test workloads")
+
         for info in [workload_info[i] for i in [0, 3]]:
             info["current_cluster"] = cluster_a
 
         # Failover workloads [1] (AppSet) and [4] (DiscoveredApps) to cluster_b in parallel
         logger.info(
-            f"Failing over workloads [{workload_info[1]['drpc_resource_name']}, "
+            f"Pre-state setup: performing failover for workloads "
+            f"[{workload_info[1]['drpc_resource_name']}, "
             f"{workload_info[4]['drpc_resource_name']}] to {cluster_b}"
         )
         failover_infos = [workload_info[i] for i in [1, 4]]
@@ -193,7 +209,8 @@ class TestDryRunFailover:
 
         # Relocate workloads [2] (AppSet) and [5] (DiscoveredApps) to cluster_b sequentially
         logger.info(
-            f"Relocating workloads [{workload_info[2]['drpc_resource_name']}, "
+            f"Pre-state setup: performing relocate for workloads "
+            f"[{workload_info[2]['drpc_resource_name']}, "
             f"{workload_info[5]['drpc_resource_name']}] to {cluster_b}"
         )
         relocate_infos = [workload_info[i] for i in [2, 5]]
@@ -230,6 +247,8 @@ class TestDryRunFailover:
 
         for info in relocate_infos:
             info["current_cluster"] = cluster_b
+
+        logger.info("Pre-dryRun DR states setup completed successfully")
 
     def _abort_dryrun_if_active(self, workload_info):
         """Best-effort abort of any active dryRun on all DRPCs."""
@@ -297,7 +316,9 @@ class TestDryRunFailover:
         failover_cluster is set to the cluster opposite to current_cluster for
         each workload and stored back into the info dict for later use.
         """
-        logger.info(f"Triggering dryRun failover on {len(workload_info)} DRPCs")
+        logger.info("=" * 80)
+        logger.info(f"DRYRUN: Triggering dryRun failover on {len(workload_info)} DRPCs")
+        logger.info("=" * 80)
         config.switch_acm_ctx()
         for info in workload_info:
             drpc_obj: DRPC = info["drpc_obj"]
@@ -306,7 +327,8 @@ class TestDryRunFailover:
             )
             info["failover_cluster"] = failover_cluster
             logger.info(
-                f"Patching DRPC {info['drpc_resource_name']} for dryRun failover: "
+                f"Triggering dryRun failover for DRPC {info['drpc_resource_name']} "
+                f"in namespace {info['drpc_namespace']}: "
                 f"current={info['current_cluster']}, failoverCluster={failover_cluster}"
             )
             if info["is_discovered"]:
@@ -332,7 +354,15 @@ class TestDryRunFailover:
         )
         for info in workload_info:
             drpc_obj = info["drpc_obj"]
+            logger.info(
+                f"Waiting for DRPC {info['drpc_resource_name']} "
+                f"in namespace {info['drpc_namespace']} to reach {constants.STATUS_TESTING_FAILOVER}"
+            )
             drpc_obj.wait_for_progression_status(constants.STATUS_TESTING_FAILOVER)
+            logger.info(
+                f"DRPC {info['drpc_resource_name']} in namespace {info['drpc_namespace']} "
+                f"reached {constants.STATUS_TESTING_FAILOVER}"
+            )
 
     def _verify_dryrun_active(self, workload_info, pvc_interface):
         """
@@ -347,6 +377,11 @@ class TestDryRunFailover:
              both VRGs are primary simultaneously
           7. failover_cluster: dryRun VolumeSnapshots present and readyToUse (RBD only)
         """
+        logger.info("=" * 80)
+        logger.info(
+            f"DRYRUN: Verifying dryRun failover is active for {len(workload_info)} workloads"
+        )
+        logger.info("=" * 80)
         for info in workload_info:
             drpc_obj: DRPC = info["drpc_obj"]
             vrg_name = info["vrg_name"]
@@ -355,6 +390,10 @@ class TestDryRunFailover:
             is_discovered = info["is_discovered"]
 
             # Verify dryRun annotation on the DRPC (hub)
+            logger.info(
+                f"Verifying dryRun annotation for DRPC {info['drpc_resource_name']} "
+                f"in namespace {info['drpc_namespace']}"
+            )
             config.switch_acm_ctx()
             drpc_annotation = drpc_obj.get_dryrun_annotation()
             assert drpc_annotation == "true", (
@@ -365,6 +404,10 @@ class TestDryRunFailover:
             # Verify dryRun annotation on the VRG of the failover cluster —
             # during dryRun both VRGs are primary; only the failover cluster VRG
             # carries the test-failover-dryrun annotation.
+            logger.info(
+                f"Verifying VRG {vrg_name} in namespace {vrg_namespace} has dryRun annotation "
+                f"on failover cluster {failover_cluster}"
+            )
             config.switch_to_cluster_by_name(failover_cluster)
             dr_helpers.get_vrg_annotation(
                 vrg_name=vrg_name,
@@ -375,6 +418,10 @@ class TestDryRunFailover:
             )
 
             # Verify pods and PVCs on the current cluster (real primary)
+            logger.info(
+                f"Verifying workload {info['drpc_resource_name']} remains active "
+                f"on current cluster {info['current_cluster']}"
+            )
             config.switch_to_cluster_by_name(info["current_cluster"])
             dr_helpers.wait_for_all_resources_creation(
                 info["workload_pvc_count"],
@@ -399,6 +446,10 @@ class TestDryRunFailover:
 
             # Verify pods, PVCs, and VRG primary on the failover cluster (dryRun primary).
             # Together with the check above, this confirms both VRGs are primary simultaneously.
+            logger.info(
+                f"Verifying workload {info['drpc_resource_name']} resources created "
+                f"on failover cluster {failover_cluster}"
+            )
             config.switch_to_cluster_by_name(failover_cluster)
             dr_helpers.wait_for_all_resources_creation(
                 info["workload_pvc_count"],
@@ -521,6 +572,26 @@ class TestDryRunFailover:
         """
         # Pass 1: verify intermediate progression state for all DRPCs before
         # any long per-workload waits can cause later DRPCs to miss their transient state.
+        action = "promote" if is_promote else "abort"
+        logger.info("=" * 80)
+        logger.info(
+            f"DRYRUN: Verifying cleanup after dryRun {action} for {len(workload_info)} workloads"
+        )
+        logger.info("=" * 80)
+
+        # Log all workloads being processed
+        discovered_count = sum(1 for info in workload_info if info["is_discovered"])
+        appset_count = len(workload_info) - discovered_count
+        logger.info(
+            f"Pass 1: Checking progression status for {appset_count} AppSet workloads "
+            f"and {discovered_count} DiscoveredApps workloads"
+        )
+        for idx, info in enumerate(workload_info, 1):
+            wl_type = "DiscoveredApps" if info["is_discovered"] else "AppSet"
+            logger.info(
+                f"  [{idx}/{len(workload_info)}] {info['drpc_resource_name']} ({wl_type})"
+            )
+
         config.switch_acm_ctx()
         for info in workload_info:
             drpc_obj: DRPC = info["drpc_obj"]
@@ -530,8 +601,8 @@ class TestDryRunFailover:
             # Step 1: Hub — intermediate progression state confirms cleanup has started.
             if is_discovered:
                 logger.info(
-                    f"[{name}] Waiting for progression status: "
-                    f"{constants.STATUS_WAITFORUSERTOCLEANUP}"
+                    f"Waiting for DRPC {name} in namespace {info['drpc_namespace']} "
+                    f"to reach progression status: {constants.STATUS_WAITFORUSERTOCLEANUP}"
                 )
                 drpc_obj.wait_for_progression_status(
                     constants.STATUS_WAITFORUSERTOCLEANUP, timeout=300
@@ -541,7 +612,8 @@ class TestDryRunFailover:
                 # Every sample must equal WaitOnUserToCleanUp; the first deviation fails.
                 # TimeoutExpiredError after 60s means the status held (success condition).
                 logger.info(
-                    f"[{name}] Reached {constants.STATUS_WAITFORUSERTOCLEANUP} — "
+                    f"DRPC {name} in namespace {info['drpc_namespace']} "
+                    f"reached {constants.STATUS_WAITFORUSERTOCLEANUP} — "
                     f"polling for 60 s to confirm it does not auto-advance"
                 )
                 sampler = TimeoutSampler(
@@ -561,40 +633,55 @@ class TestDryRunFailover:
                         raise
                     # Timeout with successful iterations = status held for 60s
                     logger.info(
-                        f"[{name}] Confirmed {constants.STATUS_WAITFORUSERTOCLEANUP} "
+                        f"DRPC {name} in namespace {info['drpc_namespace']} "
+                        f"confirmed {constants.STATUS_WAITFORUSERTOCLEANUP} "
                         f"held for 60 s without auto-advancing"
                     )
             else:
                 logger.info(
-                    f"[{name}] Waiting for progression status: "
-                    f"{constants.STATUS_CLEANING_UP}"
+                    f"Waiting for DRPC {name} in namespace {info['drpc_namespace']} "
+                    f"to reach progression status: {constants.STATUS_CLEANING_UP}"
                 )
                 drpc_obj.wait_for_progression_status(
                     constants.STATUS_CLEANING_UP, timeout=300
                 )
-                logger.info(f"[{name}] Reached {constants.STATUS_CLEANING_UP}")
+                logger.info(
+                    f"DRPC {name} in namespace {info['drpc_namespace']} "
+                    f"reached {constants.STATUS_CLEANING_UP}"
+                )
 
         # Delete DiscoveredApps workload manifests on cleanup cluster using existing helper
-        for info in workload_info:
-            if info["is_discovered"]:
-                cleanup_cluster = (
-                    info["current_cluster"] if is_promote else info["failover_cluster"]
-                )
-                logger.info(
-                    f"[{info['drpc_resource_name']}] Doing discovered apps cleanup "
-                    f"on {cleanup_cluster}"
-                )
-                dr_helpers.do_discovered_apps_cleanup(
-                    drpc_name=info["placement_name"],
-                    old_primary=cleanup_cluster,
-                    workload_namespace=info["workload_namespace"],
-                    workload_dir=info["workload"].workload_dir,
-                    vrg_name=info["vrg_name"],
-                )
+        discovered_apps_to_cleanup = [
+            info for info in workload_info if info["is_discovered"]
+        ]
+        logger.info(
+            f"Pass 1.5: Performing cleanup for {len(discovered_apps_to_cleanup)} DiscoveredApps workloads"
+        )
+        for idx, info in enumerate(discovered_apps_to_cleanup, 1):
+            cleanup_cluster = (
+                info["current_cluster"] if is_promote else info["failover_cluster"]
+            )
+            logger.info(
+                f"  [{idx}/{len(discovered_apps_to_cleanup)}] Doing discovered apps cleanup "
+                f"for DRPC {info['drpc_resource_name']} on {cleanup_cluster}"
+            )
+            dr_helpers.do_discovered_apps_cleanup(
+                drpc_name=info["placement_name"],
+                old_primary=cleanup_cluster,
+                workload_namespace=info["workload_namespace"],
+                workload_dir=info["workload"].workload_dir,
+                vrg_name=info["vrg_name"],
+            )
 
         # Pass 2: per-workload cleanup verification (Steps 2–5).
+        logger.info(
+            f"Pass 2: Verifying resource deletion and VRG state for all {len(workload_info)} workloads"
+        )
         config.switch_acm_ctx()
-        for info in workload_info:
+        for idx, info in enumerate(workload_info, 1):
+            logger.info(
+                f"  [{idx}/{len(workload_info)}] Verifying cleanup for DRPC {info['drpc_resource_name']}"
+            )
             vrg_name = info["vrg_name"]
             vrg_namespace = info["vrg_namespace"]
             is_discovered = info["is_discovered"]
@@ -611,9 +698,47 @@ class TestDryRunFailover:
             # so omitting it would match any VRG in the namespace instead of this workload's.
             config.switch_to_cluster_by_name(cleanup_cluster)
             logger.info(
-                f"[{name}] Waiting for workload + replication resource deletion "
-                f"on {cleanup_cluster}"
+                f"Waiting for workload + replication resource deletion for DRPC {name} "
+                f"in namespace {info['drpc_namespace']} on {cleanup_cluster}"
             )
+
+            # Log VRG state and DRPC progression before waiting for deletion
+            config.switch_acm_ctx()
+            progression_status = drpc_obj.get_progression_status()
+            logger.info(
+                f"Before deletion wait - DRPC {name} progression status: {progression_status}"
+            )
+            config.switch_to_cluster_by_name(cleanup_cluster)
+            try:
+                vrg_state = dr_helpers.get_vrg_state(
+                    vrg_name=vrg_name, namespace=vrg_namespace
+                )
+                logger.info(
+                    f"Before deletion wait - VRG {vrg_name} in namespace {vrg_namespace} "
+                    f"on {cleanup_cluster} state: {vrg_state}"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Could not get VRG state for {vrg_name} in {vrg_namespace}: {e}"
+                )
+
+            # Log existing resources before deletion wait
+            from ocs_ci.ocs.resources.pod import get_all_pods
+            from ocs_ci.ocs.resources.pvc import get_all_pvcs
+
+            try:
+                pods = get_all_pods(namespace=info["workload_namespace"])
+                pvcs = get_all_pvcs(namespace=info["workload_namespace"])
+                logger.info(
+                    f"Before deletion wait - namespace {info['workload_namespace']} "
+                    f"on {cleanup_cluster} has {len(pods)} pods, {len(pvcs)} PVCs"
+                )
+                if pods:
+                    pod_names = [p.name for p in pods[:5]]  # Log first 5
+                    logger.info(f"Sample pods: {pod_names}")
+            except Exception as e:
+                logger.warning(f"Could not get pod/PVC count: {e}")
+
             dr_helpers.wait_for_all_resources_deletion(
                 info["workload_namespace"],
                 discovered_apps=is_discovered,
@@ -624,9 +749,9 @@ class TestDryRunFailover:
             # ManifestWork cannot propagate key deletions to the spoke, so Ramen sets
             # the annotation to "false" rather than removing it.
             logger.info(
-                f"[{name}] Verifying VRG annotation "
-                f"{constants.DRPC_TEST_FAILOVER_DRYRUN_ANNOTATION!r} = 'false' "
-                f"on {cleanup_cluster}"
+                f"Verifying VRG {vrg_name} in namespace {vrg_namespace} has "
+                f"annotation {constants.DRPC_TEST_FAILOVER_DRYRUN_ANNOTATION!r} = 'false' "
+                f"on {cleanup_cluster} for DRPC {name}"
             )
             dr_helpers.get_vrg_annotation(
                 vrg_name=vrg_name,
@@ -640,12 +765,16 @@ class TestDryRunFailover:
             # so 120s is sufficient once VRG secondary and annotation are confirmed.
             config.switch_acm_ctx()
             logger.info(
-                f"[{name}] Waiting for progression status: {constants.STATUS_COMPLETED}"
+                f"Waiting for DRPC {name} in namespace {info['drpc_namespace']} "
+                f"to reach progression status: {constants.STATUS_COMPLETED}"
             )
             drpc_obj.wait_for_progression_status(
                 constants.STATUS_COMPLETED, timeout=120
             )
-            logger.info(f"[{name}] Reached {constants.STATUS_COMPLETED}")
+            logger.info(
+                f"DRPC {name} in namespace {info['drpc_namespace']} "
+                f"reached {constants.STATUS_COMPLETED}"
+            )
 
             # Step 5: Hub — DRPC annotation must be absent (deleted, not set to "false",
             # unlike the VRG annotation). Completed progression is a post-condition of
@@ -658,7 +787,8 @@ class TestDryRunFailover:
                 f"Ramen must delete this annotation on cleanup completion"
             )
             logger.info(
-                f"[{name}] DRPC annotation {constants.DRPC_TEST_FAILOVER_DRYRUN_ANNOTATION!r} "
+                f"DRPC {name} in namespace {info['drpc_namespace']} "
+                f"annotation {constants.DRPC_TEST_FAILOVER_DRYRUN_ANNOTATION!r} "
                 f"confirmed absent after cleanup"
             )
 
@@ -713,10 +843,12 @@ class TestDryRunFailover:
         self._verify_dryrun_active(stage1_infos, pvc_interface)
 
         # Abort [0, 3] — Deployed pre-state: clear action and failoverCluster entirely
+        logger.info("=" * 80)
         logger.info(
-            f"Stage 1: aborting dryRun for [0, 3] — "
+            f"ABORT: Stage 1 - aborting dryRun for [0, 3] — "
             f"rolling back to Deployed state on {cluster_a}"
         )
+        logger.info("=" * 80)
         config.switch_acm_ctx()
         for info in stage1_infos:
             drpc_obj: DRPC = info["drpc_obj"]
@@ -759,10 +891,12 @@ class TestDryRunFailover:
         self._verify_dryrun_active(stage2_infos, pvc_interface)
 
         # Abort [1, 2, 4, 5] — FailedOver gets action:Failover, Relocated gets action:Relocate
+        logger.info("=" * 80)
         logger.info(
-            "Stage 2: aborting dryRun for [1, 2, 4, 5] — "
+            "ABORT: Stage 2 - aborting dryRun for [1, 2, 4, 5] — "
             "rolling back to pre-dryRun state"
         )
+        logger.info("=" * 80)
         config.switch_acm_ctx()
         for info in stage2_infos:
             drpc_obj: DRPC = info["drpc_obj"]
@@ -849,9 +983,11 @@ class TestDryRunFailover:
         self._verify_dryrun_active(stage1_infos, pvc_interface)
 
         # Promote [0, 3] to cluster_b — no node shutdown, cluster_a stays up
+        logger.info("=" * 80)
         logger.info(
-            f"Stage 1: promoting dryRun for [0, 3] — committing as real failover to {cluster_b}"
+            f"PROMOTE: Stage 1 - promoting dryRun for [0, 3] — committing as real failover to {cluster_b}"
         )
+        logger.info("=" * 80)
         config.switch_acm_ctx()
         promote_params = '{"spec":{"dryRun":false}}'
         for info in stage1_infos:
@@ -904,9 +1040,11 @@ class TestDryRunFailover:
         nodes_multicluster[cluster_b_index].stop_nodes(cluster_b_nodes)
 
         # Promote all 6 to cluster_a
+        logger.info("=" * 80)
         logger.info(
-            f"Stage 2: promoting dryRun for all 6 — committing as real failover to {cluster_a}"
+            f"PROMOTE: Stage 2 - promoting dryRun for all 6 — committing as real failover to {cluster_a}"
         )
+        logger.info("=" * 80)
         config.switch_acm_ctx()
         for info in workload_info:
             drpc_obj: DRPC = info["drpc_obj"]
