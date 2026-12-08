@@ -1976,6 +1976,8 @@ ALERT_ETCD_GRPC_READ_REQUESTS_SLOW = "etcdGRPCReadRequestsSlow"
 ALERT_ETCD_GRPC_WRITE_REQUESTS_SLOW = "etcdGRPCWriteRequestsSlow"
 ALERT_ETCD_MEMBER_COMMUNICATION_SLOW = "etcdMemberCommunicationSlow"
 ALERT_CSV_ABNORMAL_FAILED_OVER_2_MIN = "CsvAbnormalFailedOver2Min"
+ALERT_CANNOT_RETRIEVE_UPDATES = "CannotRetrieveUpdates"
+ALERT_INSTALL_PLAN_STEP_APPLIED_WITH_WARNINGS = "InstallPlanStepAppliedWithWarnings"
 
 # Alerts that are known to be fired during OCP or ODF upgrade because pods,
 # nodes and operators are restarted in a rolling manner. Alerts collected
@@ -1990,6 +1992,10 @@ EXPECTED_UPGRADE_ALERTS = [
     ALERT_INSIGHTS_RECOMMENDATION_ACTIVE,
     ALERT_UPDATE_AVAILABLE,
     ALERT_CLUSTER_NOT_UPGRADEABLE,
+    # test clusters run pre-release builds that are not present in the update
+    # channel, so the cluster version operator cannot retrieve updates for
+    # them (reason VersionNotFound) regardless of the upgrade
+    ALERT_CANNOT_RETRIEVE_UPDATES,
     # workloads and operators are restarted during upgrade
     ALERT_CLUSTER_OPERATOR_DOWN,
     ALERT_CLUSTER_OPERATOR_DEGRADED,
@@ -2044,6 +2050,15 @@ EXPECTED_UPGRADE_ALERTS_IF_RECOVERED = [
     # by the Ceph health monitor running during the upgrade because the
     # monitor only reacts to HEALTH_ERR.
     ALERT_CEPH_OSD_DOWN,
+    # OLM reports warnings returned by the API server when install plan steps
+    # of the upgraded operators are applied
+    ALERT_INSTALL_PLAN_STEP_APPLIED_WITH_WARNINGS,
+    # the ODF operator is marked as not upgradeable while the storage cluster
+    # is being reconciled to the new version
+    ALERT_ODFOPERATORNOTUPGRADABLE,
+    # the client operator is upgraded after the provider, so the versions of
+    # the two differ by more than one minor version for a while
+    ALERT_STORAGECLIENTINCOMPATIBLEOPERATORVERSION,
 ]
 
 # DR Pending Cleanup Alert (OCS 4.22+)
