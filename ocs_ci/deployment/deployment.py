@@ -2657,15 +2657,43 @@ class Deployment(object):
                 osd_encryption_verification()
 
             if not config.COMPONENTS["disable_cephfs"]:
-                # Check for CephFilesystem creation in ocp
+                # CephFilesystem can lag OSDs/toolbox by seconds (SE350 race:
+                # empty items → IndexError; MDS not ready → PVC volume not found).
+                logger.info("Waiting for CephFilesystem to become Ready")
+                assert cfs.wait_for_resource(
+                    condition=constants.STATUS_READY,
+                    column="PHASE",
+                    resource_count=1,
+                    timeout=600,
+                )
                 cfs_data = cfs.get()
                 cfs_name = cfs_data["items"][0]["metadata"]["name"]
 
-                if helpers.validate_cephfilesystem(cfs_name):
-                    logger.info("MDS deployment is successful!")
-                    defaults.CEPHFILESYSTEM_NAME = cfs_name
-                else:
-                    logger.error("MDS deployment Failed! Please check logs!")
+                active_mds = (
+                    cfs_data["items"][0]
+                    .get("spec", {})
+                    .get("metadataServer", {})
+                    .get("activeCount", 1)
+                )
+                # Rook runs activeCount active + activeCount standby-replay MDS pods
+                expected_mds_pods = active_mds * 2
+                logger.info(
+                    "Waiting for %d MDS pods (activeCount=%d)",
+                    expected_mds_pods,
+                    active_mds,
+                )
+                assert pod.wait_for_resource(
+                    condition=constants.STATUS_RUNNING,
+                    selector=constants.MDS_APP_LABEL,
+                    resource_count=expected_mds_pods,
+                    timeout=600,
+                )
+
+                assert helpers.validate_cephfilesystem(
+                    cfs_name
+                ), f"MDS deployment failed for CephFilesystem {cfs_name}"
+                logger.info("MDS deployment is successful!")
+                defaults.CEPHFILESYSTEM_NAME = cfs_name
             if config.DEPLOYMENT.get("multi_storagecluster"):
                 self.deploy_with_external_mode()
                 # Checking external cephcluster health
