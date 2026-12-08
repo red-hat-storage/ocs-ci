@@ -2669,18 +2669,19 @@ class Deployment(object):
                 cfs_data = cfs.get()
                 cfs_name = cfs_data["items"][0]["metadata"]["name"]
 
-                active_mds = (
-                    cfs_data["items"][0]
-                    .get("spec", {})
-                    .get("metadataServer", {})
-                    .get("activeCount", 1)
+                # Same pod math as CephCluster.mds_change_count: with
+                # activeStandby, Rook runs activeCount standby-replay peers too.
+                md_server = (
+                    cfs_data["items"][0].get("spec", {}).get("metadataServer", {})
                 )
-                # Rook runs activeCount active + activeCount standby-replay MDS pods
-                expected_mds_pods = active_mds * 2
+                active_mds = md_server.get("activeCount", 1)
+                active_standby = md_server.get("activeStandby", True)
+                expected_mds_pods = active_mds * (2 if active_standby else 1)
                 logger.info(
-                    "Waiting for %d MDS pods (activeCount=%d)",
+                    "Waiting for %d MDS pods (activeCount=%d, activeStandby=%s)",
                     expected_mds_pods,
                     active_mds,
+                    active_standby,
                 )
                 assert pod.wait_for_resource(
                     condition=constants.STATUS_RUNNING,
