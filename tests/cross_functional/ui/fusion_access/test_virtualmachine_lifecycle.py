@@ -24,7 +24,7 @@ from ocs_ci.framework.testlib import (
 )
 from ocs_ci.helpers.helpers import create_project, create_unique_resource_name
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import CommandFailed
+from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.ui.base_ui import BaseUI
 from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
@@ -356,6 +356,8 @@ class TestVirtualMachineLifecycle(ManageTest):
             vm_ocp = OCP(kind=constants.VIRTUAL_MACHINE, namespace=namespace)
             ns_ocp = OCP(kind="Namespace")
 
+            cleanup_errors = []
+
             # List all VMs in the namespace for diagnostics
             try:
                 vm_list = vm_ocp.exec_oc_cmd(
@@ -372,7 +374,9 @@ class TestVirtualMachineLifecycle(ManageTest):
                 )
                 logger.info(f"All VMs deleted from namespace '{namespace}'")
             except Exception as e:
-                logger.warning(f"Could not delete VMs in '{namespace}': {e}")
+                error_msg = f"Could not delete VMs in '{namespace}': {e}"
+                logger.error(error_msg)
+                cleanup_errors.append(error_msg)
 
             # Delete the namespace
             try:
@@ -381,7 +385,17 @@ class TestVirtualMachineLifecycle(ManageTest):
                 )
                 logger.info(f"Namespace '{namespace}' deleted")
             except Exception as e:
-                logger.warning(f"Could not delete namespace '{namespace}': {e}")
+                error_msg = f"Could not delete namespace '{namespace}': {e}"
+                logger.error(error_msg)
+                cleanup_errors.append(error_msg)
+
+            # Surface cleanup failures
+            if cleanup_errors:
+                error_summary = "\n".join(cleanup_errors)
+                pytest.fail(
+                    f"Teardown incomplete - failed to clean up resources:\n{error_summary}",
+                    pytrace=False,
+                )
 
         request.addfinalizer(cleanup)
 
@@ -402,6 +416,10 @@ class TestVirtualMachineLifecycle(ManageTest):
         Returns:
             pexpect.spawn: The open pexpect child process, already at a shell
             prompt and ready to receive commands.
+
+        Raises:
+            pexpect.exceptions.TIMEOUT: If login fails. The console session
+            is automatically closed before the exception propagates.
         """
         virtctl_console_cmd = f"virtctl console {vm_name} --namespace {namespace}"
         logger.info(f"Launching: {virtctl_console_cmd}")
@@ -418,29 +436,36 @@ class TestVirtualMachineLifecycle(ManageTest):
             timeout=120,
         )
 
-        # Wait for the "Press Ctrl" banner confirming the console is connected
-        child.expect(r"Press Ctrl", timeout=60)
-        # Send a newline to nudge the console past any deprecation warnings or
-        # buffered output before the login/shell prompt appears
-        child.sendline("")
+        try:
+            # Wait for the "Press Ctrl" banner confirming the console is connected
+            child.expect(r"Press Ctrl", timeout=60)
+            # Send a newline to nudge the console past any deprecation warnings or
+            # buffered output before the login/shell prompt appears
+            child.sendline("")
 
-        # The console may already be at a shell prompt (prior session still
-        # active) or at a login: prompt — handle both.
-        index = child.expect([r"\]\$\s*", r"[Ll]ogin:\s*"], timeout=120)
-        if index == 0:
-            logger.info("Shell prompt detected directly — already logged in")
-        else:
-            logger.info("Login prompt detected — sending username")
-            child.sendline(vm_username)
+            # The console may already be at a shell prompt (prior session still
+            # active) or at a login: prompt — handle both.
+            index = child.expect([r"\]\$\s*", r"[Ll]ogin:\s*"], timeout=120)
+            if index == 0:
+                logger.info("Shell prompt detected directly — already logged in")
+            else:
+                logger.info("Login prompt detected — sending username")
+                child.sendline(vm_username)
 
-            child.expect(r"[Pp]assword:", timeout=60)
-            logger.info("Password prompt detected — sending password")
-            child.sendline(vm_password)
+                child.expect(r"[Pp]assword:", timeout=60)
+                logger.info("Password prompt detected — sending password")
+                child.sendline(vm_password)
 
-            child.expect(r"\]\$\s*", timeout=120)
-            logger.info("Shell prompt detected — logged in successfully")
+                child.expect(r"\]\$\s*", timeout=120)
+                logger.info("Shell prompt detected — logged in successfully")
 
-        return child
+            return child
+
+        except Exception:
+            # Login failed - close the console session before propagating
+            logger.warning(f"Login to VM '{vm_name}' failed - closing console session")
+            child.close()
+            raise
 
     def _calculate_vm_file_md5sum(self, child, test_file, test_data=None):
         """
@@ -502,11 +527,11 @@ class TestVirtualMachineLifecycle(ManageTest):
         Wait until the VMI exists in the cluster and its ``AgentConnected``
         condition is ``True``.
 
-        Args:
+        tests/cross_functional/ui/fusion_access/test_virtualmachine_lifecycle.pyArgs:
             vm_name (str): Name of the VirtualMachineInstance (same as the VM).
             namespace (str): Namespace the VMI lives in.
             timeout (int): Maximum seconds to wait across both phases
-                (default 1200 = 20 minutes).
+                (default 2400 = 40 minutes).
 
         Raises:
             ocs_ci.ocs.exceptions.TimeoutExpiredError: If the VMI does not
@@ -561,30 +586,33 @@ class TestVirtualMachineLifecycle(ManageTest):
         wait until the new VirtualMachine reaches the Running state.
 
         Steps performed:
-        1. Create a new project/namespace and select it from the All Projects
-           dropdown under Workloads > Pods.
+        1. Create a new project/namespace.
         2. Navigate to Virtualization > VirtualMachines.
-        3. Open the creation wizard, enter a unique VM name, click Next.
+        3. Click Create VirtualMachine, enter a unique VM name, select the
+           location project (namespace created in step 1), click Next.
         4. Guest OS: select Other Linux, pick the latest centos.stream* version,
            click Next.
-        5. Boot source: no volumes are present — click 'Add volume', fill the
-           dialog, and save. Wait up to 15 minutes for the 'Clone in progress'
-           badge to disappear, then click the volume row and click Next.
-        6. Compute resources: select the small size, click Next.
-        7. Customization: no changes needed — click Next.
-        8. Review and create: click Create VirtualMachine.
+        5. Boot source: check if an existing centos-stream volume is available.
+           If yes, select it. If no, click 'Add volume', fill the dialog, and
+           save. Wait up to 20 minutes for the 'Clone in progress' badge to
+           disappear, then select the cloned volume row. Click Next.
+        6. Compute resources: select the small size (1 CPU, 2 GiB Memory),
+           click Next.
+        7. Customization: if using an existing volume, update the rootdisk
+           StorageClass to '-vm'. Click Next.
+        8. Review and create: click Create VirtualMachine. Dismiss the welcome
+           modal if it appears.
         9. Wait for the VM status to reach Running.
 
         Returns:
             tuple[str, str]: ``(vm_name, namespace)`` of the newly running VM.
         """
-        self._test_vm_name = None
-        self._test_namespace = None
 
         logger.info("\nStep 1: Create new project")
         logger.info("-" * 80)
         project_obj = create_project()
         namespace = project_obj.namespace
+        self._test_namespace = namespace
 
         logger.info("\nStep 2: Navigate to Virtualization > VirtualMachines")
         logger.info("-" * 80)
@@ -598,6 +626,7 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info("-" * 80)
         vm_name = create_unique_resource_name("test", "vm")
         logger.info(f"Generated VM name: {vm_name}")
+        self._test_vm_name = vm_name
         self.vm_ui.click_create_virtualmachine()
         self.base_ui.take_screenshot("creation_wizard_opened")
         self.vm_ui.enter_vm_name(vm_name)
@@ -691,10 +720,6 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.base_ui.take_screenshot("vm_running")
         logger.info(f"VirtualMachine '{vm_name}' is now Running")
 
-        # Store on the instance so teardown_vm can clean up even on test failure.
-        self._test_vm_name = vm_name
-        self._test_namespace = namespace
-
         return vm_name, namespace
 
     def _fetch_vm_credentials(self, vm_name, namespace):
@@ -743,6 +768,36 @@ class TestVirtualMachineLifecycle(ManageTest):
         assert vm_password, f"Could not find 'password' in userData for VM '{vm_name}'"
         logger.info("Extracted credentials — username: <masked>, password: <masked>")
         return vm_username, vm_password
+
+    def _wait_for_restore_complete(self, vm_name, namespace, timeout=600):
+        """
+        Wait for the VirtualMachineRestore resource to show complete=true.
+
+        Args:
+            vm_name (str): Name of the VirtualMachine being restored.
+            namespace (str): Namespace containing the restore resource.
+            timeout (int): Maximum seconds to wait (default 600 = 10 minutes).
+        """
+        logger.info(
+            f"Waiting for VirtualMachineRestore to complete for VM '{vm_name}'..."
+        )
+
+        restore_ocp = OCP(kind="VirtualMachineRestore", namespace=namespace)
+
+        for sample in TimeoutSampler(timeout=timeout, sleep=5, func=lambda: None):
+            try:
+                items = restore_ocp.get().get("items", [])
+                for restore in items:
+                    if restore.get("spec", {}).get("target", {}).get("name") == vm_name:
+                        if restore.get("status", {}).get("complete"):
+                            logger.info("VirtualMachineRestore completed")
+                            return
+            except Exception as e:
+                logger.warning(f"Error checking restore status: {e}")
+
+        raise TimeoutExpiredError(
+            f"VirtualMachineRestore for VM '{vm_name}' did not complete within {timeout}s"
+        )
 
     @pytest.mark.polarion_id("OCS-8066")
     @fa_functional
@@ -927,6 +982,9 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.vm_ui.click_restore_snapshot_confirm()
         self.base_ui.take_screenshot("snapshot_test_restore_confirmed")
         logger.info("Restore initiated from snapshot")
+
+        self._wait_for_restore_complete(vm_name, namespace, timeout=600)
+        logger.info("VirtualMachineRestore completed successfully")
 
         logger.info("\nStep 8: Navigate to Overview; wait for Stopped, then Start")
         logger.info("-" * 80)

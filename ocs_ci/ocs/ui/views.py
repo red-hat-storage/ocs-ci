@@ -4354,10 +4354,6 @@ virtualmachine = {
         By.XPATH,
     ),
     "san_storage_link": FDF_SAN_LOCATORS["san_storage_link"],
-    "lungroup_kebab_button": (
-        "(//button[@aria-expanded][ancestor::tr][not(@id)])[last()]",
-        By.XPATH,
-    ),
     "lungroup_delete_option": (
         "//button[@id='Delete'][@role='menuitem']",
         By.XPATH,
