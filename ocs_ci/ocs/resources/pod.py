@@ -47,6 +47,7 @@ from ocs_ci.utility.utils import (
     check_timeout_reached,
     TimeoutSampler,
     exec_cmd,
+    should_probe_cluster,
 )
 from ocs_ci.utility.retry import retry
 from ocs_ci.ocs.constants import CSI_RBD_ADDON_NODEPLUGIN_LABEL_420
@@ -886,6 +887,12 @@ def get_ceph_tools_pod(
     else:
         namespace = namespace or config.ENV_DATA["cluster_namespace"]
 
+    # Fresh OCP deploy: kubeconfig does not exist yet — do not call oc
+    if not should_probe_cluster(cluster_kubeconfig or None):
+        raise CephToolBoxNotFoundException(
+            "ceph tools unavailable: kubeconfig not present during fresh OCP deploy"
+        )
+
     ocp_pod_obj = OCP(
         kind=constants.POD,
         namespace=namespace,
@@ -1193,6 +1200,34 @@ def get_standby_core_pod(core_pods=None, namespace=None, active_pod=None):
         if core_pod.name != active_pod.name:
             return core_pod
     return None
+
+
+def get_noobaa_core_active_passive_pods(namespace=None):
+    """
+    Resolve both the active (leader) and passive (standby) NooBaa core pods in
+    the two-pod HA topology.
+
+    Args:
+        namespace (str): Cluster namespace. Defaults to the configured cluster
+            namespace.
+
+    Returns:
+        tuple: ``(active_core_pod, passive_core_pod)``.
+
+    Raises:
+        ResourceNotFoundError: if either the active or the passive core pod
+            cannot be resolved.
+
+    """
+    namespace = namespace or config.ENV_DATA["cluster_namespace"]
+    core_pods = get_noobaa_core_pods(namespace)
+    active_pod = get_active_core_pod(core_pods=core_pods, namespace=namespace)
+    if active_pod is None:
+        raise ResourceNotFoundError("Could not resolve the active (leader) core pod")
+    passive_pod = get_standby_core_pod(core_pods=core_pods, active_pod=active_pod)
+    if passive_pod is None:
+        raise ResourceNotFoundError("Could not resolve the passive (standby) core pod")
+    return active_pod, passive_pod
 
 
 def get_noobaa_endpoint_pods():

@@ -4,11 +4,16 @@ import platform
 import xattr
 from stat import S_IEXEC
 from logging import getLogger
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from typing import Union
 
-from ocs_ci.ocs.exceptions import NotSupportedException, UnexpectedBehaviour
+from ocs_ci.ocs.exceptions import (
+    CommandFailed,
+    NotSupportedException,
+    UnexpectedBehaviour,
+)
 from ocs_ci.utility.version import (
+    get_ocs_version_from_csv,
     get_odf_image_namespace,
     get_semantic_ocs_version_from_config,
     VERSION_4_15,
@@ -30,7 +35,16 @@ log = getLogger(__name__)
 
 class ODFCLIRetriever:
     def __init__(self):
-        self.semantic_version = get_semantic_ocs_version_from_config()
+        try:
+            installed_version = get_ocs_version_from_csv(only_major_minor=True)
+        except (CommandFailed, TimeoutExpired) as exc:
+            log.warning(
+                "ODF version lookup failed. Using the configured version. %s", exc
+            )
+            installed_version = None
+        self.semantic_version = (
+            installed_version or get_semantic_ocs_version_from_config()
+        )
         self.local_cli_path = os.path.join(config.RUN["bin_dir"], "odf")
         self.version_attribute_name = (
             "user.version"  # "user." prefix is required on Linux
@@ -80,6 +94,7 @@ class ODFCLIRetriever:
             image = self._get_odf_cli_image()
             self._extract_cli_binary(image)
             self._set_executable_permissions()
+            self._create_fdf_alias()
             self.add_cli_to_path()
 
             # Tag the CLI binary with its version for post-upgrade verification
@@ -176,6 +191,32 @@ class ODFCLIRetriever:
         os.chmod(self.local_cli_path, current_permissions | S_IEXEC)
         log.info(f"Set executable permissions for {self.local_cli_path}")
 
+    def _create_fdf_alias(self):
+        """
+        Create an 'fdf' symlink pointing to the 'odf' binary for FDF clusters.
+
+        On non-FDF clusters this is a no-op.
+
+        """
+        if not config.DEPLOYMENT.get("fdf_cluster"):
+            return
+
+        fdf_path = os.path.join(os.path.dirname(self.local_cli_path), "fdf")
+        try:
+            os.symlink("odf", fdf_path)
+        except FileExistsError:
+            if not os.path.islink(fdf_path) or os.path.realpath(
+                fdf_path
+            ) != os.path.realpath(self.local_cli_path):
+                raise FileExistsError(
+                    f"FDF alias path {fdf_path} exists but is not a symlink "
+                    f"to {self.local_cli_path}"
+                )
+            log.info(f"FDF alias already exists at {fdf_path}")
+            return
+
+        log.info(f"Created FDF alias: {fdf_path} -> odf")
+
     def _verify_cli_binary(self):
         if not self.check_odf_cli_binary():
             raise AssertionError(
@@ -195,8 +236,8 @@ class ODFCLIRetriever:
 
 
 class ODFCliRunner:
-    def __init__(self) -> None:
-        self.binary_name = os.path.join(config.RUN["bin_dir"], "odf")
+    def __init__(self, binary_name: str = "odf") -> None:
+        self.binary_name = os.path.join(config.RUN["bin_dir"], binary_name)
 
     def run_command(
         self, command_args: Union[str, list], timeout=600
@@ -594,8 +635,9 @@ class ODFCLICephfsSnapRunner(ODFCliRunner):
         rados_namespace=None,
         svg=None,
         filesystem=None,
+        **kwargs,
     ):
-        super().__init__()
+        super().__init__(**kwargs)
         from ocs_ci.ocs.constants import STORAGE_CLIENT_NAME
 
         self.storage_client = storage_client or config.ENV_DATA.get(
@@ -712,6 +754,12 @@ def odf_cli_setup_helper(odf_cli_class=ODFCliRunner, **kwargs):
         odf_cli_retriever.retrieve_odf_cli_binary()
         if not odf_cli_retriever.check_odf_cli_binary():
             raise RuntimeError("Failed to download ODF CLI binary")
+
+    if config.DEPLOYMENT.get("fdf_cluster") and "binary_name" not in kwargs:
+        kwargs["binary_name"] = "fdf"
+
+    if kwargs.get("binary_name") == "fdf":
+        odf_cli_retriever._create_fdf_alias()
 
     # Check and initialize ODFCliRunner
     odf_cli_runner = odf_cli_class(**kwargs)

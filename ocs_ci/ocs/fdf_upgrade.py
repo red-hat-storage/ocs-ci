@@ -259,7 +259,7 @@ class FDFUpgrade(BaseUpgrade):
         with CephHealthMonitor(ceph_cluster):
             self.update_subscription_channel()
             self.trigger_fdf_upgrade()
-            self.fdf_deployment.ensure_install_plan_approval()
+            self.fdf_deployment.ensure_install_plan_approval(600)
             self.monitor_fusion_service_instance()
             self.end_time = time.time()
             self.duration = self.end_time - self.start_time

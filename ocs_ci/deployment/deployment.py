@@ -3,6 +3,7 @@ This module provides base class for different deployment
 platforms like AWS, VMWare, Baremetal etc.
 """
 
+import configparser
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ import base64
 import boto3
 import yaml
 
-from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from ocs_ci.deployment.helpers import storage_class
 from ocs_ci.utility.azure_utils import AZURE as AzureUtil
@@ -66,6 +67,7 @@ from ocs_ci.helpers.dr_helpers import (
     create_service_exporter,
     is_cg_enabled,
     validate_storage_cluster_peer_state,
+    validate_volumegroupsnapshotclass_api_version,
     verify_volsync,
     validate_drpolicy_grouping,
     create_ingress_cert_dr,
@@ -178,10 +180,7 @@ from ocs_ci.utility import (
     pgsql,
     version,
 )
-from ocs_ci.utility.aws import (
-    update_config_from_s3,
-    create_and_attach_sts_role,
-)
+from ocs_ci.utility.aws import create_and_attach_sts_role
 from ocs_ci.utility.multicluster import create_mce_catsrc
 from ocs_ci.utility.operators import NMStateOperator, OADPOperator
 from ocs_ci.utility.retry import retry
@@ -3113,6 +3112,15 @@ class Deployment(object):
                 namespace=constants.MCE_NAMESPACE,
                 resource_name=constants.ADDONDEPLOYMENTCONFIG_HYPERSHIFT_ADDON_DEPLOY_CONFIG,
             )
+            if not addon_deployment_config.check_resource_existence(
+                should_exist=True,
+                timeout=900,
+                resource_name=constants.ADDONDEPLOYMENTCONFIG_HYPERSHIFT_ADDON_DEPLOY_CONFIG,
+            ):
+                raise ResourceNotFoundError(
+                    f"Resource {constants.ADDONDEPLOYMENTCONFIG_HYPERSHIFT_ADDON_DEPLOY_CONFIG} "
+                    f"of kind {constants.ADDONDEPLOYMENTCONFIG} not found in namespace {constants.MCE_NAMESPACE}"
+                )
             existing_spec = addon_deployment_config.get()
             existing_vars = existing_spec.get("spec", {}).get("customizedVariables", [])
 
@@ -3179,7 +3187,7 @@ class Deployment(object):
                     label=pod_label,
                     expected_count=1,
                     namespace=constants.ACM_ADDONS_NAMESPACE_DISCOVERY,
-                    timeout=400,
+                    timeout=900,
                     sleep=10,
                 ):
                     raise ResourceNotFoundError(
@@ -3202,14 +3210,33 @@ class Deployment(object):
         )
         addon_obj = OCP(kind=constants.CLUSTERMANAGEMENTADDON)
 
-        addon_deployment_config.add_label(
-            label=backup_label,
-            resource_name=constants.ADDONDEPLOYMENTCONFIG_ADDON_NS_CONFIG_NAME,
-        )
-        addon_deployment_config.add_label(
-            resource_name=constants.ADDONDEPLOYMENTCONFIG_HYPERSHIFT_ADDON_DEPLOY_CONFIG,
-            label=backup_label,
-        )
+        def _exists(ocp_obj, resource_name):
+            # Only NotFound means the resource is absent; any other error
+            # (authorization, transient API failure) is propagated.
+            try:
+                ocp_obj.get(resource_name=resource_name, silent=True)
+                return True
+            except CommandFailed as ex:
+                if "NotFound" in str(ex):
+                    return False
+                raise
+
+        if _exists(
+            addon_deployment_config,
+            constants.ADDONDEPLOYMENTCONFIG_ADDON_NS_CONFIG_NAME,
+        ):
+            addon_deployment_config.add_label(
+                label=backup_label,
+                resource_name=constants.ADDONDEPLOYMENTCONFIG_ADDON_NS_CONFIG_NAME,
+            )
+        if _exists(
+            addon_deployment_config,
+            constants.ADDONDEPLOYMENTCONFIG_HYPERSHIFT_ADDON_DEPLOY_CONFIG,
+        ):
+            addon_deployment_config.add_label(
+                resource_name=constants.ADDONDEPLOYMENTCONFIG_HYPERSHIFT_ADDON_DEPLOY_CONFIG,
+                label=backup_label,
+            )
 
         for management_addon in [
             "work-manager",
@@ -3217,11 +3244,13 @@ class Deployment(object):
             "cluster-proxy",
             "application-manager",
         ]:
-            addon_obj.add_label(resource_name=management_addon, label=backup_label)
-        klusterlet_config.add_label(
-            label=backup_label,
-            resource_name=constants.KLUSTERLET_CONFIG_MCE_IMPORT_NAME,
-        )
+            if _exists(addon_obj, management_addon):
+                addon_obj.add_label(resource_name=management_addon, label=backup_label)
+        if _exists(klusterlet_config, constants.KLUSTERLET_CONFIG_MCE_IMPORT_NAME):
+            klusterlet_config.add_label(
+                label=backup_label,
+                resource_name=constants.KLUSTERLET_CONFIG_MCE_IMPORT_NAME,
+            )
 
     def deploy_acm_hub_unreleased(self):
         """
@@ -5447,25 +5476,74 @@ class MultiClusterDROperatorsDeploy(object):
                 return True
             return False
 
+        @staticmethod
+        def _are_aws_credentials_valid(access_key, secret_key):
+            """
+            Check whether the given AWS credentials are accepted by AWS
+
+            Args:
+                access_key (str): AWS access key id
+                secret_key (str): AWS secret access key
+
+            Returns:
+                bool: True if the credentials are valid, False otherwise
+
+            """
+            try:
+                boto3.client(
+                    "sts",
+                    aws_access_key_id=access_key,
+                    aws_secret_access_key=secret_key,
+                ).get_caller_identity()
+                return True
+            except ClientError as e:
+                logger.warning(f"AWS credentials validation failed: {e}")
+                return False
+
         def get_meta_access_secret_keys(self):
             """
             Get aws_access_key_id and aws_secret_access_key
             by default we go with AWS, in case of noobaa it should be
             implemented in mcg_meta_obj_store class
 
+            The credentials are looked up in the following order and the first
+            source found is used (the remaining sources are skipped):
+
+            1. AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment
+               variables
+            2. [default] profile of ~/.aws/credentials
+
+            Raises:
+                ACMClusterConfigurationException: if no credentials are found
+                    or the credentials are not accepted by AWS
+
             """
-            try:
-                logger.info("Trying to load AWS credentials")
-                secret_dict = update_config_from_s3().get("AUTH")
-            except (AttributeError, EndpointConnectionError):
-                logger.warning(
-                    "Failed to load credentials from ocs-ci-data.\n"
-                    "Your local AWS credentials might be misconfigured.\n"
-                    "Trying to load credentials from local auth.yaml instead"
+            access_key = os.environ.get("AWS_ACCESS_KEY_ID")
+            secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY")
+            if access_key and secret_key:
+                source = "AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY environment variables"
+            else:
+                source = "~/.aws/credentials"
+                parser = configparser.ConfigParser()
+                parser.read(os.path.expanduser("~/.aws/credentials"))
+                access_key = parser.get("default", "aws_access_key_id", fallback=None)
+                secret_key = parser.get(
+                    "default", "aws_secret_access_key", fallback=None
                 )
-                secret_dict = load_auth_config().get("AUTH", {})
-            self.access_key = secret_dict["AWS"]["AWS_ACCESS_KEY_ID"]
-            self.secret_key = secret_dict["AWS"]["AWS_SECRET_ACCESS_KEY"]
+            if not (access_key and secret_key):
+                raise ACMClusterConfigurationException(
+                    "AWS credentials not found. Set AWS_ACCESS_KEY_ID and "
+                    "AWS_SECRET_ACCESS_KEY environment variables or configure "
+                    "the [default] profile in ~/.aws/credentials"
+                )
+            logger.info(f"Using AWS credentials from {source}")
+            if not self._are_aws_credentials_valid(access_key, secret_key):
+                raise ACMClusterConfigurationException(
+                    f"AWS credentials from {source} are not valid "
+                    "(long-lived IAM user keys are required)"
+                )
+            self.access_key = access_key
+            self.secret_key = secret_key
 
     class mcg_meta_obj_store:
         def __init__(self):
@@ -5714,6 +5792,12 @@ class RDRMultiClusterDROperatorsDeploy(MultiClusterDROperatorsDeploy):
             # validate storage cluster peer state
             validate_storage_cluster_peer_state()
             verify_volsync()
+
+        if odf_running_version >= version.VERSION_4_23:
+            logger.info(
+                "Validating VolumeGroupSnapshotClass apiVersion on managed clusters"
+            )
+            validate_volumegroupsnapshotclass_api_version()
 
         # TODO: Skip backup configuration if the managed clusters under test is client clusters
         #  This configuration is already done for the base clusters and ACM hub while configuring RDR for base clusters.

@@ -892,3 +892,29 @@ class NodeBMCUnreachableError(Exception):
     """
 
     pass
+
+
+class FlashSystemError(Exception):
+    """
+    Raised when a FlashSystem (Spectrum Virtualize) CLI command returns an error.
+    """
+
+    pass
+
+
+class FlashSystemConnectionError(FlashSystemError):
+    """
+    Raised when the SSH session to the FlashSystem management interface cannot
+    be established, or is used before being opened.
+    """
+
+    pass
+
+
+class FlashSystemScopeError(FlashSystemError):
+    """
+    Raised when a volume is not a member of the configured PBHA storage
+    partition, so operating on it would reach outside the test's blast radius.
+    """
+
+    pass

@@ -40,6 +40,7 @@ from ocs_ci.utility.utils import (
     convert_device_size,
     get_az_count,
     mask_secrets,
+    should_probe_cluster,
 )
 from ocs_ci.ocs import machine
 from ocs_ci.ocs.resources import pod
@@ -445,9 +446,17 @@ def drain_nodes(node_names, timeout=1800, disable_eviction=False):
                 timeout=timeout,
             )
     except TimeoutExpired:
-        ct_pod = pod.get_ceph_tools_pod()
-        ceph_status = ct_pod.exec_cmd_on_pod("ceph status", out_yaml_format=False)
-        log.error(f"Drain command failed to complete. Ceph status: {ceph_status}")
+        try:
+            ct_pod = pod.get_ceph_tools_pod(skip_creating_pod=True)
+            ceph_status = ct_pod.exec_cmd_on_pod("ceph status", out_yaml_format=False)
+            log.error(f"Drain command failed to complete. Ceph status: {ceph_status}")
+        except (
+            exceptions.CephToolBoxNotFoundException,
+            exceptions.NoRunningCephToolBoxException,
+            CommandFailed,
+            TimeoutExpired,
+        ):
+            log.warning("Cannot collect Ceph status after drain timeout", exc_info=True)
         # TODO: Add re-balance status once pull/1679 is merged
         raise
 
@@ -1545,6 +1554,13 @@ def get_worker_nodes(skip_master_nodes=None):
 
     """
     from ocs_ci.ocs.cluster import is_hci_provider_cluster
+
+    # Fresh OCP deploy: kubeconfig not present yet — no workers to query
+    if not should_probe_cluster():
+        log.info(
+            "Skipping get_worker_nodes: kubeconfig not available during fresh OCP deploy"
+        )
+        return []
 
     label = "node-role.kubernetes.io/worker"
     ocp_node_obj = ocp.OCP(kind=constants.NODE)
@@ -3863,6 +3879,13 @@ def check_cluster_resources(ram_gb=65, cpu_cores=6):
     Returns:
         bool: True if resources are sufficient, False otherwise.
     """
+    # Fresh OCP deploy: kubeconfig not present yet — don't block on capacity
+    if not should_probe_cluster():
+        log.info(
+            "Skipping cluster resource check: kubeconfig not available during "
+            "fresh OCP deploy"
+        )
+        return True
     try:
         free_ram, free_cpu, breakdown = get_cluster_resource_capacity()
 
