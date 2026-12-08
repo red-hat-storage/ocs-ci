@@ -846,11 +846,11 @@ class TestVirtualMachineLifecycle(ManageTest):
         test_data = "OCS CI test data for checksum verification"
 
         child = self._login_to_vm_console(vm_name, namespace, vm_username, vm_password)
-
-        md5sum = self._calculate_vm_file_md5sum(child, test_file, test_data)
-
-        child.send("\x1d")
-        child.close()
+        try:
+            md5sum = self._calculate_vm_file_md5sum(child, test_file, test_data)
+            child.send("\x1d")
+        finally:
+            child.close()
 
         assert md5sum, "md5sum value is empty — data write or checksum failed"
         logger.info(f"VM data md5sum checksum stored: {md5sum}")
@@ -905,9 +905,13 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         self._wait_for_vmi_agent_connected(vm_name, namespace)
         child = self._login_to_vm_console(vm_name, namespace, vm_username, vm_password)
-        original_md5sum = self._calculate_vm_file_md5sum(child, test_file, test_data)
-        child.send("\x1d")
-        child.close()
+        try:
+            original_md5sum = self._calculate_vm_file_md5sum(
+                child, test_file, test_data
+            )
+            child.send("\x1d")
+        finally:
+            child.close()
 
         assert original_md5sum, "md5sum value is empty — data write or checksum failed"
         logger.info(f"Original VM md5sum: {original_md5sum}")
@@ -941,12 +945,14 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         logger.info("Modifying VM data — appending to test file via console")
         child = self._login_to_vm_console(vm_name, namespace, vm_username, vm_password)
-        child.sendline(f'echo "Data modified after snapshot" >> {test_file}')
-        child.expect(r"\]\$\s", timeout=30)
-        logger.info("Data modification appended to test file")
-        modified_md5sum = self._calculate_vm_file_md5sum(child, test_file)
-        child.send("\x1d")
-        child.close()
+        try:
+            child.sendline(f'echo "Data modified after snapshot" >> {test_file}')
+            child.expect(r"\]\$\s", timeout=30)
+            logger.info("Data modification appended to test file")
+            modified_md5sum = self._calculate_vm_file_md5sum(child, test_file)
+            child.send("\x1d")
+        finally:
+            child.close()
 
         assert modified_md5sum, "md5sum after modification is empty"
         assert modified_md5sum != original_md5sum, (
@@ -1009,9 +1015,11 @@ class TestVirtualMachineLifecycle(ManageTest):
         self._wait_for_vmi_agent_connected(vm_name, namespace)
 
         child = self._login_to_vm_console(vm_name, namespace, vm_username, vm_password)
-        restored_md5sum = self._calculate_vm_file_md5sum(child, test_file)
-        child.send("\x1d")
-        child.close()
+        try:
+            restored_md5sum = self._calculate_vm_file_md5sum(child, test_file)
+            child.send("\x1d")
+        finally:
+            child.close()
 
         logger.info(f"Original md5sum : {original_md5sum}")
         logger.info(f"Restored md5sum : {restored_md5sum}")
@@ -1068,9 +1076,13 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         self._wait_for_vmi_agent_connected(vm_name, namespace)
         child = self._login_to_vm_console(vm_name, namespace, vm_username, vm_password)
-        original_md5sum = self._calculate_vm_file_md5sum(child, test_file, test_data)
-        child.send("\x1d")
-        child.close()
+        try:
+            original_md5sum = self._calculate_vm_file_md5sum(
+                child, test_file, test_data
+            )
+            child.send("\x1d")
+        finally:
+            child.close()
 
         assert original_md5sum, "md5sum value is empty — data write or checksum failed"
         logger.info(f"Original VM md5sum: {original_md5sum}")
@@ -1126,14 +1138,14 @@ class TestVirtualMachineLifecycle(ManageTest):
             vm_username,
             vm_password,
         )
-
-        # Pass no test_data — the file was written to the parent VM's disk and
-        # should be present on the clone unchanged.  The helper first asserts
-        # the file exists, then reads its md5sum without overwriting it.
-        clone_md5sum = self._calculate_vm_file_md5sum(child, test_file)
-
-        child.send("\x1d")
-        child.close()
+        try:
+            # Pass no test_data — the file was written to the parent VM's disk and
+            # should be present on the clone unchanged.  The helper first asserts
+            # the file exists, then reads its md5sum without overwriting it.
+            clone_md5sum = self._calculate_vm_file_md5sum(child, test_file)
+            child.send("\x1d")
+        finally:
+            child.close()
 
         logger.info(f"Original VM md5sum : {original_md5sum}")
         logger.info(f"Cloned VM md5sum   : {clone_md5sum}")

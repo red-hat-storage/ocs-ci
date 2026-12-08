@@ -345,25 +345,6 @@ class VirtualMachineUI(PageNavigator):
         self.do_click(self.vm_loc["actions_stop_option"], enable_screenshot=True)
         logger.info("Clicked Stop")
 
-    def click_virtual_machines_tab_and_open_vm(self, vm_name):
-        """
-        Click the "Virtual machines" tab on the VirtualMachines page to show
-        the list, then click the VM name link to open its detail page.
-
-        Args:
-            vm_name (str): Name of the VirtualMachine to click.
-        """
-        logger.info("Clicking 'Virtual machines' tab to show the VM list")
-        self.do_click(self.vm_loc["virtual_machines_list_tab"])
-        self.page_has_loaded()
-
-        self.do_click(
-            format_locator(self.vm_loc["vm_left_tree_link_tmpl"], vm_name=vm_name)
-        )
-        logger.info(f"Clicked VM '{vm_name}'")
-        self.page_has_loaded()
-        logger.info(f"VM detail page for '{vm_name}' loaded")
-
     def click_actions_clone(self):
         """
         From an open Actions menu click Clone to open the Clone popup.
@@ -404,6 +385,7 @@ class VirtualMachineUI(PageNavigator):
         and wait for the dialog to close before returning.
 
         """
+        logger.info("Clicking Clone submit button")
         self.do_click(self.vm_loc["clone_submit_button"], enable_screenshot=True)
         logger.info("Clicked Clone submit button — waiting for dialog to close...")
 
@@ -549,21 +531,28 @@ class VirtualMachineUI(PageNavigator):
         Returns:
             str: The destination volume name.
         """
+        logger.info("Clicking 'Add volume' button on Boot source page")
         self.do_click(self.vm_loc["boot_source_add_volume_button"])
         logger.info("Clicked 'Add volume' button on Boot source page")
 
+        logger.info("Opening Source type dropdown")
         self.do_click(self.vm_loc["add_volume_source_type_dropdown"])
         logger.info("Opened Source type dropdown")
 
         wait_for_element_to_be_visible(
             locator=self.vm_loc["add_volume_source_use_existing_volume"], timeout=10
         )
+        logger.info("Selecting 'Volume / Use volume already available on the cluster'")
         self.do_click(self.vm_loc["add_volume_source_use_existing_volume"])
         logger.info("Selected 'Volume / Use volume already available on the cluster'")
 
+        logger.info("Opening Volume project dropdown")
         self.do_click(self.vm_loc["add_volume_project_dropdown"])
         logger.info("Opened Volume project dropdown")
 
+        logger.info(
+            "Typing 'openshift-virtualization-os-images' in Volume project search"
+        )
         self.do_send_keys(
             self.vm_loc["add_volume_project_search_input"],
             "openshift-virtualization-os-images",
@@ -572,6 +561,7 @@ class VirtualMachineUI(PageNavigator):
             "Typed 'openshift-virtualization-os-images' in Volume project search"
         )
 
+        logger.info("Selecting 'openshift-virtualization-os-images' project")
         self.do_click(
             format_locator(
                 self.vm_loc["add_volume_project_option_tmpl"],
@@ -580,6 +570,7 @@ class VirtualMachineUI(PageNavigator):
         )
         logger.info("Selected 'openshift-virtualization-os-images' project")
 
+        logger.info("Opening Volume name dropdown")
         self.do_click(self.vm_loc["add_volume_name_dropdown"])
         logger.info("Opened Volume name dropdown")
 
@@ -587,12 +578,16 @@ class VirtualMachineUI(PageNavigator):
         wait_for_element_to_be_visible(locator=first_centos_loc, timeout=20)
         first_centos_els = self.get_elements(first_centos_loc)
         selected_vol_text = first_centos_els[0].text.strip() if first_centos_els else ""
+        logger.info(
+            f"Selecting Volume name: '{selected_vol_text}' (first centos-stream)"
+        )
         self.do_click(first_centos_loc)
         logger.info(
             f"Selected Volume name: '{selected_vol_text}' (first centos-stream)"
         )
 
         dest_volume_name = f"{vm_name}-volume"
+        logger.info(f"Entering destination Volume name: '{dest_volume_name}'")
         self.scroll_into_view(self.vm_loc["add_volume_destination_name_input"])
         self.do_clear(self.vm_loc["add_volume_destination_name_input"])
         self.do_send_keys(
@@ -600,13 +595,16 @@ class VirtualMachineUI(PageNavigator):
         )
         logger.info(f"Entered destination Volume name: '{dest_volume_name}'")
 
+        logger.info("Opening StorageClass dropdown")
         self.scroll_into_view(self.vm_loc["add_volume_storageclass_dropdown"])
         self.do_click(self.vm_loc["add_volume_storageclass_dropdown"])
         logger.info("Opened StorageClass dropdown")
 
+        logger.info("Selecting StorageClass ending with '-vm'")
         self.do_click(self.vm_loc["add_volume_storageclass_vm_option"])
         logger.info("Selected StorageClass ending with '-vm'")
 
+        logger.info("Clicking Save in Add Volume dialog")
         self.scroll_into_view(self.vm_loc["add_volume_save_button"])
         self.do_click(self.vm_loc["add_volume_save_button"])
         logger.info("Clicked Save in Add Volume dialog")
