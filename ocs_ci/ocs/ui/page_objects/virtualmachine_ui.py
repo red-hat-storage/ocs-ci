@@ -3,7 +3,10 @@ VirtualMachine UI Page Object for OpenShift Virtualization
 """
 
 import logging
-import time
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from ocs_ci.ocs.ui.base_ui import SeleniumDriver
+from ocs_ci.utility.utils import TimeoutSampler
 from selenium.common.exceptions import (
     NoSuchElementException,
     TimeoutException,
@@ -71,6 +74,7 @@ class VirtualMachineUI(PageNavigator):
         self.page_has_loaded()
         logger.info("Page loaded — waiting up to 60 s for welcome modal")
         self.dismiss_welcome_modal_if_present(wait_for_modal=True, timeout=60)
+        return self
 
     def dismiss_welcome_modal_if_present(self, wait_for_modal=False, timeout=15):
         """
@@ -83,15 +87,12 @@ class VirtualMachineUI(PageNavigator):
         """
         locator = self.vm_loc["modal_close_button"]
         if wait_for_modal:
-            end = time.time() + timeout
-            while time.time() < end:
-                els = self.get_elements(locator)
-                if els and els[0].is_displayed():
-                    self.do_click(locator)
-                    logger.info("Dismissed modal")
-                    return
-                time.sleep(1)
-            logger.info("No modal appeared within timeout")
+            try:
+                wait_for_element_to_be_visible(locator, timeout=timeout)
+                self.do_click(locator)
+                logger.info("Dismissed modal")
+            except TimeoutException:
+                logger.info("No modal appeared within timeout")
             return
         els = self.get_elements(locator)
         if els and els[0].is_displayed():
@@ -119,7 +120,7 @@ class VirtualMachineUI(PageNavigator):
         Dismisses any blocking welcome modal before attempting the click
         """
 
-        self.dismiss_welcome_modal_if_present(wait_for_modal=True, timeout=60)
+        self.dismiss_welcome_modal_if_present()
         try:
             self.do_click(self.vm_loc["create_vm_button"])
         except WebDriverException:
@@ -216,8 +217,9 @@ class VirtualMachineUI(PageNavigator):
 
         latest = max(elements, key=_version)
         selected_text = latest.text.strip()
+        logger.info(f"Selecting boot volume: {selected_text} (latest centos-stream)")
         latest.click()
-        logger.info(f"Clicked boot volume: {selected_text} (latest centos-stream)")
+        logger.info(f"Selected boot volume: {selected_text}")
 
     def edit_rootdisk_storageclass_to_vm(self):
         """
@@ -293,21 +295,23 @@ class VirtualMachineUI(PageNavigator):
     def ensure_cloned_vm_running(self):
         """
         After clone submission the UI lands on the cloned VM detail page.
-        Check whether the VM reaches Running within 4 minutes (240 s).
-        If it is Stopped instead, start it via Actions > Control > Start
-        and wait for Running.
+        Check whether the VM reaches Running or Stopped within 6 minutes.
+        If Stopped, start it via Actions > Control > Start and wait for Running.
+        If Running, return immediately.
         """
         logger.info("Checking cloned VM status (up to 4 min for Running)...")
-        end = time.time() + 240
-        while time.time() < end:
+
+        # Keep checking both Running and Stopped until one appears
+        for sample in TimeoutSampler(timeout=360, sleep=3, func=lambda: None):
             running_els = self.get_elements(self.vm_loc["vm_status_running"])
             running = bool(running_els) and running_els[0].is_displayed()
-            stopped_els = self.get_elements(self.vm_loc["vm_status_stopped"])
-            stopped = bool(stopped_els) and stopped_els[0].is_displayed()
 
             if running:
                 logger.info("Cloned VM is already Running")
                 return
+
+            stopped_els = self.get_elements(self.vm_loc["vm_status_stopped"])
+            stopped = bool(stopped_els) and stopped_els[0].is_displayed()
 
             if stopped:
                 logger.info(
@@ -319,15 +323,15 @@ class VirtualMachineUI(PageNavigator):
                 self.wait_for_vm_running()
                 return
 
-            time.sleep(3)
-
-        logger.info("Status not yet visible after 4 min — waiting for Running...")
-        self.wait_for_vm_running()
+        raise TimeoutExpiredError(
+            "Cloned VM status did not appear (neither Running nor Stopped) within 6 minutes"
+        )
 
     def click_actions_menu(self):
         """
         Click on Actions menu on the VM detail page.
         """
+        logger.info("Clicking Actions menu")
         self.do_click(self.vm_loc["actions_button"])
         logger.info("Clicked Actions menu")
 
@@ -364,6 +368,7 @@ class VirtualMachineUI(PageNavigator):
         """
         From an open Actions menu click Clone to open the Clone popup.
         """
+        logger.info("Clicking Clone from Actions menu")
         self.do_click(self.vm_loc["actions_clone_option"])
         logger.info("Clicked Clone from Actions menu")
 
@@ -404,15 +409,17 @@ class VirtualMachineUI(PageNavigator):
 
         # Wait up to 3 minutes for the clone dialog to disappear.
         dialog_loc = self.vm_loc["dialog_overlay"]
-        end = time.time() + 180
-        while time.time() < end:
-            els = self.get_elements(dialog_loc)
-            if not els or not any(e.is_displayed() for e in els):
-                logger.info("Clone dialog closed — navigation to clone VM started")
-                return
-            time.sleep(2)
+        driver = SeleniumDriver()
 
-        logger.warning("Clone dialog did not close within 3 min — proceeding anyway")
+        try:
+            WebDriverWait(driver, 180).until(
+                EC.invisibility_of_element_located(dialog_loc)
+            )
+            logger.info("Clone dialog closed — navigation to clone VM started")
+        except TimeoutException:
+            logger.warning(
+                "Clone dialog did not close within 3 min — proceeding anyway"
+            )
 
     def click_actions_control_then_start(self):
         """
@@ -429,6 +436,7 @@ class VirtualMachineUI(PageNavigator):
         From an open Actions menu click 'Take snapshot' to open the Take
         snapshot popup.
         """
+        logger.info("Clicking 'Take snapshot' from Actions menu")
         self.do_click(self.vm_loc["actions_take_snapshot_option"])
         logger.info("Clicked 'Take snapshot' from Actions menu")
 
@@ -437,6 +445,7 @@ class VirtualMachineUI(PageNavigator):
         Click the 'Save' button inside the 'Take snapshot' popup.
         The snapshot name is auto-filled so no input is required.
         """
+        logger.info("Clicking Save in Take snapshot popup")
         self.do_click(self.vm_loc["take_snapshot_save_button"], enable_screenshot=True)
         logger.info("Clicked Save in Take snapshot popup")
 
@@ -444,6 +453,7 @@ class VirtualMachineUI(PageNavigator):
         """
         Click the 'Snapshots' tab on the VM detail page.
         """
+        logger.info("Clicking Snapshots tab")
         self.do_click(self.vm_loc["vm_detail_snapshots_tab"])
         logger.info("Clicked Snapshots tab")
 
@@ -451,6 +461,7 @@ class VirtualMachineUI(PageNavigator):
         """
         Click the 'Overview' tab on the VM detail page.
         """
+        logger.info("Clicking Overview tab")
         self.do_click(self.vm_loc["vm_detail_overview_tab"])
         logger.info("Clicked Overview tab")
         self.page_has_loaded()
@@ -479,9 +490,11 @@ class VirtualMachineUI(PageNavigator):
         'Restore VirtualMachine from snapshot'.
         """
         self.scroll_into_view(self.vm_loc["snapshot_kebab_button"])
+        logger.info("Clicking snapshot row kebab menu")
         self.do_click(self.vm_loc["snapshot_kebab_button"])
         logger.info("Clicked snapshot row kebab menu")
 
+        logger.info("Clicking 'Restore VirtualMachine from snapshot'")
         self.do_click(self.vm_loc["snapshot_kebab_restore_option"])
         logger.info("Clicked 'Restore VirtualMachine from snapshot'")
 
@@ -489,6 +502,7 @@ class VirtualMachineUI(PageNavigator):
         """
         Click the 'Restore' button in the 'Restore snapshot' confirmation popup.
         """
+        logger.info("Clicking Restore in confirmation popup")
         self.do_click(self.vm_loc["restore_snapshot_confirm_button"])
         logger.info("Clicked Restore in confirmation popup")
 
@@ -505,13 +519,11 @@ class VirtualMachineUI(PageNavigator):
             f"Waiting up to {timeout} s for VM status to reach Stopped "
             "(may pass through WaitingForVolumeBinding)..."
         )
-        end = time.time() + timeout
-        while time.time() < end:
+        for sample in TimeoutSampler(timeout=timeout, sleep=5, func=lambda: None):
             stopped_els = self.get_elements(self.vm_loc["vm_status_stopped"])
             if stopped_els and stopped_els[0].is_displayed():
                 logger.info("VM status is now: Stopped")
                 return
-            time.sleep(15)
         raise TimeoutExpiredError(f"VM did not reach Stopped status within {timeout} s")
 
     def add_boot_volume_via_dialog(self, vm_name):
@@ -614,6 +626,7 @@ class VirtualMachineUI(PageNavigator):
             self.vm_loc["boot_volume_row_by_name_tmpl"], volume_name=volume_name
         )
         wait_for_element_to_be_visible(locator=locator, timeout=30)
+        logger.info(f"Selecting boot volume row: '{volume_name}'")
         self.do_click(locator)
         logger.info(f"Selected boot volume row: '{volume_name}'")
 
@@ -633,13 +646,14 @@ class VirtualMachineUI(PageNavigator):
         clone_loc = self.vm_loc["boot_volume_clone_in_progress"]
 
         # Phase 1: wait up to 60 s for the badge to appear.
-        appear_deadline = time.time() + 60
-        while time.time() < appear_deadline:
+        badge_appeared = False
+        for sample in TimeoutSampler(timeout=60, sleep=2, func=lambda: None):
             if any(e.is_displayed() for e in self.get_elements(clone_loc)):
                 logger.info("'Clone in progress' badge detected")
+                badge_appeared = True
                 break
-            time.sleep(5)
-        else:
+
+        if not badge_appeared:
             logger.info(
                 "'Clone in progress' badge never appeared — clone already finished"
             )
@@ -647,8 +661,7 @@ class VirtualMachineUI(PageNavigator):
 
         # Phase 2: poll until the badge disappears.
         logger.info(f"Waiting up to {timeout} s for 'Clone in progress' to finish...")
-        end = time.time() + timeout
-        while time.time() < end:
+        for sample in TimeoutSampler(timeout=timeout, sleep=5, func=lambda: None):
             try:
                 els = self.get_elements(clone_loc)
             except NoSuchElementException:
@@ -656,7 +669,7 @@ class VirtualMachineUI(PageNavigator):
             if not els or not any(e.is_displayed() for e in els):
                 logger.info("'Clone in progress' badge is gone — volume is ready")
                 return
-            time.sleep(15)
+
         raise TimeoutExpiredError(
             f"'Clone in progress' did not finish within {timeout} s"
         )
