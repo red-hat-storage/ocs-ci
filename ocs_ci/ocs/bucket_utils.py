@@ -2,6 +2,8 @@
 Helper functions file for working with object buckets
 """
 
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -1450,7 +1452,7 @@ def check_pv_backingstore_type(
     return res.stdout.decode()
 
 
-def create_multipart_upload(s3_obj, bucketname, object_key):
+def create_multipart_upload(s3_obj, bucketname, object_key, **kwargs):
     """
     Initiates Multipart Upload
 
@@ -1458,12 +1460,16 @@ def create_multipart_upload(s3_obj, bucketname, object_key):
         s3_obj (obj): MCG or OBC object
         bucketname (str): Name of the bucket on which multipart upload to be initiated on
         object_key (str): Unique object Identifier
+        **kwargs: Additional boto3 create_multipart_upload parameters, e.g.
+            ChecksumAlgorithm="SHA512"
 
     Returns:
         str : Multipart Upload-ID
 
     """
-    mpu = s3_obj.s3_client.create_multipart_upload(Bucket=bucketname, Key=object_key)
+    mpu = s3_obj.s3_client.create_multipart_upload(
+        Bucket=bucketname, Key=object_key, **kwargs
+    )
     upload_id = mpu["UploadId"]
     return upload_id
 
@@ -1649,6 +1655,46 @@ def delete_bucket_policy(s3_obj, bucketname):
 
     """
     return s3_obj.s3_client.delete_bucket_policy(Bucket=bucketname)
+
+
+def sha512_b64(data):
+    """
+    Compute the base64-encoded SHA512 digest of ``data``.
+
+    S3 flexible-checksum headers (``x-amz-checksum-sha512``) carry the base64
+    encoding of the raw binary digest, which is exactly the form S3 echoes back
+    in ``ChecksumSHA512`` on PUT/HEAD/GetObjectAttributes responses.
+
+    Args:
+        data (bytes): The content to hash
+
+    Returns:
+        str: base64-encoded SHA512 digest
+
+    """
+    return base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
+
+
+def composite_sha512_b64(part_digests):
+    """
+    Compute the S3 COMPOSITE object-level SHA512 checksum from the raw per-part
+    digests.
+
+    For a multipart upload created with ``ChecksumType=COMPOSITE`` (the default
+    when a ChecksumAlgorithm is supplied), the object-level checksum is the
+    checksum-of-checksums: SHA512 of the concatenation of the raw part digests,
+    base64-encoded, with a ``-<number-of-parts>`` suffix.
+
+    Args:
+        part_digests (list): Ordered list of raw (bytes) SHA512 part digests
+
+    Returns:
+        str: base64-encoded composite digest with the ``-N`` part-count suffix
+
+    """
+    concatenated = b"".join(part_digests)
+    digest = base64.b64encode(hashlib.sha512(concatenated).digest()).decode("ascii")
+    return f"{digest}-{len(part_digests)}"
 
 
 @retry(boto3exception.ClientError, tries=4, delay=15)
@@ -2340,7 +2386,7 @@ def s3_get_object_acl(s3_obj, bucketname, object_key):
     return s3_obj.s3_client.get_object_acl(Bucket=bucketname, Key=object_key)
 
 
-def s3_head_object(s3_obj, bucketname, object_key, if_match=None):
+def s3_head_object(s3_obj, bucketname, object_key, if_match=None, **kwargs):
     """
     Boto3 client based head_object operation to retrieve only metadata
 
@@ -2350,6 +2396,8 @@ def s3_head_object(s3_obj, bucketname, object_key, if_match=None):
         object_key (str): Unique object Identifier for copied object
         if_match (str): Return the object only if its entity tag (ETag)
                         is the same as the one specified,
+        **kwargs: Additional boto3 head_object parameters, e.g.
+            ChecksumMode="ENABLED" to return the stored checksum
 
     Returns:
         dict : head object response
@@ -2357,10 +2405,38 @@ def s3_head_object(s3_obj, bucketname, object_key, if_match=None):
     """
     if if_match:
         return s3_obj.s3_client.head_object(
-            Bucket=bucketname, Key=object_key, IfMatch=if_match
+            Bucket=bucketname, Key=object_key, IfMatch=if_match, **kwargs
         )
     else:
-        return s3_obj.s3_client.head_object(Bucket=bucketname, Key=object_key)
+        return s3_obj.s3_client.head_object(Bucket=bucketname, Key=object_key, **kwargs)
+
+
+def s3_get_object_attributes(
+    s3_obj, bucketname, object_key, object_attributes, **kwargs
+):
+    """
+    Boto3 client based get_object_attributes operation to retrieve object
+    metadata such as checksum, ETag, size and part information.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Unique object Identifier
+        object_attributes (list): Attributes to return, e.g.
+            ["Checksum", "ObjectParts", "ObjectSize", "ETag", "StorageClass"]
+        **kwargs: Additional boto3 get_object_attributes parameters, e.g.
+            VersionId, MaxParts, PartNumberMarker
+
+    Returns:
+        dict : get object attributes response
+
+    """
+    return s3_obj.s3_client.get_object_attributes(
+        Bucket=bucketname,
+        Key=object_key,
+        ObjectAttributes=object_attributes,
+        **kwargs,
+    )
 
 
 def s3_head_bucket(s3_obj, bucketname):
