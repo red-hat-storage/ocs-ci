@@ -24,28 +24,12 @@ logger = logging.getLogger(__name__)
 @skipif_ocs_version("<4.11")
 class TestPvcEvictCephClients:
     """
-    Test the ceph-fs PVC (RWX) mount with the following scenarios involving evict ceph-fs clients:
-    1. When two pods tries to mount the same PVC and scheduled on same node
-    2. When two pods tries to mount the same PVC and scheduled on different node
+    Test the ceph-fs PVC (RWX) mount with the following scenario involving evict ceph-fs clients:
+    1. When two pods tries to mount the same PVC and scheduled on different node
     """
 
-    @pytest.mark.parametrize(
-        argnames=["node"],
-        argvalues=[
-            pytest.param(
-                "same",
-                marks=[
-                    pytest.mark.skip(reason="This test is invalid"),
-                    pytest.mark.polarion_id("OCS-3985"),
-                ],
-            ),
-            pytest.param(
-                "different",
-                marks=[pytest.mark.polarion_id("OCS-3984")],
-            ),
-        ],
-    )
-    def test_pvc_evict_ceph_clients(self, node, pvc_factory, pod_factory):
+    @pytest.mark.polarion_id("OCS-3984")
+    def test_pvc_evict_ceph_clients(self, pvc_factory, pod_factory):
         worker_nodes = get_worker_nodes()
 
         # create a RWX PVC
@@ -93,10 +77,9 @@ class TestPvcEvictCephClients:
         else:
             logger.info("Clients are evicted successfully!")
 
-        # running second pod on same/different node
-        if node == "different":
-            worker_nodes.remove(selected_node)
-            selected_node = random.choice(worker_nodes)
+        # running second pod on a different node
+        worker_nodes.remove(selected_node)
+        selected_node = random.choice(worker_nodes)
 
         logger.info(f"Running second pod on {selected_node} node")
         second_pod_obj = pod_factory(
