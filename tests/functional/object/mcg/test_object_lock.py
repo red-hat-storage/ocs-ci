@@ -12,7 +12,7 @@ from uuid import uuid4
 import botocore.exceptions
 
 from ocs_ci.framework.pytest_customization.marks import (
-    tier1,
+    tier2,
     red_squad,
     runs_on_provider,
     mcg,
@@ -29,7 +29,7 @@ from ocs_ci.ocs.bucket_utils import (
     s3_put_object_legal_hold,
     s3_get_object_legal_hold,
     verify_object_lock_protection,
-    create_multipart_with_retention,
+    create_multipart,
     s3_delete_object,
     s3_list_object_versions,
     s3_put_bucket_versioning,
@@ -56,7 +56,7 @@ class TestObjectLockGovernance(MCGTest):
     retention modification, delete protection, legal hold, lifecycle, and cleanup.
     """
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_ibm_cloud_managed
     @polarion_id("OCS-8473")
@@ -147,26 +147,26 @@ class TestObjectLockGovernance(MCGTest):
 
         logger.info("Uploading multipart object C (inherits 30d GOVERNANCE)")
         retain_30d = datetime.utcnow() + timedelta(days=30)
-        response_c, version_c, _ = create_multipart_with_retention(
+        response_c, version_c, _ = create_multipart(
             mcg_obj_session,
             awscli_pod,
             bucket_name,
             "multipart-c",
             multipart_file,
-            "GOVERNANCE",
-            retain_30d,
+            retention_mode="GOVERNANCE",
+            retain_until_date=retain_30d,
         )
 
         logger.info("Uploading multipart object D (explicit 1d COMPLIANCE)")
         retain_1d = datetime.utcnow() + timedelta(days=1)
-        response_d, version_d, _ = create_multipart_with_retention(
+        response_d, version_d, _ = create_multipart(
             mcg_obj_session,
             awscli_pod,
             bucket_name,
             "multipart-d",
             multipart_file,
-            "COMPLIANCE",
-            retain_1d,
+            retention_mode="COMPLIANCE",
+            retain_until_date=retain_1d,
         )
 
         logger.test_step("Bypass testing - Verifying bypass with admin credentials")
@@ -415,7 +415,7 @@ class TestObjectLockCompliance(MCGTest):
         request.addfinalizer(cleanup)
         return add_hold
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_ibm_cloud_managed
     @polarion_id("OCS-8474")

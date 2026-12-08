@@ -1838,7 +1838,7 @@ def s3_list_object_versions(s3_obj, bucketname, prefix=""):
 
 
 def s3_put_object_lock_configuration(
-    s3_obj, bucketname, mode="GOVERNANCE", days=None, years=None, s3_client=None
+    s3_obj, bucketname, mode="GOVERNANCE", days=None, years=None
 ):
     """
     Enable Object Lock on a bucket with default retention.
@@ -1849,7 +1849,6 @@ def s3_put_object_lock_configuration(
         mode (str): 'GOVERNANCE' or 'COMPLIANCE'
         days (int, optional): Default retention days
         years (int, optional): Default retention years
-        s3_client: Any s3 client resource
 
     Returns:
         dict: PutObjectLockConfiguration response
@@ -1867,26 +1866,23 @@ def s3_put_object_lock_configuration(
         if years:
             config["Rule"]["DefaultRetention"]["Years"] = years
 
-    client = s3_client if s3_client else s3_obj.s3_client
-    return client.put_object_lock_configuration(
+    return s3_obj.s3_client.put_object_lock_configuration(
         Bucket=bucketname, ObjectLockConfiguration=config
     )
 
 
-def s3_get_object_lock_configuration(s3_obj, bucketname, s3_client=None):
+def s3_get_object_lock_configuration(s3_obj, bucketname):
     """
     Get Object Lock configuration for a bucket.
 
     Args:
         s3_obj (obj): MCG or OBC object
         bucketname (str): Name of the bucket
-        s3_client: Any s3 client resource
 
     Returns:
         dict: GetObjectLockConfiguration response
     """
-    client = s3_client if s3_client else s3_obj.s3_client
-    return client.get_object_lock_configuration(Bucket=bucketname)
+    return s3_obj.s3_client.get_object_lock_configuration(Bucket=bucketname)
 
 
 def s3_put_object_retention(
@@ -1897,7 +1893,6 @@ def s3_put_object_retention(
     retain_until_date,
     version_id=None,
     bypass_governance_retention=False,
-    s3_client=None,
 ):
     """
     Set retention on an object.
@@ -1910,7 +1905,6 @@ def s3_put_object_retention(
         retain_until_date (datetime): Retention expiration date
         version_id (str, optional): Specific version to set retention on
         bypass_governance_retention (bool): Bypass GOVERNANCE mode retention
-        s3_client: Any s3 client resource
 
     Returns:
         dict: PutObjectRetention response
@@ -1919,8 +1913,6 @@ def s3_put_object_retention(
         s3_put_object_retention(mcg_obj, "bucket", "key", "GOVERNANCE", retain_date)
 
     """
-    client = s3_client if s3_client else s3_obj.s3_client
-
     kwargs = {
         "Bucket": bucketname,
         "Key": object_key,
@@ -1933,12 +1925,10 @@ def s3_put_object_retention(
     if bypass_governance_retention:
         kwargs["BypassGovernanceRetention"] = True
 
-    return client.put_object_retention(**kwargs)
+    return s3_obj.s3_client.put_object_retention(**kwargs)
 
 
-def s3_get_object_retention(
-    s3_obj, bucketname, object_key, version_id=None, s3_client=None
-):
+def s3_get_object_retention(s3_obj, bucketname, object_key, version_id=None):
     """
     Get retention configuration for an object.
 
@@ -1947,23 +1937,18 @@ def s3_get_object_retention(
         bucketname (str): Name of the bucket
         object_key (str): Object key
         version_id (str, optional): Specific version
-        s3_client: Any s3 client resource
 
     Returns:
         dict: GetObjectRetention response with 'Retention' key
     """
-    client = s3_client if s3_client else s3_obj.s3_client
-
     kwargs = {"Bucket": bucketname, "Key": object_key}
     if version_id:
         kwargs["VersionId"] = version_id
 
-    return client.get_object_retention(**kwargs)
+    return s3_obj.s3_client.get_object_retention(**kwargs)
 
 
-def s3_put_object_legal_hold(
-    s3_obj, bucketname, object_key, status, version_id=None, s3_client=None
-):
+def s3_put_object_legal_hold(s3_obj, bucketname, object_key, status, version_id=None):
     """
     Set legal hold status on an object.
 
@@ -1973,13 +1958,10 @@ def s3_put_object_legal_hold(
         object_key (str): Object key
         status (str): 'ON' or 'OFF'
         version_id (str, optional): Specific version
-        s3_client: Any s3 client resource
 
     Returns:
         dict: PutObjectLegalHold response
     """
-    client = s3_client if s3_client else s3_obj.s3_client
-
     kwargs = {
         "Bucket": bucketname,
         "Key": object_key,
@@ -1989,12 +1971,10 @@ def s3_put_object_legal_hold(
     if version_id:
         kwargs["VersionId"] = version_id
 
-    return client.put_object_legal_hold(**kwargs)
+    return s3_obj.s3_client.put_object_legal_hold(**kwargs)
 
 
-def s3_get_object_legal_hold(
-    s3_obj, bucketname, object_key, version_id=None, s3_client=None
-):
+def s3_get_object_legal_hold(s3_obj, bucketname, object_key, version_id=None):
     """
     Get legal hold status for an object.
 
@@ -2003,18 +1983,15 @@ def s3_get_object_legal_hold(
         bucketname (str): Name of the bucket
         object_key (str): Object key
         version_id (str, optional): Specific version
-        s3_client: Any s3 client resource
 
     Returns:
         dict: GetObjectLegalHold response with 'LegalHold' key
     """
-    client = s3_client if s3_client else s3_obj.s3_client
-
     kwargs = {"Bucket": bucketname, "Key": object_key}
     if version_id:
         kwargs["VersionId"] = version_id
 
-    return client.get_object_legal_hold(**kwargs)
+    return s3_obj.s3_client.get_object_legal_hold(**kwargs)
 
 
 def verify_object_lock_protection(
@@ -2079,20 +2056,14 @@ def verify_object_lock_protection(
             raise
 
 
-def create_multipart_with_retention(
-    mcg_obj,
-    awscli_pod,
-    bucketname,
-    object_key,
-    body_path,
-    mode,
-    retain_until_date,
-    part_size="5MB",
+def create_multipart(
+    mcg_obj, awscli_pod, bucketname, object_key, body_path, part_size="5MB", **kwargs
 ):
     """
-    Create multipart upload and apply retention to the resulting object.
+    Create multipart upload with optional Object Lock retention.
 
-    Note: Retention must be applied AFTER multipart completion using the version ID.
+    Orchestrates the complete multipart upload flow: initiate upload, split file,
+    upload parts, complete upload, and optionally apply retention.
 
     Args:
         mcg_obj: MCG object
@@ -2100,28 +2071,44 @@ def create_multipart_with_retention(
         bucketname (str): Bucket name
         object_key (str): Object key
         body_path (str): Path to file on awscli pod (will be split into parts)
-        mode (str): 'GOVERNANCE' or 'COMPLIANCE'
-        retain_until_date (datetime): Retention date
-        part_size (str): Part size (e.g., "5MB")
+        part_size (str): Part size (default: "5MB")
+        **kwargs: Optional parameters:
+                  - retention_mode (str): 'GOVERNANCE' or 'COMPLIANCE' for Object Lock
+                  - retain_until_date (datetime): Retention expiration date
+                  - Additional boto3 create_multipart_upload parameters
 
     Returns:
         tuple: (complete_response, version_id, retention_response)
+               retention_response is None if retention not requested
 
     Example::
 
-        response, version_id, retention = create_multipart_with_retention(
+        # Without retention
+        response, version_id, _ = create_multipart(
+            mcg_obj, awscli_pod, "bucket", "key", "/tmp/file.bin"
+        )
+
+        # With retention (Object Lock)
+        response, version_id, retention = create_multipart(
             mcg_obj, awscli_pod, "bucket", "key", "/tmp/file.bin",
-            "GOVERNANCE", retain_date
+            retention_mode="GOVERNANCE", retain_until_date=retain_date
         )
 
     """
-    upload_id = create_multipart_upload(mcg_obj, bucketname, object_key)
+    # Extract Object Lock parameters from kwargs
+    retention_mode = kwargs.pop("retention_mode", None)
+    retain_until_date = kwargs.pop("retain_until_date", None)
+
+    # Pass remaining kwargs to create_multipart_upload
+    upload_id = create_multipart_upload(mcg_obj, bucketname, object_key, **kwargs)
     logger.info(f"Created multipart upload with ID: {upload_id}")
 
     parts_dir = f"{os.path.dirname(body_path)}/parts-{object_key}"
     awscli_pod.exec_cmd_on_pod(f"mkdir -p {parts_dir}")
 
     upload_completed = False
+    retention_response = None
+
     try:
         logger.info(f"Splitting file {body_path} into 5MB parts")
         awscli_pod.exec_cmd_on_pod(f"split -a 1 -b 5m {body_path} {parts_dir}/part")
@@ -2142,16 +2129,18 @@ def create_multipart_with_retention(
         version_id = complete_response.get("VersionId")
         logger.info(f"Completed multipart upload, version ID: {version_id}")
 
-        retention_response = s3_put_object_retention(
-            mcg_obj,
-            bucketname,
-            object_key,
-            mode,
-            retain_until_date,
-            version_id=version_id,
-            bypass_governance_retention=True,
-        )
-        logger.info(f"Applied {mode} retention until {retain_until_date}")
+        # Apply Object Lock retention if requested
+        if retention_mode and retain_until_date:
+            retention_response = s3_put_object_retention(
+                mcg_obj,
+                bucketname,
+                object_key,
+                retention_mode,
+                retain_until_date,
+                version_id=version_id,
+                bypass_governance_retention=True,
+            )
+            logger.info(f"Applied {retention_mode} retention until {retain_until_date}")
 
         return complete_response, version_id, retention_response
 
