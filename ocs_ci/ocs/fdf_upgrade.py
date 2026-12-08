@@ -28,9 +28,7 @@ from ocs_ci.ocs.exceptions import (
 )
 from ocs_ci.ocs.resources.csv import CSV, get_csvs_start_with_prefix
 from ocs_ci.ocs.resources.packagemanifest import (
-    PackageManifest,
     get_packagemanifest_by_catalog_source,
-    get_selector_for_ocs_operator,
 )
 from ocs_ci.ocs.upgrade import BaseUpgrade
 from ocs_ci.utility.retry import retry
@@ -264,51 +262,61 @@ class FDFUpgrade(BaseUpgrade):
         parsed_versions = self.get_parsed_versions()
         self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
 
-    def verify_fusion_access_csvs(self):
+    def _get_installed_csv_name(self, resource_name):
         """
-        Verify required CSVs for Fusion Access clusters after upgrade.
+        Resolve the installed CSV name for an operator prefix.
 
-        Excludes Ceph-related operators (e.g. cephcsi-operator) because
-        Fusion Access clusters have no CephCluster.
+        FDF PackageManifest currentCSV may advertise a rhodf build name
+        (e.g. ``odf-csi-addons-operator.v5.0.0-rhodf``) that does not match
+        the installed ``*.stable`` CSV on the cluster. Prefer matching the
+        upgrade version when multiple CSVs share the same prefix.
+
+        Args:
+            resource_name (str): Operator / CSV name prefix
+
+        Returns:
+            str: Installed CSV name
+
+        Raises:
+            CSVNotFound: If no CSV with the given prefix exists
 
         """
-        skip_operators = {
-            defaults.CEPHCSI_OPERATOR,
-        }
-        ocs_operator_names = [
-            name for name in get_required_csvs() if name not in skip_operators
-        ]
-        logger.info(
-            "Fusion Access cluster — verifying required CSVs without "
-            f"Ceph operators: {ocs_operator_names}"
-        )
-        channel = config.DEPLOYMENT.get("ocs_csv_channel")
-        operator_selector = get_selector_for_ocs_operator()
-        subscription_plan_approval = config.DEPLOYMENT.get("subscription_plan_approval")
-
-        for ocs_operator_name in ocs_operator_names:
-            package_manifest = PackageManifest(
-                resource_name=ocs_operator_name,
-                selector=operator_selector,
-                subscription_plan_approval=subscription_plan_approval,
+        csv_list = get_csvs_start_with_prefix(resource_name, namespace=self.namespace)
+        if not csv_list:
+            raise CSVNotFound(
+                f"No installed CSV found with prefix '{resource_name}' "
+                f"in namespace '{self.namespace}'"
             )
-            package_manifest.wait_for_resource(timeout=300)
-            csv_name = package_manifest.get_current_csv(channel=channel)
-            csv = CSV(resource_name=csv_name, namespace=self.namespace)
-            csv.wait_for_phase("Succeeded", timeout=720)
+
+        upgrade_version = self.fdf_upgrade_version
+        for csv in csv_list:
+            csv_name = csv["metadata"]["name"]
+            if upgrade_version and upgrade_version in csv_name:
+                return csv_name
+
+        csv_name = csv_list[0]["metadata"]["name"]
+        logger.warning(
+            f"No CSV for '{resource_name}' matched upgrade version "
+            f"'{upgrade_version}'; using '{csv_name}'"
+        )
+        return csv_name
 
     def verify_required_csvs(self):
         """
-        Verify required CSVs after upgrade.
+        Verify required CSVs after FDF upgrade.
 
-        Dispatches to Fusion Access-specific verification when
-        ``DEPLOYMENT.fusion_access`` is set; otherwise uses the base
-        implementation for standard FDF deployments.
+        Resolves CSV names from what is installed on the cluster instead of
+        PackageManifest currentCSV, which for FDF can point at a rhodf CSV
+        name that is not present on the cluster.
 
         """
-        if config.DEPLOYMENT.get("fusion_access"):
-            return self.verify_fusion_access_csvs()
-        return super().verify_required_csvs()
+        ocs_operator_names = get_required_csvs()
+        logger.info(f"Verifying required CSVs after FDF upgrade: {ocs_operator_names}")
+        for ocs_operator_name in ocs_operator_names:
+            csv_name = self._get_installed_csv_name(ocs_operator_name)
+            logger.info(f"Waiting for CSV '{csv_name}' to reach Succeeded phase")
+            csv = CSV(resource_name=csv_name, namespace=self.namespace)
+            csv.wait_for_phase("Succeeded", timeout=720)
 
     def run_upgrade(self):
         """
