@@ -1014,28 +1014,48 @@ def _get_group_replication_id(fs_name, namespace=constants.IBM_STORAGE_SCALE_NAM
     return labels.get(constants.RAMEN_GROUP_REPLICATION_ID_LABEL, "")
 
 
-def _get_storage_ids(group_replication_id):
+def _get_storage_ids_by_kind(group_replication_id):
     """
-    Get the storage ids carried by the resources of a group replication id.
+    Get the storage ids carried by the resources of a group replication id,
+    per kind, so that a kind that has no resource at all can be told apart
+    from one whose resources are simply not labelled.
 
     Args:
         group_replication_id (str): Value of the
             ``ramendr.openshift.io/groupreplicationid`` label
 
     Returns:
-        set: The storage ids found, holding an empty string for every resource
-            that carries no storage id at all
+        dict: Each of :const:`STORAGE_ID_LABELLED_KINDS` mapped to the set of
+            storage ids its resources carry. The set is empty for a kind with
+            no resource, and holds an empty string for a resource that carries
+            no storage id.
 
     """
-    storage_ids = set()
-    for kind in STORAGE_ID_LABELLED_KINDS:
-        for resource in _get_dr_labelled_resources(kind, group_replication_id):
-            storage_ids.add(
-                (resource["metadata"].get("labels") or {}).get(
-                    constants.RAMEN_STORAGE_ID_LABEL, ""
-                )
+    return {
+        kind: {
+            (resource["metadata"].get("labels") or {}).get(
+                constants.RAMEN_STORAGE_ID_LABEL, ""
             )
-    return storage_ids
+            for resource in _get_dr_labelled_resources(kind, group_replication_id)
+        }
+        for kind in STORAGE_ID_LABELLED_KINDS
+    }
+
+
+def _missing_storage_id_kinds(storage_ids_by_kind):
+    """
+    Get the kinds Ramen pairs the two sites through that have no resource of
+    the filesystem at all.
+
+    Args:
+        storage_ids_by_kind (dict): As returned by
+            :func:`_get_storage_ids_by_kind`
+
+    Returns:
+        list: The kinds with no resource
+
+    """
+    return [kind for kind, ids in storage_ids_by_kind.items() if not ids]
 
 
 def _is_own_storage_id(storage_ids, primary_storage_id):
@@ -1068,9 +1088,15 @@ def is_recovery_data_applied(
     """
     Check whether a cluster already holds the recovery data of a filesystem.
 
-    True means the filesystem has been copied here and carries a storage id of
-    its own, so running the collect and apply scripts again would change
+    True means the filesystem has been copied here, every resource Ramen pairs
+    the two sites through is here with it, and they carry a storage id of
+    their own, so running the collect and apply scripts again would change
     nothing. Run this on the recovery cluster.
+
+    A storage id on its own is not enough to answer with: the apply script
+    creates a StorageClass and a VolumeGroupReplicationClass per filesystem,
+    and the one that did make it over would otherwise vouch for the one that
+    did not.
 
     Args:
         fs_name (str): Name of the filesystem
@@ -1086,8 +1112,17 @@ def is_recovery_data_applied(
     group_replication_id = _get_group_replication_id(fs_name, namespace)
     if not group_replication_id:
         return False
+
+    storage_ids_by_kind = _get_storage_ids_by_kind(group_replication_id)
+    missing_kinds = _missing_storage_id_kinds(storage_ids_by_kind)
+    if missing_kinds:
+        logger.info(
+            f"Filesystem {fs_name} is on this cluster but has no {missing_kinds}, "
+            f"its recovery data has to be applied again"
+        )
+        return False
     return _is_own_storage_id(
-        _get_storage_ids(group_replication_id), primary_storage_id
+        set().union(*storage_ids_by_kind.values()), primary_storage_id
     )
 
 
@@ -1128,7 +1163,10 @@ def ensure_peer_storage_id(
         str: The storage id the recovery cluster ended up with
 
     Raises:
-        ResourceNotFoundError: If the filesystem has no groupreplicationid
+        ResourceNotFoundError: If the filesystem has no groupreplicationid, or
+            one of the kinds Ramen pairs the sites through is not on the
+            recovery cluster
+        AssertionError: If the storage id asked for is the one of the primary
 
     """
     group_replication_id = _get_group_replication_id(fs_name, namespace)
@@ -1139,11 +1177,23 @@ def ensure_peer_storage_id(
             f"data was not applied"
         )
 
-    current_ids = _get_storage_ids(group_replication_id)
+    storage_ids_by_kind = _get_storage_ids_by_kind(group_replication_id)
+    missing_kinds = _missing_storage_id_kinds(storage_ids_by_kind)
+    if missing_kinds:
+        raise ResourceNotFoundError(
+            f"The recovery cluster has no {missing_kinds} of filesystem "
+            f"{fs_name}, which Ramen pairs the two sites through. Relabelling "
+            f"what is here would hide that the recovery data is incomplete."
+        )
+    current_ids = set().union(*storage_ids_by_kind.values())
 
     # an explicitly requested id wins over whatever is on the cluster, so it is
-    # resolved before deciding there is nothing to do
+    # resolved and checked before deciding there is nothing to do
     storage_id = peer_storage_id or config.ENV_DATA.get("fa_mdr_peer_storage_id")
+    assert storage_id != primary_storage_id, (
+        f"The storage id {storage_id} asked for is the one of the primary "
+        f"cluster, the DRPolicy would not pair the two sites"
+    )
     if storage_id:
         # the resources are already on the requested id
         usable = current_ids == {storage_id}
@@ -1168,10 +1218,11 @@ def ensure_peer_storage_id(
             kind=constants.IBM_STORAGE_SCALE_CLUSTER_KIND, namespace=namespace
         ).get(resource_name=constants.IBM_STORAGE_SCALE_CLUSTER_NAME)
         storage_id = f"{scale_cluster['metadata']['uid'].split('-')[0]}-{filesystem_id}"
-    assert storage_id != primary_storage_id, (
-        f"The storage id {storage_id} of the recovery cluster is the one of the "
-        f"primary cluster, the DRPolicy would not pair the two sites"
-    )
+        assert storage_id != primary_storage_id, (
+            f"The storage id {storage_id} derived for the recovery cluster is "
+            f"the one of the primary cluster, which means the two run the same "
+            f"Scale cluster. The DRPolicy would not pair the two sites."
+        )
 
     for kind in STORAGE_ID_LABELLED_KINDS:
         for resource in _get_dr_labelled_resources(kind, group_replication_id):
