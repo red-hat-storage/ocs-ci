@@ -1,5 +1,4 @@
 import logging
-import re
 import base64
 import json
 import pytest
@@ -19,11 +18,17 @@ from ocs_ci.framework.pytest_customization.marks import (
 )
 from ocs_ci.framework import config
 from ocs_ci.ocs import ocp, constants
+from ocs_ci.helpers.fusion_access_helpers import (
+    discover_and_login_san_iscsi_on_workers,
+)
 from ocs_ci.helpers.helpers import (
     create_unique_resource_name,
 )
 
 logger = logging.getLogger(__name__)
+
+# Persist pre-upgrade LUN group name for @post_fdf_upgrade verification
+CACHE_KEY_LUN_GROUP = "fusion_access/pre_upgrade_lun_group"
 
 
 @ui
@@ -112,31 +117,8 @@ class TestFDFSANConnection(ManageTest):
         )
         logger.info(f"Secret '{secret_name}' verified successfully in namespace '{ns}'")
 
-        iscsi_ip = config.ENV_DATA.get("san_iscsi_ip")
-        iscsi_iqn = config.ENV_DATA.get("san_iscsi_iqn")
-
-        # Validate values before interpolating into a shell command.
-        # IP must be a dotted-decimal address; IQN must follow the iqn. format.
-        if not re.fullmatch(r"[\d]{1,3}(\.[\d]{1,3}){3}", iscsi_ip or ""):
-            raise ValueError(f"san_iscsi_ip '{iscsi_ip}' is not a valid IPv4 address")
-        if not re.fullmatch(r"iqn\.\d{4}-\d{2}\.[a-zA-Z0-9.\-:]+", iscsi_iqn or ""):
-            raise ValueError(f"san_iscsi_iqn '{iscsi_iqn}' is not a valid IQN")
-
-        logger.info("Starting LUN discovery on all worker nodes")
-        ocp_obj = ocp.OCP()
-        ocp_obj.exec_oc_cmd(
-            f"get nodes -l node-role.kubernetes.io/worker --no-headers -o name "
-            f"| xargs -I {{}} -- oc debug {{}} -- bash -c "
-            f'\'chroot /host iscsiadm -m discovery -t st -p "{iscsi_ip}"; '
-            f'chroot /host iscsiadm --mode node --target "{iscsi_iqn}" '
-            f'--portal "{iscsi_ip}" -l\' 2> /dev/null',
-            shell=True,
-            out_yaml_format=False,
-            secrets=[iscsi_ip, iscsi_iqn],
-        )
-        logger.info("LUN discovery completed on all worker nodes")
-        logger.info("Waiting 2 minute for LUNs to become visible on the UI...")
-        sleep(120)
+        # Discover/login iSCSI targets on workers so LUNs are visible in the UI.
+        discover_and_login_san_iscsi_on_workers(wait_for_luns_seconds=120)
 
     @pytest.fixture(autouse=True)
     def setup_ui(self, setup_ui_class_factory):
@@ -153,6 +135,7 @@ class TestFDFSANConnection(ManageTest):
     @pre_fdf_upgrade
     def test_connect_san_storage_and_create_filesystem(
         self,
+        request,
     ):
         """
         Test to connect SAN storage and create file system via UI.
@@ -303,4 +286,10 @@ class TestFDFSANConnection(ManageTest):
         logger.info("Waiting for filesystem creation")
         fusion_access.wait_for_filesystem_and_verify_connection(
             lun_group_name=lun_group_name,
+        )
+
+        request.config.cache.set(CACHE_KEY_LUN_GROUP, lun_group_name)
+        logger.info(
+            f"Cached pre-upgrade LUN group name '{lun_group_name}' for "
+            "post-FDF-upgrade verification"
         )
