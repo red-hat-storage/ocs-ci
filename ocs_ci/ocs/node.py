@@ -434,11 +434,20 @@ def drain_nodes(node_names, timeout=1800, disable_eviction=False):
             else "--delete-local-data"
         )
         if disable_eviction:
-            ocp.exec_oc_cmd(
-                f"adm drain {node_names_str} --force=true --ignore-daemonsets "
-                f"{drain_deletion_flag} --disable-eviction",
-                timeout=timeout,
-            )
+            try:
+                ocp.exec_oc_cmd(
+                    f"adm drain {node_names_str} --force=true --ignore-daemonsets "
+                    f"{drain_deletion_flag} --disable-eviction",
+                    timeout=timeout,
+                )
+            except CommandFailed as ex:
+                # TODO: Remove the change. Temporary change for MDR
+                log.error(f"Node drain failed by error {ex}. Retrying")
+                ocp.exec_oc_cmd(
+                    f"adm drain {node_names_str} --force=true --ignore-daemonsets "
+                    f"{drain_deletion_flag} --disable-eviction",
+                    timeout=timeout,
+                )
         else:
             ocp.exec_oc_cmd(
                 f"adm drain {node_names_str} --force=true --ignore-daemonsets "
