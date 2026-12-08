@@ -9,7 +9,6 @@ the SAN, and the recovery data copied from the primary site to the peer.
 """
 
 import glob
-import hashlib
 import json
 import logging
 import os
@@ -17,6 +16,7 @@ import shlex
 import shutil
 import stat
 import tarfile
+import tempfile
 
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants
@@ -310,32 +310,12 @@ def is_filesystem_mounted(fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPA
     )
 
 
-def get_fs_primary_and_recovery_index(
-    fs_name=None, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE
-):
+def get_managed_cluster_indexes():
     """
-    Work out which of the two managed clusters holds the Fusion Access
-    filesystems and which one is the recovery site.
-
-    On a fresh pair that is simply the cluster that has a Filesystem CR, since
-    the LUN group wizard is run on one cluster only. Once the recovery data has
-    been applied, the peer has a Filesystem CR too, so the primary is then the
-    site where the filesystem is actually mounted. ``applyFsRecoveryData.sh``
-    uses ``kubectl apply``, which does not write the status subresource, so the
-    copy on the recovery site never reports Mounted.
-
-    Args:
-        fs_name (str): Name of the filesystem to look for. Defaults to any
-            filesystem.
-        namespace (str): Namespace of the filesystems
+    Get the multicluster indexes of the two managed clusters of a Metro-DR run.
 
     Returns:
-        tuple: (primary cluster index, recovery cluster index, filesystem names
-            of the primary cluster)
-
-    Raises:
-        ResourceNotFoundError: If no managed cluster has the filesystem, or
-            both of them do and the roles cannot be told apart
+        list: The two indexes
 
     """
     indexes = [
@@ -346,48 +326,119 @@ def get_fs_primary_and_recovery_index(
         f"A Fusion Access Metro-DR setup has two managed clusters, this run has "
         f"{len(indexes)}: {indexes}"
     )
+    return indexes
 
-    found = {}
-    mounted_on = set()
+
+def get_peer_cluster_index(index):
+    """
+    Get the index of the managed cluster that is the peer of the given one.
+
+    Args:
+        index (int): Multicluster index of a managed cluster
+
+    Returns:
+        int: Multicluster index of its peer
+
+    """
+    indexes = get_managed_cluster_indexes()
+    assert index in indexes, f"{index} is not one of the managed clusters {indexes}"
+    return next(peer for peer in indexes if peer != index)
+
+
+def get_filesystem_cluster_map(
+    fs_names=None, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE
+):
+    """
+    Map each managed cluster to the filesystems it is the primary of.
+
+    The LUN group wizard is run per cluster, so a pair can perfectly well end
+    up with some filesystems created on one site and some on the other, and
+    each of them has to have its recovery data copied the other way. The map
+    keeps the two directions apart.
+
+    A filesystem whose CR exists on one site only is primary there, which is
+    the state of a freshly created one. Once its recovery data has been
+    applied the peer has a CR too, and the primary is then the site where the
+    filesystem is mounted: ``applyFsRecoveryData.sh`` uses ``kubectl apply``,
+    which does not write the status subresource, so the copy on the recovery
+    site never reports Mounted.
+
+    Args:
+        fs_names (list): Names of the filesystems to map. Defaults to every
+            filesystem found on either managed cluster.
+        namespace (str): Namespace of the filesystems
+
+    Returns:
+        dict: Multicluster index of a managed cluster mapped to the names of
+            the filesystems it is the primary of. Only holds the clusters that
+            are the primary of at least one filesystem.
+
+    Raises:
+        ResourceNotFoundError: If a requested filesystem is on neither managed
+            cluster, if no filesystem was found at all, or if the primary site
+            of one of them cannot be told apart
+
+    """
+    indexes = get_managed_cluster_indexes()
+    present_on = {}
+    mounted_on = {}
     for index in indexes:
         with config.RunWithConfigContext(index):
-            filesystems = get_filesystem_names(namespace)
-            if fs_name:
-                filesystems = [name for name in filesystems if name == fs_name]
-            if filesystems and all(
-                is_filesystem_mounted(name, namespace) for name in filesystems
-            ):
-                mounted_on.add(index)
+            found = get_filesystem_names(namespace)
+            for name in found:
+                present_on.setdefault(name, []).append(index)
+                if is_filesystem_mounted(name, namespace):
+                    mounted_on.setdefault(name, []).append(index)
         logger.info(
             f"Cluster {config.get_cluster_name_by_index(index)} has the "
-            f"filesystem(s) {filesystems}, mounted: {index in mounted_on}"
+            f"filesystem(s) {found}"
         )
-        if filesystems:
-            found[index] = filesystems
 
-    if not found:
+    if fs_names:
+        missing = [name for name in fs_names if name not in present_on]
+        if missing:
+            raise ResourceNotFoundError(
+                f"Filesystem(s) {missing} are on neither managed cluster, which "
+                f"hold {sorted(present_on)}"
+            )
+    else:
+        fs_names = sorted(present_on)
+    if not fs_names:
         raise ResourceNotFoundError(
             f"Neither managed cluster out of {indexes} holds the filesystem(s) "
             f"of a Fusion Access Metro-DR setup"
         )
-    if len(found) == 1:
-        primary_index = next(iter(found))
-    elif len(mounted_on) == 1:
-        # already set up once, both sites have the CR but only one mounts it
-        primary_index = next(iter(mounted_on))
-    else:
+
+    cluster_map = {}
+    ambiguous = {}
+    for name in fs_names:
+        present = present_on[name]
+        if len(present) == 1:
+            primary_index = present[0]
+        elif len(mounted_on.get(name, [])) == 1:
+            # already set up once, both sites have the CR but only one mounts it
+            primary_index = mounted_on[name][0]
+        else:
+            ambiguous[name] = [
+                config.get_cluster_name_by_index(index)
+                for index in mounted_on.get(name, [])
+            ]
+            continue
+        cluster_map.setdefault(primary_index, []).append(name)
+
+    if ambiguous:
         raise ResourceNotFoundError(
-            f"Both managed clusters {sorted(found)} hold the filesystem(s) of a "
-            f"Fusion Access Metro-DR setup and {sorted(mounted_on) or 'neither'} "
-            f"mount(s) them, so the primary site is ambiguous"
+            f"Filesystem(s) {ambiguous} have a CR on both managed clusters and "
+            f"are mounted on the listed ones, so their primary site is ambiguous"
         )
-    recovery_index = next(index for index in indexes if index != primary_index)
     logger.info(
-        f"Fusion Access primary site is "
-        f"{config.get_cluster_name_by_index(primary_index)}, recovery site is "
-        f"{config.get_cluster_name_by_index(recovery_index)}"
+        "Fusion Access primary sites: "
+        + ", ".join(
+            f"{config.get_cluster_name_by_index(index)} holds {names}"
+            for index, names in cluster_map.items()
+        )
     )
-    return primary_index, recovery_index, found[primary_index]
+    return cluster_map
 
 
 def get_filesystem(fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE):
@@ -550,13 +601,11 @@ def get_filesystem_replication(
     return replication
 
 
-def set_filesystem_replication(
-    fs_name,
-    replication=constants.SCALE_FS_REPLICATION_EXTERNAL,
-    namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
+def set_filesystem_replication_external(
+    fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE
 ):
     """
-    Set ``spec.local.replication`` of a filesystem, the equivalent of::
+    Hand the replication of a filesystem over to the SAN, the equivalent of::
 
         oc patch filesystem <fs_name> -n ibm-spectrum-scale --type=merge \\
             -p '{"spec":{"local":{"replication":"external"}}}'
@@ -567,29 +616,24 @@ def set_filesystem_replication(
     also what makes the Scale operator label the StorageClasses and create the
     VolumeGroupReplicationClass the recovery data scripts collect.
 
-    The patch is a no-op if the filesystem already has the wanted replication,
-    so the caller can run this on an already configured cluster.
+    External is the only replication a Fusion Access Metro-DR setup supports,
+    so there is nothing else to set it to. The patch is a no-op if the
+    filesystem is already external, which lets the caller run this on an
+    already configured cluster.
 
     Args:
         fs_name (str): Name of the filesystem
-        replication (str): Replication to set, one of
-            :const:`~ocs_ci.ocs.constants.SCALE_FS_VALID_REPLICATIONS`
-            (default ``external``)
         namespace (str): Namespace of the filesystem
 
     Returns:
-        bool: True if the filesystem was patched, False if it already had the
-            wanted replication
+        bool: True if the filesystem was patched, False if it was already
+            external
 
     Raises:
-        AssertionError: If the replication is not a valid one, or the patch
-            was rejected
+        AssertionError: If the patch was rejected
 
     """
-    assert replication in constants.SCALE_FS_VALID_REPLICATIONS, (
-        f"Replication {replication!r} not in "
-        f"{list(constants.SCALE_FS_VALID_REPLICATIONS)}"
-    )
+    replication = constants.SCALE_FS_REPLICATION_EXTERNAL
     current = get_filesystem_replication(fs_name, namespace)
     if current == replication:
         logger.info(f"Filesystem {fs_name} is already {replication}, nothing to patch")
@@ -686,24 +730,22 @@ def download_fs_recovery_scripts(target_dir, ref=None):
     fetched at runtime from a pinned commit, so a change on the IBM side never
     silently changes what a CI run applies to a cluster.
 
+    They are executed with access to the kubeconfigs of both managed clusters,
+    so they are downloaded with the server certificate verified. That is not
+    the default of the download helper, which makes it a named argument here
+    rather than something left implicit.
+
     Args:
         target_dir (str): Directory to download the scripts into
         ref (str): Git ref to download the scripts from. Defaults to
             ``ENV_DATA['fa_mdr_recovery_scripts_ref']``, falling back to
             :const:`~ocs_ci.ocs.constants.FA_MDR_RECOVERY_SCRIPTS_REF`
 
-    Every script is checked against the digest pinned in
-    :const:`~ocs_ci.ocs.constants.FA_MDR_RECOVERY_SCRIPTS_SHA256` before it is
-    made executable. The download helper does not verify the server
-    certificate, and these scripts run against both managed clusters, so the
-    pinned commit URL on its own does not say what ended up on disk.
-
     Returns:
         dict: Script file name mapped to the path it was downloaded to
 
     Raises:
-        CommandFailed: If a script could not be downloaded, or does not match
-            its pinned digest
+        CommandFailed: If a script could not be downloaded
 
     """
     ref = ref or config.ENV_DATA.get(
@@ -718,26 +760,8 @@ def download_fs_recovery_scripts(target_dir, ref=None):
         url = constants.FA_MDR_RECOVERY_SCRIPTS_URL.format(ref=ref, script=script)
         path = os.path.join(target_dir, script)
         logger.info(f"Downloading {url} to {path}")
-        if not download_with_retries(url, path):
+        if not download_with_retries(url, path, verify=True):
             raise CommandFailed(f"Failed to download the recovery script from {url}")
-
-        with open(path, "rb") as script_file:
-            digest = hashlib.sha256(script_file.read()).hexdigest()
-        expected_digest = constants.FA_MDR_RECOVERY_SCRIPTS_SHA256[script]
-        if ref != constants.FA_MDR_RECOVERY_SCRIPTS_REF:
-            # the digests are pinned alongside the ref, an overridden ref has
-            # none to check against
-            logger.warning(
-                f"Running {script} from {ref} instead of the pinned "
-                f"{constants.FA_MDR_RECOVERY_SCRIPTS_REF}, its sha256 {digest} "
-                f"is not verified"
-            )
-        elif digest != expected_digest:
-            raise CommandFailed(
-                f"{script} downloaded from {url} has sha256 {digest}, expected "
-                f"{expected_digest}. Refusing to run it against the clusters."
-            )
-
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
         scripts[script] = path
     return scripts
@@ -895,13 +919,34 @@ def apply_fs_recovery_data(tarball, fs_names, workdir, kubeconfig):
     """
     workdir = os.path.abspath(workdir)
     script = os.path.join(workdir, constants.FA_MDR_APPLY_RECOVERY_DATA_SCRIPT)
+    tarball = os.path.abspath(tarball)
     logger.info(f"Applying the recovery data of filesystem(s) {fs_names}")
-    _run_recovery_script(
-        script,
-        ["--tar", os.path.abspath(tarball), "--fs", ",".join(fs_names)],
-        workdir,
-        kubeconfig,
-    )
+
+    # the script strips every space out of the path it is given, so quoting
+    # the argument is not enough, the tarball has to live somewhere without
+    # one. The log directory of a run is free to have a space in it
+    staging_dir = None
+    if " " in tarball:
+        staging_dir = tempfile.mkdtemp(prefix="fa-mdr-recovery-data-")
+        staged = os.path.join(staging_dir, os.path.basename(tarball).replace(" ", "_"))
+        logger.info(
+            f"The path of {tarball} has a space in it, which "
+            f"{constants.FA_MDR_APPLY_RECOVERY_DATA_SCRIPT} drops, staging it "
+            f"as {staged}"
+        )
+        shutil.copyfile(tarball, staged)
+        tarball = staged
+
+    try:
+        _run_recovery_script(
+            script,
+            ["--tar", tarball, "--fs", ",".join(fs_names)],
+            workdir,
+            kubeconfig,
+        )
+    finally:
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
     logger.info(f"Applied the recovery data of {fs_names} to the recovery cluster")
 
 
@@ -950,6 +995,102 @@ def _get_dr_labelled_resources(kind, group_replication_id):
     return OCP(kind=kind).get(selector=selector).get("items", [])
 
 
+def _get_group_replication_id(fs_name, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE):
+    """
+    Get the ``ramendr.openshift.io/groupreplicationid`` label of a filesystem.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        namespace (str): Namespace of the filesystem
+
+    Returns:
+        str: The group replication id, or an empty string if the filesystem is
+            not labelled yet
+
+    """
+    labels = (get_filesystem(fs_name, namespace).get("metadata") or {}).get(
+        "labels"
+    ) or {}
+    return labels.get(constants.RAMEN_GROUP_REPLICATION_ID_LABEL, "")
+
+
+def _get_storage_ids(group_replication_id):
+    """
+    Get the storage ids carried by the resources of a group replication id.
+
+    Args:
+        group_replication_id (str): Value of the
+            ``ramendr.openshift.io/groupreplicationid`` label
+
+    Returns:
+        set: The storage ids found, holding an empty string for every resource
+            that carries no storage id at all
+
+    """
+    storage_ids = set()
+    for kind in STORAGE_ID_LABELLED_KINDS:
+        for resource in _get_dr_labelled_resources(kind, group_replication_id):
+            storage_ids.add(
+                (resource["metadata"].get("labels") or {}).get(
+                    constants.RAMEN_STORAGE_ID_LABEL, ""
+                )
+            )
+    return storage_ids
+
+
+def _is_own_storage_id(storage_ids, primary_storage_id):
+    """
+    Check whether a set of storage ids is a single one the recovery cluster
+    can own: present, the same on every resource, not the one of the primary
+    and not the placeholder ``applyFsRecoveryData.sh`` leaves behind.
+
+    Args:
+        storage_ids (set): Storage ids found on the recovery cluster
+        primary_storage_id (str): Storage id of the filesystem on the primary
+
+    Returns:
+        bool: True if the ids are usable as they are
+
+    """
+    if len(storage_ids) != 1:
+        return False
+    storage_id = next(iter(storage_ids))
+    return (
+        bool(storage_id)
+        and storage_id != primary_storage_id
+        and (not storage_id.startswith(f"{constants.SCALE_STORAGE_ID_PLACEHOLDER}-"))
+    )
+
+
+def is_recovery_data_applied(
+    fs_name, primary_storage_id, namespace=constants.IBM_STORAGE_SCALE_NAMESPACE
+):
+    """
+    Check whether a cluster already holds the recovery data of a filesystem.
+
+    True means the filesystem has been copied here and carries a storage id of
+    its own, so running the collect and apply scripts again would change
+    nothing. Run this on the recovery cluster.
+
+    Args:
+        fs_name (str): Name of the filesystem
+        primary_storage_id (str): Storage id the filesystem has on the primary
+        namespace (str): Namespace of the filesystem
+
+    Returns:
+        bool: True if the recovery data is already in place
+
+    """
+    if fs_name not in get_filesystem_names(namespace):
+        return False
+    group_replication_id = _get_group_replication_id(fs_name, namespace)
+    if not group_replication_id:
+        return False
+    return _is_own_storage_id(
+        _get_storage_ids(group_replication_id), primary_storage_id
+    )
+
+
 def ensure_peer_storage_id(
     fs_name,
     primary_storage_id,
@@ -990,10 +1131,7 @@ def ensure_peer_storage_id(
         ResourceNotFoundError: If the filesystem has no groupreplicationid
 
     """
-    labels = (get_filesystem(fs_name, namespace).get("metadata") or {}).get(
-        "labels"
-    ) or {}
-    group_replication_id = labels.get(constants.RAMEN_GROUP_REPLICATION_ID_LABEL)
+    group_replication_id = _get_group_replication_id(fs_name, namespace)
     if not group_replication_id:
         raise ResourceNotFoundError(
             f"Filesystem {fs_name} on the recovery cluster has no "
@@ -1001,30 +1139,16 @@ def ensure_peer_storage_id(
             f"data was not applied"
         )
 
-    current_ids = set()
-    for kind in STORAGE_ID_LABELLED_KINDS:
-        for resource in _get_dr_labelled_resources(kind, group_replication_id):
-            current_ids.add(
-                (resource["metadata"].get("labels") or {}).get(
-                    constants.RAMEN_STORAGE_ID_LABEL, ""
-                )
-            )
+    current_ids = _get_storage_ids(group_replication_id)
 
     # an explicitly requested id wins over whatever is on the cluster, so it is
     # resolved before deciding there is nothing to do
     storage_id = peer_storage_id or config.ENV_DATA.get("fa_mdr_peer_storage_id")
-    placeholder = f"{constants.SCALE_STORAGE_ID_PLACEHOLDER}-"
     if storage_id:
         # the resources are already on the requested id
         usable = current_ids == {storage_id}
     else:
-        # one id across all of them, and one the recovery cluster can own
-        usable = len(current_ids) == 1 and not any(
-            not current_id
-            or current_id == primary_storage_id
-            or current_id.startswith(placeholder)
-            for current_id in current_ids
-        )
+        usable = _is_own_storage_id(current_ids, primary_storage_id)
     if usable:
         storage_id = storage_id or next(iter(current_ids))
         logger.info(
