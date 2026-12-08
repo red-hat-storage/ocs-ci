@@ -4080,8 +4080,8 @@ virtualmachine = {
         By.XPATH,
     ),
     "virtualmachines_tab": (
-        "VirtualMachines",
-        By.LINK_TEXT,
+        "//a[@data-test='virtualmachines-nav-item']",
+        By.XPATH,
     ),
     "location_edit_pencil": (
         "//button[@data-test='vm-creation-location-edit-btn']",
