@@ -1181,11 +1181,13 @@ class OCP(object):
             if self.data["items"][0]["kind"].lower() == "build" and (
                 "jax-rs-build" in self.data["items"][0].get("metadata").get("name")
             ):
-                return resource_info[column_index - 1]
+                return resource_info[column_index - 1].strip()
         except Exception:
             pass
 
-        return resource_info[column_index]
+        # Strip trailing newline/whitespace from the last tabular column so
+        # wait_for_resource comparisons (e.g. PHASE == Ready) can match.
+        return resource_info[column_index].strip()
 
     def get_resource_status(self, resource_name, column="STATUS"):
         """
