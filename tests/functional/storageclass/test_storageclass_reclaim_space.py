@@ -18,12 +18,12 @@ log = logging.getLogger(__name__)
 # Size of the data written to each block device, in GiB.
 WRITTEN_DATA_GIB = 2.0
 
-# ``rbd du`` reports the sum of the allocated objects of an image, which never
-# settles on an exact value: writes are flushed asynchronously and ``rbd
-# sparsify`` may leave a few partially used objects behind. Comparing the
-# reported size with ``==`` therefore fails intermittently, so allow a small
-# margin instead. 0.1 GiB is ~5% of the data written by this test.
-IMAGE_SIZE_TOLERANCE_GIB = 0.1
+# ``rbd du`` reports the sum of the allocated objects of an image. After
+# ``rbd sparsify`` a few partially used objects may remain allocated, so the
+# reported size does not necessarily reach exactly 0. Treat anything up to
+# this size as fully reclaimed. 0.1 GiB is 5% of the data written by this
+# test, well below the 2 GiB the reclaim operation has to free.
+RECLAIMED_SIZE_TOLERANCE_GIB = 0.1
 
 # The StorageClass schedules reclaim space every 3 minutes, so a
 # ReclaimSpaceJob is only created on the next cron tick after the pods are
@@ -64,38 +64,34 @@ class TestStorageClassReclamespace:
         log.info(f"RBD image {rbd_image_name} used size is {used_size} GiB")
         return used_size
 
-    def wait_till_expected_image_size(
-        self,
-        pvc_obj,
-        expected_size,
-        timeout,
-        tolerance=IMAGE_SIZE_TOLERANCE_GIB,
-    ):
+    def wait_till_image_used_size(self, pvc_obj, timeout, predicate, description):
         """
-        Wait until the used size of the RBD image reaches the expected size.
+        Wait until the used size of the RBD image satisfies a predicate.
 
-        The size reported by ``rbd du`` is compared with a tolerance rather
-        than for exact equality, because the allocated size of an image does
-        not settle on an exact value.
+        The size is matched against a bound rather than for exact equality,
+        because the allocated size reported by ``rbd du`` does not settle on
+        an exact value.
 
         Args:
             pvc_obj (PVC): PVC object backed by the RBD image.
-            expected_size (float): Expected used size of the image, in GiB.
-            timeout (int): Seconds to wait for the expected size.
-            tolerance (float): Accepted deviation from expected_size, in GiB.
+            timeout (int): Seconds to wait for the predicate to hold.
+            predicate (callable): Called with the used size in GiB, returns
+                True once the image reached the wanted size.
+            description (str): Human readable description of the size the
+                predicate accepts, used in log and error messages.
 
         Returns:
-            bool: True once the image reaches the expected size.
+            bool: True once the used size satisfies the predicate.
 
         Raises:
-            UnexpectedBehaviour: If the image does not reach the expected size
-                within the timeout.
+            UnexpectedBehaviour: If the predicate does not hold within the
+                timeout.
 
         """
         rbd_image_name = pvc_obj.get_rbd_image_name
         log.info(
-            f"Waiting up to {timeout}s for RBD image {rbd_image_name} to reach "
-            f"{expected_size} GiB (tolerance {tolerance} GiB)"
+            f"Waiting up to {timeout}s for RBD image {rbd_image_name} to use "
+            f"{description}"
         )
         used_size = None
         try:
@@ -105,20 +101,16 @@ class TestStorageClassReclamespace:
                 func=self.get_image_used_size,
                 pvc_obj=pvc_obj,
             ):
-                if (
-                    used_size is not None
-                    and abs(used_size - expected_size) <= tolerance
-                ):
+                if used_size is not None and predicate(used_size):
                     log.info(
-                        f"RBD image {rbd_image_name} reached the expected size of "
-                        f"{expected_size} GiB (actual {used_size} GiB)"
+                        f"RBD image {rbd_image_name} uses {description} "
+                        f"(actual {used_size} GiB)"
                     )
                     return True
         except TimeoutExpiredError:
             raise UnexpectedBehaviour(
-                f"RBD image {rbd_image_name} size did not reach {expected_size} GiB "
-                f"(tolerance {tolerance} GiB) within {timeout} seconds. "
-                f"Last reported size is {used_size} GiB."
+                f"RBD image {rbd_image_name} did not use {description} within "
+                f"{timeout} seconds. Last reported size is {used_size} GiB."
             )
 
     @tier2
@@ -188,13 +180,19 @@ class TestStorageClassReclamespace:
                 shell=True,
             )
 
-        # Wait until all writes are complete and the RBD image shows the expected size.
+        # Wait until all writes are complete and the RBD image shows the expected
+        # size. The write is only complete once the whole 2 GiB is allocated, so
+        # this is a lower bound: a dd that died part way through leaves less than
+        # that allocated and must not be accepted.
         for pvc_obj in pvc_objs:
-            assert self.wait_till_expected_image_size(
-                pvc_obj, WRITTEN_DATA_GIB, timeout=WRITE_COMPLETION_TIMEOUT
+            assert self.wait_till_image_used_size(
+                pvc_obj,
+                timeout=WRITE_COMPLETION_TIMEOUT,
+                predicate=lambda size: size >= WRITTEN_DATA_GIB,
+                description=f"at least {WRITTEN_DATA_GIB} GiB",
             ), (
-                f"RBD Image '{pvc_obj.get_rbd_image_name}' expected size of "
-                f"'{WRITTEN_DATA_GIB} GiB' does not match the actual size."
+                f"RBD Image '{pvc_obj.get_rbd_image_name}' did not reach the "
+                f"expected size of '{WRITTEN_DATA_GIB} GiB' after writing data."
             )
 
         # Delete all pods
@@ -202,13 +200,18 @@ class TestStorageClassReclamespace:
             pod_obj.delete()
             pod_obj.ocp.wait_for_delete(resource_name=pod_obj.name)
 
-        # Wait till reclaim space operations is complete
+        # Wait till reclaim space operations is complete. Sparsify may leave a
+        # few objects allocated, so this is an upper bound rather than an exact
+        # 0.0 GiB.
         for pvc_obj in pvc_objs:
-            assert self.wait_till_expected_image_size(
-                pvc_obj, 0.0, timeout=RECLAIM_SPACE_TIMEOUT
+            assert self.wait_till_image_used_size(
+                pvc_obj,
+                timeout=RECLAIM_SPACE_TIMEOUT,
+                predicate=lambda size: size <= RECLAIMED_SIZE_TOLERANCE_GIB,
+                description=f"at most {RECLAIMED_SIZE_TOLERANCE_GIB} GiB",
             ), (
-                f"RBD Image '{pvc_obj.get_rbd_image_name}' expected size of "
-                f"'0.0 GiB' does not match the actual size."
+                f"RBD Image '{pvc_obj.get_rbd_image_name}' was not reclaimed to "
+                f"'{RECLAIMED_SIZE_TOLERANCE_GIB} GiB' or less."
             )
 
         log.info("ReclaimSpace JOB has ran successfully. ")
