@@ -1470,7 +1470,6 @@ def storageclass_factory_fixture(
         if custom_data:
             sc_obj = helpers.create_resource(**custom_data)
         else:
-            secret = secret or secret_factory(interface=interface)
             ec_data_pool_name = None
             if interface == constants.CEPHBLOCKPOOL:
                 from ocs_ci.ocs.cluster import get_ec_metadata_pool_name
@@ -1531,7 +1530,7 @@ def storageclass_factory_fixture(
             sc_obj = helpers.create_storage_class(
                 interface_type=interface,
                 interface_name=interface_name,
-                secret_name=secret.name,
+                secret_name=secret.name if secret else None,
                 sc_name=sc_name,
                 reclaim_policy=reclaim_policy,
                 rbd_thick_provision=rbd_thick_provision,
