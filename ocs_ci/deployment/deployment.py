@@ -1908,15 +1908,46 @@ class Deployment(object):
             )
 
             if not config.COMPONENTS["disable_cephfs"]:
-                # Check for CephFilesystem creation in ocp
+                # CephFilesystem can lag OSDs/toolbox by seconds (SE350 race:
+                # empty items → IndexError; MDS not ready → PVC volume not found).
+                logger.info("Waiting for CephFilesystem to become Ready")
+                assert cfs.wait_for_resource(
+                    condition=constants.STATUS_READY,
+                    column="PHASE",
+                    resource_count=1,
+                    timeout=600,
+                )
                 cfs_data = cfs.get()
                 cfs_name = cfs_data["items"][0]["metadata"]["name"]
 
-                if helpers.validate_cephfilesystem(cfs_name):
-                    logger.info("MDS deployment is successful!")
-                    defaults.CEPHFILESYSTEM_NAME = cfs_name
-                else:
-                    logger.error("MDS deployment Failed! Please check logs!")
+                # Same pod math as CephCluster.mds_change_count: with
+                # activeStandby, Rook runs activeCount standby-replay peers too.
+                md_server = (
+                    cfs_data["items"][0].get("spec", {}).get("metadataServer", {})
+                )
+                active_mds = md_server.get("activeCount", 1)
+                active_standby = md_server.get("activeStandby", True)
+                expected_mds_pods = active_mds * (2 if active_standby else 1)
+                logger.info(
+                    "Waiting for %d Metadata Server (MDS) pods "
+                    "(activeCount=%d, activeStandby=%s)",
+                    expected_mds_pods,
+                    active_mds,
+                    active_standby,
+                )
+                assert pod.wait_for_resource(
+                    condition=constants.STATUS_RUNNING,
+                    selector=constants.MDS_APP_LABEL,
+                    resource_count=expected_mds_pods,
+                    timeout=600,
+                )
+
+                assert helpers.validate_cephfilesystem(cfs_name), (
+                    f"Metadata Server (MDS) deployment failed for "
+                    f"CephFilesystem {cfs_name}"
+                )
+                logger.info("Metadata Server (MDS) deployment is successful!")
+                defaults.CEPHFILESYSTEM_NAME = cfs_name
             if config.DEPLOYMENT.get("multi_storagecluster"):
                 self.deploy_with_external_mode()
                 # Checking external cephcluster health
