@@ -2678,7 +2678,8 @@ class Deployment(object):
                 active_standby = md_server.get("activeStandby", True)
                 expected_mds_pods = active_mds * (2 if active_standby else 1)
                 logger.info(
-                    "Waiting for %d MDS pods (activeCount=%d, activeStandby=%s)",
+                    "Waiting for %d Metadata Server (MDS) pods "
+                    "(activeCount=%d, activeStandby=%s)",
                     expected_mds_pods,
                     active_mds,
                     active_standby,
@@ -2690,10 +2691,11 @@ class Deployment(object):
                     timeout=600,
                 )
 
-                assert helpers.validate_cephfilesystem(
-                    cfs_name
-                ), f"MDS deployment failed for CephFilesystem {cfs_name}"
-                logger.info("MDS deployment is successful!")
+                assert helpers.validate_cephfilesystem(cfs_name), (
+                    f"Metadata Server (MDS) deployment failed for "
+                    f"CephFilesystem {cfs_name}"
+                )
+                logger.info("Metadata Server (MDS) deployment is successful!")
                 defaults.CEPHFILESYSTEM_NAME = cfs_name
             if config.DEPLOYMENT.get("multi_storagecluster"):
                 self.deploy_with_external_mode()
