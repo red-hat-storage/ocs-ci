@@ -65,8 +65,18 @@ class VirtualMachineUI(PageNavigator):
         to fully load, then wait up to 60 seconds for the welcome modal to
         appear and dismiss it.
         """
+        logger.info("Waiting for the console page to fully load before navigating")
+        self.page_has_loaded(
+            retries=15, module_loc=self.page_nav["page_navigator_sidebar"]
+        )
+        wait_for_element_to_be_visible(
+            locator=self.vm_loc["virtualization_menu"], timeout=60
+        )
         logger.info("Navigating to Virtualization > VirtualMachines")
         self.choose_expanded_mode(mode=True, locator=self.vm_loc["virtualization_menu"])
+        wait_for_element_to_be_visible(
+            locator=self.vm_loc["virtualmachines_tab"], timeout=30
+        )
         self.do_click(self.vm_loc["virtualmachines_tab"])
         logger.info(
             "Navigated to VirtualMachines page — waiting for page to fully load"
