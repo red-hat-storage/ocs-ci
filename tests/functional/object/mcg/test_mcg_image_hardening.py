@@ -10,10 +10,16 @@ from ocs_ci.framework.pytest_customization.marks import (
     tier2,
 )
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import CommandFailed
+from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
 from ocs_ci.ocs.resources.mcg import MCG
+from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
+
+# How long to let a transient non-running replica (e.g. a pod mid rolling
+# update) settle before failing on partial coverage
+DISCOVERY_TIMEOUT = 180
+DISCOVERY_SLEEP = 15
 
 
 def run_shell_script_on_container(pod, container, script):
@@ -105,8 +111,9 @@ class TestMCGImageHardening(MCGTest):
         container that uses the image:
 
         1. Discover every running (pod, container) on the mcg-core image -
-           including the deliberately not-ready standby core - and confirm the
-           discovered set covers every expected component
+           including the deliberately not-ready standby core - and confirm no
+           active replica is left uninspected and every expected component is
+           covered
         2. In a single exec per container, check that the forbidden
            tools/artifacts are absent and the essential tools/paths are present
         3. Report every problem found across all containers in one assertion, so
@@ -116,15 +123,37 @@ class TestMCGImageHardening(MCGTest):
         """
         # 1. Discover every running (pod, container) on the mcg-core image. The
         #    discovery includes not-ready-but-running containers (e.g. the
-        #    standby noobaa-core), so every replica on the image is inspected.
-        mcg_core_containers = MCG.get_mcg_core_image_containers()
+        #    standby noobaa-core), so every live replica on the image is
+        #    inspected. Retry briefly so a transient non-running replica (e.g. a
+        #    pod mid rolling update) settles rather than failing the run; a
+        #    replica that stays non-running (Pending / waiting / crash-looping)
+        #    is reported so coverage is never silently partial.
+        mcg_core_containers, excluded = [], []
+        try:
+            for mcg_core_containers, excluded in TimeoutSampler(
+                timeout=DISCOVERY_TIMEOUT,
+                sleep=DISCOVERY_SLEEP,
+                func=MCG.get_mcg_core_image_containers,
+            ):
+                if mcg_core_containers and not excluded:
+                    break
+        except TimeoutExpiredError:
+            pass
+
         assert mcg_core_containers, (
             "No running container on the "
             f"'{constants.MCG_CORE_IMAGE_NAME_SUBSTRING}' image was found"
         )
+        # Fail before the exec loop on partial coverage: every active replica on
+        # the image must be inspectable, otherwise a forbidden artifact on the
+        # skipped replica would go unreported while the check passes via another
+        assert not excluded, (
+            "Some active MCG core image containers are not running and could "
+            f"not be inspected, so coverage would be partial: {excluded}"
+        )
 
-        # Fail loudly on partial coverage: if a restart leaves a whole component
-        # down, we must not quietly verify a subset and pass
+        # Also confirm every expected component is present at all, guarding
+        # against a whole component being absent (not just a single replica)
         discovered_pods = {pod.name for pod, _ in mcg_core_containers}
         missing_components = [
             component
@@ -134,8 +163,7 @@ class TestMCGImageHardening(MCGTest):
         assert not missing_components, (
             "MCG core image containers were not found for all expected "
             f"components; missing {missing_components}. Discovered pods: "
-            f"{sorted(discovered_pods)}. A whole component may be down "
-            "(e.g. mid rolling update)."
+            f"{sorted(discovered_pods)}."
         )
 
         checked = [f"{pod.name}/{container}" for pod, container in mcg_core_containers]
