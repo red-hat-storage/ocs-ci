@@ -4647,7 +4647,7 @@ class IBMHCIAgentNode(object):
             f"{config.ENV_DATA.get('ipmitool_machine_ip', 'No ipmitool_machine_ip in config')}"
         )
         rack_ip = (
-            config.ENV_DATA.get("ipmitool_machine_ip", details["rackIP"])
+            config.ENV_DATA.get("ipmitool_machine_ip")
             if "mdr-hcp3" in node_name
             else details["rackIP"]
         )
