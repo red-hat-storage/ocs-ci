@@ -76,3 +76,9 @@ class TestNodeReboot:
             discovered_apps=True,
             resource_name=self.resource_name,
         )
+        logger.info(
+            f"Primary cluster name: {self.primary_cluster_name}. Rebooting nodes"
+        )
+        gracefully_reboot_ocp_nodes(
+            drcluster_name=self.primary_cluster_name, disable_eviction=True
+        )
