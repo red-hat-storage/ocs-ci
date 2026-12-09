@@ -24,6 +24,9 @@ TNF_HYPERVISOR_PACKAGES = [
     "libvirt",
     "qemu-kvm",
     "libvirt-daemon-kvm",
+    # CRB-only; dev-scripts needs it and fails ~10 min in if it is missing,
+    # so install it here where a failure surfaces immediately.
+    "libvirt-devel",
     "virt-install",
     "podman",
     "firewalld",
@@ -662,14 +665,47 @@ class TNFHypervisor:
         self._ssh_cmd(f"hostnamectl set-hostname {hostname}")
 
     def _enable_repos(self):
-        logger.info("Enabling CRB repository...")
+        """
+        Enable the CodeReady Builder repository.
+
+        dev-scripts requires libvirt-devel, which ships only in CRB.
+        """
+        logger.info("Enabling CodeReady Builder (CRB) repository...")
+        self._ssh_cmd("dnf install -y dnf-plugins-core", ignore_error=True)
         self._ssh_cmd(
-            "dnf config-manager --set-enabled crb "
-            "|| dnf config-manager --set-enabled codeready-builder-for-rhel-9-rhui-rpms "
-            "|| subscription-manager repos "
-            "--enable codeready-builder-for-rhel-9-x86_64-rpms",
+            'RHEL_MAJOR=$(. /etc/os-release && echo "${VERSION_ID%%.*}") ; '
+            "if command -v crb >/dev/null 2>&1; then crb enable ; "
+            "else dnf config-manager --set-enabled "
+            '"codeready-builder-for-rhel-${RHEL_MAJOR}-rhui-rpms" '
+            "|| subscription-manager repos --enable "
+            '"codeready-builder-for-rhel-${RHEL_MAJOR}-$(uname -m)-rpms" ; fi',
             ignore_error=True,
         )
+
+        # Log the resulting repo state. dev-scripts' ansible reports only
+        # "No package libvirt-devel available", so capture what dnf actually
+        # sees here while we have the host.
+        _, repos, _ = self._ssh_cmd(
+            "dnf repolist --enabled | grep -i codeready || echo '<no codeready "
+            "repo enabled>'",
+            ignore_error=True,
+        )
+        logger.info(f"Enabled CodeReady repos:\n{repos}")
+
+        # Verify rather than hope: without this the only symptom is
+        # "No package libvirt-devel available" ~10 minutes later, buried in
+        # dev-scripts' ansible output.
+        retcode, listing, _ = self._ssh_cmd(
+            "dnf -q list libvirt-devel", ignore_error=True
+        )
+        logger.info(f"dnf list libvirt-devel (rc={retcode}):\n{listing}")
+        if retcode != 0:
+            raise CommandFailed(
+                "libvirt-devel is not available after enabling CRB; "
+                "dev-scripts will fail without it. Check the hypervisor with: "
+                "dnf repolist --all | grep -i codeready"
+            )
+        logger.info("CRB enabled, libvirt-devel is available")
 
     def _install_packages(self):
         logger.info("Cleaning dnf cache and installing required packages...")
@@ -852,6 +888,12 @@ class TNFHypervisor:
             "cluster_name", config.ENV_DATA.get("cluster_name", "tnf")
         )
 
+        # Re-assert CRB immediately before launching. It is verified during
+        # configure_host, but dev-scripts fails ~10 min in on a missing
+        # libvirt-devel, so anything that disabled the repo in between is
+        # cheaper to fix (and to detect) here than there.
+        self._enable_repos()
+
         logger.info(f"Running dev-scripts (timeout: {timeout}s, ~45-90 min)...")
 
         config_file = f"config_{cluster_name}.sh"
@@ -881,13 +923,22 @@ class TNFHypervisor:
         ):
             if sample is not None:
                 if sample != 0:
+                    # Ansible failures bury the cause hundreds of lines above
+                    # the tail, so pull the error lines out explicitly as well.
+                    _, errors, _ = self._ssh_cmd(
+                        "grep -iE 'No package|Nothing provides|Error:|fatal:|"
+                        "failures|Failed to install' /tmp/dev-scripts.log "
+                        "| tail -30",
+                        ignore_error=True,
+                    )
                     _, log_tail, _ = self._ssh_cmd(
-                        "tail -50 /tmp/dev-scripts.log",
+                        "tail -150 /tmp/dev-scripts.log",
                         ignore_error=True,
                     )
                     raise CommandFailed(
                         f"dev-scripts failed (exit {sample}).\n"
-                        f"Last 50 lines:\n{log_tail}"
+                        f"Error lines:\n{errors}\n\n"
+                        f"Last 150 lines:\n{log_tail}"
                     )
                 logger.info("dev-scripts completed successfully")
                 return
