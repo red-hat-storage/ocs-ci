@@ -7,7 +7,6 @@ import logging
 import pytest
 import time
 from datetime import datetime, timedelta
-from uuid import uuid4
 
 import botocore.exceptions
 
@@ -29,7 +28,7 @@ from ocs_ci.ocs.bucket_utils import (
     s3_put_object_legal_hold,
     s3_get_object_legal_hold,
     verify_object_lock_protection,
-    create_multipart,
+    upload_object_via_multipart,
     s3_delete_object,
     s3_list_object_versions,
     s3_put_bucket_versioning,
@@ -139,32 +138,26 @@ class TestObjectLockGovernance(MCGTest):
             bypass_governance_retention=True,
         )
 
-        logger.info("Creating 10MB file for multipart upload")
-        multipart_file = f"/tmp/multipart-test-{uuid4().hex}.bin"
-        awscli_pod.exec_cmd_on_pod(
-            f"dd if=/dev/urandom of={multipart_file} bs=1M count=10"
-        )
-
         logger.info("Uploading multipart object C (inherits 30d GOVERNANCE)")
         retain_30d = datetime.utcnow() + timedelta(days=30)
-        response_c, version_c, _ = create_multipart(
+        response_c, version_c, _ = upload_object_via_multipart(
             mcg_obj_session,
             awscli_pod,
             bucket_name,
             "multipart-c",
-            multipart_file,
+            size_mb=10,
             retention_mode="GOVERNANCE",
             retain_until_date=retain_30d,
         )
 
         logger.info("Uploading multipart object D (explicit 1d COMPLIANCE)")
         retain_1d = datetime.utcnow() + timedelta(days=1)
-        response_d, version_d, _ = create_multipart(
+        response_d, version_d, _ = upload_object_via_multipart(
             mcg_obj_session,
             awscli_pod,
             bucket_name,
             "multipart-d",
-            multipart_file,
+            size_mb=10,
             retention_mode="COMPLIANCE",
             retain_until_date=retain_1d,
         )
@@ -407,10 +400,19 @@ class TestObjectLockCompliance(MCGTest):
                         mcg_obj_session, bucket_name, object_key, "OFF"
                     )
                     logger.info(f"Cleaned up legal hold on {bucket_name}/{object_key}")
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to remove legal hold from {bucket_name}/{object_key}: {e}"
-                    )
+                except botocore.exceptions.ClientError as e:
+                    if e.response["Error"]["Code"] == "NoSuchKey":
+                        # Object was already removed or delete-marked by the
+                        # test, so there is no active legal hold to clear
+                        logger.info(
+                            f"No legal hold to clean up on "
+                            f"{bucket_name}/{object_key} (key no longer current)"
+                        )
+                    else:
+                        logger.warning(
+                            f"Failed to remove legal hold from "
+                            f"{bucket_name}/{object_key}: {e}"
+                        )
 
         request.addfinalizer(cleanup)
         return add_hold
@@ -443,17 +445,8 @@ class TestObjectLockCompliance(MCGTest):
         s3_put_bucket_versioning(mcg_obj_session, bucket_name, status="Enabled")
 
         # Set default retention using PutObjectLockConfiguration API
-        mcg_obj_session.s3_client.put_object_lock_configuration(
-            Bucket=bucket_name,
-            ObjectLockConfiguration={
-                "ObjectLockEnabled": "Enabled",
-                "Rule": {
-                    "DefaultRetention": {
-                        "Mode": "COMPLIANCE",
-                        "Days": 1,  # Minimum is 1 day for Days parameter
-                    }
-                },
-            },
+        s3_put_object_lock_configuration(
+            mcg_obj_session, bucket_name, mode="COMPLIANCE", days=1
         )
 
         logger.info("Verifying Object Lock configuration")

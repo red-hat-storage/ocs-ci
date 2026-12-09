@@ -2016,6 +2016,7 @@ def verify_object_lock_protection(
 
     Raises:
         AssertionError: If protection status doesn't match expectation
+        ValueError: If no versions were found in the bucket for object_key
     """
     logger.info(f"Verifying object lock protection for {object_key} in {bucketname}")
 
@@ -2031,8 +2032,9 @@ def verify_object_lock_protection(
             raise ValueError(f"No versions found for object {object_key}")
 
     try:
-        kwargs = {"Bucket": bucketname, "Key": object_key, "VersionId": version_id}
-        s3_obj.s3_client.delete_object(**kwargs)
+        s3_obj.s3_client.delete_object(
+            Bucket=bucketname, Key=object_key, VersionId=version_id
+        )
 
         if expect_protected:
             raise AssertionError(
@@ -2056,26 +2058,32 @@ def verify_object_lock_protection(
             raise
 
 
-def create_multipart(
-    mcg_obj, awscli_pod, bucketname, object_key, body_path, part_size="5MB", **kwargs
+def upload_object_via_multipart(
+    mcg_obj,
+    awscli_pod,
+    bucketname,
+    object_key,
+    size_mb=10,
+    retention_mode=None,
+    retain_until_date=None,
 ):
     """
-    Create multipart upload with optional Object Lock retention.
+    Upload an object via multipart upload with optional Object Lock retention.
 
-    Orchestrates the complete multipart upload flow: initiate upload, split file,
-    upload parts, complete upload, and optionally apply retention.
+    Creates a temporary file of the requested size, then orchestrates the
+    complete multipart upload flow: initiate upload, split file, upload parts,
+    complete upload, and optionally apply retention. The temporary file and
+    parts directory are always cleaned up, and the upload is aborted on failure.
 
     Args:
         mcg_obj: MCG object
-        awscli_pod: AWS CLI pod for part uploads
+        awscli_pod: AWS CLI pod for file creation and part uploads
         bucketname (str): Bucket name
         object_key (str): Object key
-        body_path (str): Path to file on awscli pod (will be split into parts)
-        part_size (str): Part size (default: "5MB")
-        **kwargs: Optional parameters:
-                  - retention_mode (str): 'GOVERNANCE' or 'COMPLIANCE' for Object Lock
-                  - retain_until_date (datetime): Retention expiration date
-                  - Additional boto3 create_multipart_upload parameters
+        size_mb (int): Size of the file to create and upload, in MB (default: 10)
+        retention_mode (str, optional): 'GOVERNANCE' or 'COMPLIANCE' for
+            Object Lock retention
+        retain_until_date (datetime, optional): Retention expiration date
 
     Returns:
         tuple: (complete_response, version_id, retention_response)
@@ -2084,23 +2092,23 @@ def create_multipart(
     Example::
 
         # Without retention
-        response, version_id, _ = create_multipart(
-            mcg_obj, awscli_pod, "bucket", "key", "/tmp/file.bin"
+        response, version_id, _ = upload_object_via_multipart(
+            mcg_obj, awscli_pod, "bucket", "key", size_mb=10
         )
 
         # With retention (Object Lock)
-        response, version_id, retention = create_multipart(
-            mcg_obj, awscli_pod, "bucket", "key", "/tmp/file.bin",
+        response, version_id, retention = upload_object_via_multipart(
+            mcg_obj, awscli_pod, "bucket", "key", size_mb=10,
             retention_mode="GOVERNANCE", retain_until_date=retain_date
         )
 
     """
-    # Extract Object Lock parameters from kwargs
-    retention_mode = kwargs.pop("retention_mode", None)
-    retain_until_date = kwargs.pop("retain_until_date", None)
+    body_path = f"/tmp/multipart-{uuid4().hex}.bin"
+    awscli_pod.exec_cmd_on_pod(
+        f"dd if=/dev/urandom of={body_path} bs=1M count={size_mb}"
+    )
 
-    # Pass remaining kwargs to create_multipart_upload
-    upload_id = create_multipart_upload(mcg_obj, bucketname, object_key, **kwargs)
+    upload_id = create_multipart_upload(mcg_obj, bucketname, object_key)
     logger.info(f"Created multipart upload with ID: {upload_id}")
 
     parts_dir = f"{os.path.dirname(body_path)}/parts-{object_key}"
@@ -2145,12 +2153,12 @@ def create_multipart(
         return complete_response, version_id, retention_response
 
     finally:
-        # Always clean up temporary parts directory
+        # Always clean up the temporary file and parts directory
         try:
-            awscli_pod.exec_cmd_on_pod(f"rm -rf {parts_dir}")
-            logger.debug(f"Cleaned up parts directory {parts_dir}")
+            awscli_pod.exec_cmd_on_pod(f"rm -rf {parts_dir} {body_path}")
+            logger.debug(f"Cleaned up {parts_dir} and {body_path}")
         except Exception as e:
-            logger.warning(f"Failed to clean up parts directory {parts_dir}: {e}")
+            logger.warning(f"Failed to clean up temporary multipart files: {e}")
 
         # If upload wasn't completed, abort it
         if not upload_completed:
@@ -3257,6 +3265,48 @@ def change_objects_creation_date_in_noobaa_db(
         "UPDATE objectmds "
         "SET data = jsonb_set(data, '{create_time}', "
         f"to_jsonb(to_timestamp({new_creation_time}))) "
+        "WHERE data->>'bucket' IN ( "
+        "SELECT _id "
+        "FROM buckets "
+        f"WHERE data->>'name' = '{bucket_name}')"
+    )
+    if object_keys:
+        psql_query += f" AND data->>'key' = ANY(ARRAY{object_keys})"
+    psql_query += ";"
+    exec_nb_db_query(psql_query)
+
+
+def remove_object_lock_from_objects_in_bucket(bucket_name, object_keys=[]):
+    """
+    Remove Object Lock settings from objects in the noobaa-db.
+
+    This function removes the lock_settings field from object metadata,
+    effectively disabling Object Lock retention and legal holds.
+    The operation is idempotent - it can be safely applied to objects
+    that don't have lock_settings without causing errors.
+
+    Args:
+        bucket_name (str): The name of the bucket where the objects reside
+        object_keys (list, optional): A list of object keys to remove lock
+            settings from. Note: If object_keys is empty, all objects in the
+            bucket will be modified.
+
+    Example usage:
+        # Remove Object Lock from all objects in a bucket (teardown cleanup)
+        remove_object_lock_from_objects_in_bucket("protected-bucket")
+
+        # Remove Object Lock from specific objects
+        remove_object_lock_from_objects_in_bucket("my-bucket", ["obj1", "obj2"])
+
+    Warning:
+        This bypasses S3 Object Lock immutability guarantees. Use only for
+        test cleanup or emergency situations. COMPLIANCE retention in AWS S3
+        cannot be bypassed this way - this is NooBaa-specific behavior.
+
+    """
+    psql_query = (
+        "UPDATE objectmds "
+        "SET data = data - 'lock_settings' "
         "WHERE data->>'bucket' IN ( "
         "SELECT _id "
         "FROM buckets "
