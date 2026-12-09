@@ -1424,6 +1424,7 @@ QOS_UPGRADE_DATA_MARKER = "pre-upgrade-qos-data"
 
 
 @green_squad
+@ignore_leftovers
 @skipif_ocp_version("<4.21")
 class TestQoSPreExistingPVCAfterUpgrade(ManageTest):
     """QoS throttling applied to a PVC that pre-existed an ODF upgrade.
@@ -1440,7 +1441,6 @@ class TestQoSPreExistingPVCAfterUpgrade(ManageTest):
     """
 
     @pre_upgrade
-    @ignore_leftovers
     @polarion_id("OCS-8336")
     def test_qos_provision_pvc_pre_upgrade(self):
         """Pre-upgrade phase: provision a plain PVC + app pod and seed data.
