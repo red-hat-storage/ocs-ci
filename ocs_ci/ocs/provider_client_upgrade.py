@@ -23,6 +23,7 @@ from ocs_ci.framework.testlib import (
     skipif_external_mode,
 )
 from ocs_ci.deployment.helpers.lso_helpers import lso_upgrade
+from ocs_ci.utility.utils import ceph_health_check
 
 log = logging.getLogger(__name__)
 
@@ -231,3 +232,9 @@ class ProviderClusterOperatorUpgrade(ProviderUpgrade):
         except Exception as e:
             log.error(f"Operator upgrade failed: {e}")
             raise
+
+        # OSDs are restarted and worker nodes rebooted during the upgrade, so
+        # Ceph is usually still recovering once the operators are upgraded.
+        # Wait for it here, otherwise the ceph health check in the test
+        # teardown hits the temporarily degraded cluster and fails the run.
+        ceph_health_check(tries=40, delay=30)
