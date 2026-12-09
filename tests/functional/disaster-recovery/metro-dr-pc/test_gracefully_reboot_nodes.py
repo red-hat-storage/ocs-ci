@@ -2,16 +2,13 @@ import logging
 
 import pytest
 
-from ocs_ci.deployment.cnv import CNVInstaller
 from ocs_ci.framework.pytest_customization.marks import mdr, tier2, turquoise_squad
 from ocs_ci.helpers.dr_helpers import (
     enable_unfence,
-    get_current_primary_cluster_name,
     get_fence_state,
     gracefully_reboot_ocp_nodes,
-    set_current_primary_cluster_context,
 )
-from ocs_ci.ocs import constants
+from ocs_ci.ocs.utils import get_primary_cluster_config
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +25,7 @@ class TestNodeReboot:
     """
 
     @pytest.fixture(autouse=True)
-    def teardown(self, request, discovered_apps_dr_workload_cnv):
+    def teardown(self, request):
         """
         Teardown function: If fenced, un-fence the cluster and reboot nodes
         """
@@ -48,7 +45,6 @@ class TestNodeReboot:
     def test_node_reboot(
         self,
         nodes_multicluster,
-        discovered_apps_dr_workload_cnv,
         node_restart_teardown,
     ):
         """
@@ -57,25 +53,9 @@ class TestNodeReboot:
         """
         self.primary_cluster_name = None
 
-        CNVInstaller().download_and_extract_virtctl_binary()
-
-        cnv_workloads = discovered_apps_dr_workload_cnv(
-            pvc_vm=1, vm_type=constants.VM_VOLUME_DVT
-        )
-        self.wl_namespace = cnv_workloads[0].workload_namespace
-        self.resource_name = cnv_workloads[0].discovered_apps_placement_name
-
-        set_current_primary_cluster_context(
-            self.wl_namespace,
-            discovered_apps=True,
-            resource_name=self.resource_name,
-        )
-
-        self.primary_cluster_name = get_current_primary_cluster_name(
-            self.wl_namespace,
-            discovered_apps=True,
-            resource_name=self.resource_name,
-        )
+        self.primary_cluster_name = get_primary_cluster_config().ENV_DATA[
+            "cluster_name"
+        ]
         logger.info(
             f"Primary cluster name: {self.primary_cluster_name}. Rebooting nodes"
         )
