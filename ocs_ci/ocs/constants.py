@@ -4412,30 +4412,26 @@ MCG_PV_POOL_NUM_VOLUMES = {
     "mini-env": 1,
 }
 
-# MCG core image hardening (RHSTOR-9530)
-# Describe the hardened mcg-core-rhel9 image: the image-name substring used to
-# discover the containers running it, the pod components expected to run it, and
-# the tools/paths the hardening removed vs. the ones that must survive it.
+# MCG core image hardening (RHSTOR-9530): the hardened mcg-core-rhel9 image, the
+# components expected to run it, and the tools/paths it removed vs. must keep.
 
-# Substring of the mcg-core image name, used to find the pods/containers running it
+# Image-name substring used to find the pods/containers running the mcg-core image
 MCG_CORE_IMAGE_NAME_SUBSTRING = "mcg-core-rhel9"
 
-# Pod-name substrings of the components expected to run the mcg-core image, used
-# to fail loudly when discovery covers only some of them (e.g. only part of the
-# deployment is Running/ready during a rolling update)
+# Pod-name substrings of the components expected to run the mcg-core image
 MCG_CORE_IMAGE_EXPECTED_POD_COMPONENTS = [
     "noobaa-core",
     "noobaa-endpoint",
     "noobaa-bg-workers",
 ]
 
-# Vendored librdkafka tree inside the mcg-core image; the hardening dropped its
-# build leftovers while the tree itself remains (used as a positive control)
+# Vendored librdkafka tree; the hardening dropped its build leftovers (below) but
+# kept the tree itself, so its presence is a positive control for those checks
 MCG_CORE_IMAGE_LIBRDKAFKA_DIR = (
     "/root/node_modules/noobaa-core/node_modules/node-rdkafka/deps/librdkafka"
 )
 
-# Non-essential tools the hardening removed from the mcg-core image
+# Non-essential tools the hardening removed
 MCG_CORE_HARDENING_FORBIDDEN_BINARIES = [
     "npm",
     "strace",
@@ -4446,18 +4442,16 @@ MCG_CORE_HARDENING_FORBIDDEN_BINARIES = [
     "tar",
 ]
 
-# librdkafka build leftovers (the C sources and example programs used only to
-# compile the native Kafka addon at build time) the hardening removed
+# librdkafka build leftovers (C sources and examples) the hardening removed
 MCG_CORE_HARDENING_FORBIDDEN_ARTIFACT_DIRS = [
     f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/src",
     f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/examples",
 ]
 
-# Glob of the application-packaging archive left in /tmp after extraction, which
-# the hardening removed
+# Packaging archive left in /tmp after extraction, which the hardening removed
 MCG_CORE_HARDENING_NVA_TAR_GLOB = "/tmp/noobaa-NVA.tar*"
 
-# Essential tools that must survive the mcg-core image hardening
+# Essential tools that must survive the hardening
 MCG_CORE_HARDENING_REQUIRED_BINARIES = [
     "bash",
     "sh",
@@ -4481,7 +4475,7 @@ MCG_CORE_HARDENING_REQUIRED_BINARIES = [
     "openssl",
 ]
 
-# Essential paths that must survive the mcg-core image hardening
+# Essential paths that must survive the hardening
 MCG_CORE_HARDENING_REQUIRED_PATHS = [
     "/usr/sbin/rsyslogd",
     "/usr/sbin/logrotate",

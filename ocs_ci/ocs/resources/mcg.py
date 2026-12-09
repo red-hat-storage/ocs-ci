@@ -1427,36 +1427,22 @@ class MCG:
     @staticmethod
     def get_mcg_core_image_containers():
         """
-        Discover every (pod, container) that runs the MCG core image, rather than
-        relying on a hardcoded pod/container list, so callers stay correct as the
-        deployment changes.
+        Discover the containers running the MCG core image, across active pods
+        (phase Running or Pending; terminal pods are ignored as non-replicas).
 
-        Both returned lists are computed over active pods only (phase Running or
-        Pending); terminal pods (Succeeded/Failed/Unknown) are ignored, as they
-        are not live replicas.
+        A container is "runnable" when it is exec-able (Running pod + container in
+        the "running" state). Readiness is NOT required: noobaa-core is an
+        active/standby pair and the standby stays not-ready on purpose, yet runs
+        the same image and must be inspected. Any other active image-matching
+        container (Pending pod, or waiting/crash-looping/terminating) is returned
+        in "excluded" so callers can refuse to pass on a partial replica set.
 
-        An image-matching container is "runnable" when its process is up and
-        exec-able - i.e. the pod is Running and the container's containerStatuses
-        entry is in the "running" state. Readiness is deliberately NOT required:
-        the noobaa-core StatefulSet runs an active/standby pair and the standby
-        (e.g. noobaa-core-0) stays not-ready on purpose while parked in leader
-        election, yet it runs the same image and must be inspected too.
-
-        Any other active image-matching container - its pod is Pending, or the
-        container is waiting / crash-looping / mid-termination - is returned in
-        "excluded" instead of being dropped silently, so a caller can refuse to
-        pass on a partial replica set rather than quietly verifying only the
-        replicas that happened to be up.
-
-        This is a staticmethod so callers do not need an MCG instance (and its
-        S3/credentials setup) just to inspect the running containers.
+        Static so callers need no MCG instance just to inspect the containers.
 
         Returns:
-            tuple:
-                - list of (Pod, container_name) for every runnable (exec-able)
-                  container on the MCG core image
-                - list of (pod_name, container_name, reason) for every active
-                  image-matching container that is not currently exec-able
+            tuple: (runnable, excluded) where runnable is a list of
+                (Pod, container_name) and excluded is a list of
+                (pod_name, container_name, reason)
 
         """
         pod_ocp = OCP(
@@ -1469,7 +1455,6 @@ class MCG:
         active_phases = (constants.STATUS_RUNNING, constants.STATUS_PENDING)
         for pod_data in pod_ocp.get()["items"]:
             phase = pod_data.get("status", {}).get("phase")
-            # Ignore terminal pods (Succeeded/Failed/Unknown) - not live replicas
             if phase not in active_phases:
                 continue
             container_states = {
