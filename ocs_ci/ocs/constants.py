@@ -3106,6 +3106,9 @@ VGR_VALID_DR_STATES = (
     "Active",
     "passive",
 )
+IBM_STORAGE_SCALE_LOCALDISK_KIND = "LocalDisk.scale.spectrum.ibm.com"
+SCALE_FS_CONDITION_MOUNTED = "Mounted"
+SCALE_LOCALDISK_FS_LABEL = "scale.spectrum.ibm.com/filesystem"
 # Pinned commit URL for the IBM Storage Scale MCO (Machine Config Operator)
 # manifest. The URL is not stable and is expected to change over time.
 IBM_STORAGE_SCALE_MCO_URL = (
