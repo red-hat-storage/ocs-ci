@@ -274,7 +274,10 @@ class TestFailoverAndRelocate:
         # For RBD Consistency Group (CG) workloads on ODF 4.23+, validate that the
         # VolumeGroupReplicationContent on the new primary cluster (failoverCluster)
         # has a non-empty destinationVolumeHandle after failover.
-        if validate_vgrc:
+        # Skipped when the primary site is down: destinationVolumeHandle is only
+        # populated once group replication is re-established, which requires the old
+        # primary (restarted later in this flow) to be reachable.
+        if validate_vgrc and not primary_cluster_down:
             # Explicitly switch to the failoverCluster (new primary) so this
             # validation cannot silently check the wrong cluster if the earlier
             # context switch is moved or removed by future edits.
