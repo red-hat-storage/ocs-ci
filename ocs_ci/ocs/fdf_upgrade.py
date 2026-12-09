@@ -11,7 +11,6 @@ from ocs_ci.deployment.fusion_data_foundation import (
     FusionServiceInstance,
     run_patch_cmd,
 )
-from ocs_ci.deployment.helpers.odf_deployment_helpers import get_required_csvs
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants, defaults
 from ocs_ci.ocs.cluster import (
@@ -26,7 +25,7 @@ from ocs_ci.ocs.exceptions import (
     CSVNotFound,
     TimeoutExpiredError,
 )
-from ocs_ci.ocs.resources.csv import CSV, get_csvs_start_with_prefix
+from ocs_ci.ocs.resources.csv import get_csvs_start_with_prefix
 from ocs_ci.ocs.resources.packagemanifest import (
     get_packagemanifest_by_catalog_source,
 )
@@ -237,87 +236,6 @@ class FDFUpgrade(BaseUpgrade):
             return DummyCephHealthMonitor()
         return CephHealthMonitor(CephCluster())
 
-    def post_upgrade_verification(self):
-        """
-        Run post-upgrade verification steps.
-
-        Verifies required CSVs, then on standard FDF clusters also collects
-        post-upgrade images and verifies image/pod versions. Fusion Access
-        clusters skip Ceph-based image and pod verification.
-
-        """
-        self.verify_required_csvs()
-        if config.DEPLOYMENT.get("fusion_access"):
-            logger.info(
-                "Skipping Ceph-based post-upgrade image/pod verification "
-                "for Fusion Access cluster"
-            )
-            return
-
-        old_images = self.get_images_post_upgrade(
-            self.channel,
-            self.pre_upgrade_image_data,
-            self.fdf_upgrade_version,
-        )
-        parsed_versions = self.get_parsed_versions()
-        self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
-
-    def _get_installed_csv_name(self, resource_name):
-        """
-        Resolve the installed CSV name for an operator prefix.
-
-        FDF PackageManifest currentCSV may advertise a rhodf build name
-        (e.g. ``odf-csi-addons-operator.v5.0.0-rhodf``) that does not match
-        the installed ``*.stable`` CSV on the cluster. Prefer matching the
-        upgrade version when multiple CSVs share the same prefix.
-
-        Args:
-            resource_name (str): Operator / CSV name prefix
-
-        Returns:
-            str: Installed CSV name
-
-        Raises:
-            CSVNotFound: If no CSV with the given prefix exists
-
-        """
-        csv_list = get_csvs_start_with_prefix(resource_name, namespace=self.namespace)
-        if not csv_list:
-            raise CSVNotFound(
-                f"No installed CSV found with prefix '{resource_name}' "
-                f"in namespace '{self.namespace}'"
-            )
-
-        upgrade_version = self.fdf_upgrade_version
-        for csv in csv_list:
-            csv_name = csv["metadata"]["name"]
-            if upgrade_version and upgrade_version in csv_name:
-                return csv_name
-
-        csv_name = csv_list[0]["metadata"]["name"]
-        logger.warning(
-            f"No CSV for '{resource_name}' matched upgrade version "
-            f"'{upgrade_version}'; using '{csv_name}'"
-        )
-        return csv_name
-
-    def verify_required_csvs(self):
-        """
-        Verify required CSVs after FDF upgrade.
-
-        Resolves CSV names from what is installed on the cluster instead of
-        PackageManifest currentCSV, which for FDF can point at a rhodf CSV
-        name that is not present on the cluster.
-
-        """
-        ocs_operator_names = get_required_csvs()
-        logger.info(f"Verifying required CSVs after FDF upgrade: {ocs_operator_names}")
-        for ocs_operator_name in ocs_operator_names:
-            csv_name = self._get_installed_csv_name(ocs_operator_name)
-            logger.info(f"Waiting for CSV '{csv_name}' to reach Succeeded phase")
-            csv = CSV(resource_name=csv_name, namespace=self.namespace)
-            csv.wait_for_phase("Succeeded", timeout=720)
-
     def run_upgrade(self):
         """
         Execute the complete FDF upgrade workflow.
@@ -332,9 +250,8 @@ class FDFUpgrade(BaseUpgrade):
         7. Health monitoring during upgrade
         8. Post-upgrade verification
 
-        Health monitoring and post-upgrade verification behavior for Fusion
-        Access vs standard FDF is handled by get_health_monitor and
-        post_upgrade_verification.
+        Health monitoring behavior for Fusion Access vs standard FDF is
+        handled by get_health_monitor.
 
         Raises:
             AssertionError: If target version is lower than current version
@@ -369,8 +286,14 @@ class FDFUpgrade(BaseUpgrade):
             self.monitor_fusion_service_instance()
             self.end_time = time.time()
             self.duration = self.end_time - self.start_time
-
-        self.post_upgrade_verification()
+            old_images = self.get_images_post_upgrade(
+                self.channel,
+                self.pre_upgrade_image_data,
+                self.fdf_upgrade_version,
+            )
+        self.verify_required_csvs()
+        parsed_versions = self.get_parsed_versions()
+        self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
 
         version = self.fdf_deployment.get_installed_version()
         logger.info(f"FDF upgraded to version {version} successfully")
