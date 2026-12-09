@@ -318,9 +318,9 @@ def single_endpoint_only():
     Hold the cluster at one endpoint for the duration of the test.
 
     The quota admission cache is process local, so a second endpoint can allow
-    an upload that another has already counted as over the limit. NooBaa scales
-    endpoints up on its own under the load these tests create, so the count has
-    to be held down rather than only checked.
+    an upload that another has already counted as over the limit. The count is
+    held down rather than only checked, because a cluster that runs more than
+    one endpoint would otherwise skip these tests on every run.
     """
     original = (
         get_storagecluster_ocp()
