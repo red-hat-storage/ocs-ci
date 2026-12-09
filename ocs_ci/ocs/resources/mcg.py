@@ -1423,3 +1423,45 @@ class MCG:
         self.exec_mcg_cmd(
             cmd=cmd,
         )
+
+    @staticmethod
+    def get_mcg_core_image_containers():
+        """
+        Discover every (pod, container) that runs the MCG core image, rather than
+        relying on a hardcoded pod/container list, so callers stay correct as the
+        deployment changes.
+
+        Only containers that are both in a Running pod and reported ready in the
+        pod's containerStatuses are returned - a Running pod can still hold a
+        container that is not ready, restarting, or mid-termination during a
+        rolling update, and exec-ing into such a container would raise
+        CommandFailed.
+
+        This is a staticmethod so callers do not need an MCG instance (and its
+        S3/credentials setup) just to inspect the running containers.
+
+        Returns:
+            list: List of (Pod, container_name) tuples
+
+        """
+        pod_ocp = OCP(
+            kind=constants.POD, namespace=config.ENV_DATA["cluster_namespace"]
+        )
+        containers = []
+        for pod_data in pod_ocp.get()["items"]:
+            # Skip pods we cannot exec into (e.g. completed or failed replicas)
+            if pod_data.get("status", {}).get("phase") != constants.STATUS_RUNNING:
+                continue
+            # Map container name -> ready so we only exec into usable containers
+            container_readiness = {
+                status["name"]: status.get("ready", False)
+                for status in pod_data.get("status", {}).get("containerStatuses") or []
+            }
+            pod_obj = Pod(**pod_data)
+            for container in pod_data["spec"]["containers"]:
+                is_mcg_core = (
+                    constants.MCG_CORE_IMAGE_NAME_SUBSTRING in container["image"]
+                )
+                if is_mcg_core and container_readiness.get(container["name"], False):
+                    containers.append((pod_obj, container["name"]))
+        return containers
