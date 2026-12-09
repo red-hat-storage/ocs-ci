@@ -160,7 +160,8 @@ class FusionAccessUI(PageNavigator, BaseUI):
         row_id_path, row_id_by = FDF_SAN_LOCATORS["lun_table_row_id"]
         for i in range(1, num_luns + 1):
             lun_checkbox_locator = (checkbox_path.format(i=i), checkbox_by)
-            self.do_click(lun_checkbox_locator)
+            logger.info(f"Waiting up to 5 min for LUN row {i} to appear in the table")
+            self.do_click(lun_checkbox_locator, timeout=300, use_fallback=False)
 
             lun_id_locator = (row_id_path.format(i=i), row_id_by)
             lun_id = self.get_element_text(lun_id_locator)
