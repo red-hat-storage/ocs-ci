@@ -1932,6 +1932,7 @@ ALERT_ODF_NODE_LATENCY_HIGH_NON_OSD_NODES = "ODFNodeLatencyHighOnNonOSDNodes"
 ALERT_ODF_NODE_NIC_BANDWIDTH_SATURATION = "ODFNodeNICBandwidthSaturation"
 ALERT_ODF_NODE_MTU_LESS_THAN_9000 = "ODFNodeMTULessThan9000"
 ALERT_CEPHFS_ORPHANED_SNAPSHOT = "CephFSOrphanedSnapshot"
+ALERT_CEPHFS_STALE_SUBVOLUME = "CephFSStaleSubvolume"
 CEPHFS_SNAPSHOT_STATE_ORPHANED = "orphaned"
 CEPHFS_SNAPSHOT_STATE_BOUND = "bound"
 ALERT_MDSXATTR = "CephXattrSetLatency"
@@ -2036,6 +2037,10 @@ EXPECTED_UPGRADE_ALERTS = [
     # the provider server and the client operator are restarted during the
     # upgrade, so the client heartbeat is missed for a while
     ALERT_STORAGECLIENTHEARTBEATMISSED,
+    # CephFS subvolumes left behind by previously deleted volumes are counted
+    # as stale. They are not removed by the upgrade, so the alert is tolerated
+    # regardless of whether it is still firing when the upgrade is finished.
+    ALERT_CEPHFS_STALE_SUBVOLUME,
 ]
 
 # Alerts that are tolerated only when they are not firing anymore at the time
