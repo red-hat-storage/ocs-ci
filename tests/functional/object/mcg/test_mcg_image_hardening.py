@@ -10,6 +10,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     tier2,
 )
 from ocs_ci.ocs import constants
+from ocs_ci.ocs.exceptions import CommandFailed
 from ocs_ci.ocs.resources.mcg import MCG
 
 logger = logging.getLogger(__name__)
@@ -103,23 +104,27 @@ class TestMCGImageHardening(MCGTest):
         build leftovers while keeping the essential ones, on every running
         container that uses the image:
 
-        1. Discover every ready (pod, container) running the mcg-core image, and
-           confirm the discovered set covers every expected component
+        1. Discover every running (pod, container) on the mcg-core image -
+           including the deliberately not-ready standby core - and confirm the
+           discovered set covers every expected component
         2. In a single exec per container, check that the forbidden
            tools/artifacts are absent and the essential tools/paths are present
         3. Report every problem found across all containers in one assertion, so
            an essential tool that was removed is never masked by an unrelated
-           leftover or by aborting early
+           leftover or by aborting early, and a container that was discovered but
+           could not be checked is named rather than silently skipped
         """
-        # 1. Discover every ready (pod, container) running the mcg-core image
+        # 1. Discover every running (pod, container) on the mcg-core image. The
+        #    discovery includes not-ready-but-running containers (e.g. the
+        #    standby noobaa-core), so every replica on the image is inspected.
         mcg_core_containers = MCG.get_mcg_core_image_containers()
         assert mcg_core_containers, (
-            "No ready container running the "
+            "No running container on the "
             f"'{constants.MCG_CORE_IMAGE_NAME_SUBSTRING}' image was found"
         )
 
-        # Fail loudly on partial coverage: if a restart leaves only some
-        # components Running/ready, we must not quietly verify a subset and pass
+        # Fail loudly on partial coverage: if a restart leaves a whole component
+        # down, we must not quietly verify a subset and pass
         discovered_pods = {pod.name for pod, _ in mcg_core_containers}
         missing_components = [
             component
@@ -129,29 +134,40 @@ class TestMCGImageHardening(MCGTest):
         assert not missing_components, (
             "MCG core image containers were not found for all expected "
             f"components; missing {missing_components}. Discovered pods: "
-            f"{sorted(discovered_pods)}. Some pods may not be Running/ready "
+            f"{sorted(discovered_pods)}. A whole component may be down "
             "(e.g. mid rolling update)."
         )
 
         checked = [f"{pod.name}/{container}" for pod, container in mcg_core_containers]
         logger.info(f"Verifying image hardening on containers: {checked}")
 
-        # 2. Run every check in a single exec per container and collect findings
+        # 2. Run every check in a single exec per container and collect findings.
+        #    A container can die between discovery and exec; catch that so it is
+        #    reported as unchecked rather than crashing the run with a traceback.
         script = build_image_hardening_verification_script()
         problems = {}
+        unchecked = {}
         for pod, container in mcg_core_containers:
-            output = run_shell_script_on_container(pod, container, script)
+            name = f"{pod.name}/{container}"
+            try:
+                output = run_shell_script_on_container(pod, container, script)
+            except CommandFailed as ex:
+                unchecked[name] = str(ex)
+                continue
             findings = output.split()
             if findings:
-                problems[f"{pod.name}/{container}"] = findings
+                problems[name] = findings
 
-        # 3. Report everything in one assertion so no category is masked
-        assert not problems, (
-            "MCG image hardening checks failed. Findings per container "
-            "(forbidden_binary/forbidden_artifact = should have been removed; "
-            "missing_binary/missing_path = essential and must remain; "
-            "layout = librdkafka tree missing, image layout changed, update the "
-            f"test): {problems}"
+        # 3. Report everything in one assertion so no category is masked and no
+        #    discovered container is skipped silently
+        assert not problems and not unchecked, (
+            "MCG image hardening verification failed.\n"
+            "Findings per container (forbidden_binary/forbidden_artifact = "
+            "should have been removed; missing_binary/missing_path = essential "
+            "and must remain; layout = librdkafka tree missing, image layout "
+            f"changed, update the test): {problems}\n"
+            "Discovered containers that could not be checked (exec failed): "
+            f"{unchecked}"
         )
 
         logger.info("MCG image hardening verified on all containers")

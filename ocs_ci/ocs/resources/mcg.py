@@ -1431,11 +1431,16 @@ class MCG:
         relying on a hardcoded pod/container list, so callers stay correct as the
         deployment changes.
 
-        Only containers that are both in a Running pod and reported ready in the
-        pod's containerStatuses are returned - a Running pod can still hold a
-        container that is not ready, restarting, or mid-termination during a
-        rolling update, and exec-ing into such a container would raise
-        CommandFailed.
+        A container is included when its process is up and exec-able - i.e. the
+        pod is Running and the container's containerStatuses entry is in the
+        "running" state. Readiness is deliberately NOT required: the noobaa-core
+        StatefulSet runs an active/standby pair and the standby (e.g.
+        noobaa-core-0) stays not-ready on purpose while parked in leader
+        election, yet it runs the same image and must be inspected too. Keying
+        off the "running" state (rather than phase==Running alone) still excludes
+        containers that are waiting, crash-looping, or mid-termination, which
+        would raise CommandFailed on exec. Any image-matching container that is
+        excluded for that reason is logged, so nothing is dropped silently.
 
         This is a staticmethod so callers do not need an MCG instance (and its
         S3/credentials setup) just to inspect the running containers.
@@ -1452,16 +1457,25 @@ class MCG:
             # Skip pods we cannot exec into (e.g. completed or failed replicas)
             if pod_data.get("status", {}).get("phase") != constants.STATUS_RUNNING:
                 continue
-            # Map container name -> ready so we only exec into usable containers
-            container_readiness = {
-                status["name"]: status.get("ready", False)
+            # Container names whose process is currently running (and therefore
+            # exec-able), regardless of readiness
+            running_containers = {
+                status["name"]
                 for status in pod_data.get("status", {}).get("containerStatuses") or []
+                if "running" in (status.get("state") or {})
             }
+            pod_name = pod_data["metadata"]["name"]
             pod_obj = Pod(**pod_data)
             for container in pod_data["spec"]["containers"]:
-                is_mcg_core = (
-                    constants.MCG_CORE_IMAGE_NAME_SUBSTRING in container["image"]
-                )
-                if is_mcg_core and container_readiness.get(container["name"], False):
-                    containers.append((pod_obj, container["name"]))
+                name = container["name"]
+                if constants.MCG_CORE_IMAGE_NAME_SUBSTRING not in container["image"]:
+                    continue
+                if name in running_containers:
+                    containers.append((pod_obj, name))
+                else:
+                    logger.warning(
+                        f"Skipping {pod_name}/{name}: it runs the "
+                        f"{constants.MCG_CORE_IMAGE_NAME_SUBSTRING} image but is "
+                        "not in a running state, so it cannot be exec-ed into"
+                    )
         return containers
