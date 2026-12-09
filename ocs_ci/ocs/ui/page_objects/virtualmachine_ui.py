@@ -3,9 +3,6 @@ VirtualMachine UI Page Object for OpenShift Virtualization
 """
 
 import logging
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from ocs_ci.ocs.ui.base_ui import SeleniumDriver
 from ocs_ci.utility.utils import TimeoutSampler
 from selenium.common.exceptions import (
     NoSuchElementException,
@@ -391,27 +388,36 @@ class VirtualMachineUI(PageNavigator):
 
     def click_clone_submit_button(self):
         """
-        Click the Clone button at the bottom of the Clone VirtualMachine popup
-        and wait for the dialog to close before returning.
+        Click the Clone button at the bottom of the Clone VirtualMachine popup,
+        wait for the clone to complete (the button changes from 'Cloning' to
+        'Close'), click Close and wait for the dialog to disappear.
 
         """
         logger.info("Clicking Clone submit button")
         self.do_click(self.vm_loc["clone_submit_button"], enable_screenshot=True)
-        logger.info("Clicked Clone submit button — waiting for dialog to close...")
+        logger.info("Clicked Clone submit button — waiting for clone to complete...")
 
-        # Wait up to 3 minutes for the clone dialog to disappear.
+        logger.info("Waiting up to 5 min for the Close button to appear")
+        self.do_click(
+            self.vm_loc["clone_close_button"],
+            timeout=300,
+            enable_screenshot=True,
+            use_fallback=False,
+        )
+        logger.info("Clicked Close button — waiting for clone dialog to close...")
+
         dialog_loc = self.vm_loc["dialog_overlay"]
-        driver = SeleniumDriver()
-
         try:
-            WebDriverWait(driver, 180).until(
-                EC.invisibility_of_element_located(dialog_loc)
-            )
-            logger.info("Clone dialog closed — navigation to clone VM started")
-        except TimeoutException:
-            logger.warning(
-                "Clone dialog did not close within 3 min — proceeding anyway"
-            )
+            for sample in TimeoutSampler(timeout=60, sleep=2, func=lambda: None):
+                try:
+                    els = self.get_elements(dialog_loc)
+                except NoSuchElementException:
+                    els = []
+                if not els or not any(e.is_displayed() for e in els):
+                    logger.info("Clone dialog closed")
+                    break
+        except TimeoutExpiredError:
+            logger.warning("Clone dialog did not close within 60 s — proceeding anyway")
 
     def click_actions_control_then_start(self):
         """
