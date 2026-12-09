@@ -5,7 +5,7 @@ from selenium.webdriver.support import expected_conditions as EC
 
 from ocs_ci.helpers.helpers import create_unique_resource_name
 from ocs_ci.ocs.exceptions import TimeoutExpiredError
-from ocs_ci.ocs.ui.base_ui import SeleniumDriver, wait_for_element_to_be_clickable
+from ocs_ci.ocs.ui.base_ui import SeleniumDriver
 from ocs_ci.ocs.ui.helpers_ui import format_locator
 from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
 from ocs_ci.utility.retry import retry
@@ -163,18 +163,25 @@ class PreMigrationFusionAccessUI(PageNavigator):
             fs_claim_name = create_unique_resource_name("fs-claim", "fusion")
 
         # Step 1 — Wait for storage cluster readiness, then open the claim form.
-        # The button is present but disabled while the cluster is initialising.
+        # While infra is not ready PF sets aria-disabled="true" (and pf-m-aria-disabled /
+        # pf-m-in-progress). Selenium element_to_be_clickable ignores aria-disabled, so
+        # wait on that attribute instead until it is removed (button turns blue).
+        create_btn = self.fusion_access_storage_cluster["create_file_system_claim_btn"]
         logger.info(
-            "Step 1: Waiting for 'Create file system claim' button to become enabled"
+            "Step 1: Waiting for 'Create file system claim' button to become enabled "
+            "(aria-disabled cleared)"
         )
-        wait_for_element_to_be_clickable(
-            locator=self.fusion_access_storage_cluster["create_file_system_claim_btn"],
+        self.wait_for_element_attribute(
+            locator=create_btn,
+            attribute="aria-disabled",
+            attribute_value=None,
             timeout=600,
+            sleep=5,
         )
         logger.info("Step 1: Clicking 'Create file system claim' button")
 
         self.do_click(
-            locator=self.fusion_access_storage_cluster["create_file_system_claim_btn"],
+            locator=create_btn,
             timeout=30,
             enable_screenshot=True,
         )
