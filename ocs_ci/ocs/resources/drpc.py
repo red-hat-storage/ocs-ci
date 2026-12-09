@@ -58,9 +58,10 @@ class DRPC(OCP):
     def get_peer_ready_status(self):
         current_conditions = self.get()["status"]["conditions"]
         logger.info(f"Current conditions: {current_conditions}")
+        status = False
         for condition in current_conditions:
             if condition["type"] == "PeerReady":
-                status = bool(condition["status"])
+                status = condition["status"] == "True"
         return status
 
     def wait_for_peer_ready_status(self):
@@ -76,9 +77,10 @@ class DRPC(OCP):
         """
         logger.info("Getting Clusterdataprotected Status")
         current_conditions = self.get()["status"]["resourceConditions"]["conditions"]
+        status = False
         for condition in current_conditions:
             if condition["type"] == "ClusterDataProtected":
-                status = bool(condition["status"])
+                status = condition["status"] == "True"
         return status
 
     def wait_for_clusterdataprotected_status(self):
