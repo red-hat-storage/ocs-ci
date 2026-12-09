@@ -7,14 +7,18 @@ from dataclasses import dataclass
 import json
 import logging
 import re
+import shlex
 import tempfile
 import uuid
 import os
+
+import yaml
 
 from ocs_ci.framework import config
 from ocs_ci.ocs import defaults, constants
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.exceptions import (
+    CommandFailed,
     ExternalClusterCephfsMissing,
     ExternalClusterCephSSHAuthDetailsMissing,
     ExternalClusterCrushRuleCreationFailed,
@@ -40,7 +44,7 @@ from ocs_ci.utility.utils import (
     upload_file,
     encode,
     decode,
-    download_file,
+    download_with_retries,
     exec_cmd,
     wait_for_machineconfigpool_status,
     create_config_ini_file,
@@ -90,6 +94,17 @@ class TopologyReplica1Config:
     zones: list[ZoneConfig]
     pool_prefix: str = "rbd-zone"
     pg_num: int = 32
+
+    @property
+    def pool_names(self) -> list[str]:
+        return [
+            zone.pool_name or f"{self.pool_prefix}-{zone.zone_name}"
+            for zone in self.zones
+        ]
+
+    @property
+    def zone_names(self) -> list[str]:
+        return [zone.zone_name for zone in self.zones]
 
 
 class ExternalCluster(object):
@@ -378,6 +393,52 @@ class ExternalCluster(object):
                 "cephadm_root_ca_cert fetch returned empty output"
             )
         return pem if pem.endswith("\n") else f"{pem}\n"
+
+    def fetch_rgw_server_certificate(self, rgw_endpoint):
+        """
+        Fetch the actual certificate presented by the RGW server for Ceph < 19.0.
+
+        For Reef (18.x), cephadm doesn't have certmgr, so we extract the cert
+        directly from the RGW server endpoint using openssl s_client.
+
+        Args:
+            rgw_endpoint (str): RGW endpoint (e.g., "10.1.112.76:443")
+
+        Returns:
+            str: PEM-encoded certificate
+
+        Raises:
+            ExternalClusterExporterRunFailed: If certificate fetch fails or endpoint format is invalid
+
+        """
+        # Validate RGW endpoint format to prevent command injection
+        # Expected format: host:port or [ipv6]:port
+        endpoint_pattern = r"^\[?[A-Za-z0-9:._-]+\]?:\d{1,5}$"
+        if not re.fullmatch(endpoint_pattern, rgw_endpoint):
+            raise ExternalClusterExporterRunFailed(
+                f"Invalid RGW endpoint format: {rgw_endpoint}. "
+                f"Expected format: 'host:port' or '[ipv6]:port'"
+            )
+
+        # Use openssl s_client to fetch the server certificate
+        # Use shlex.quote() to safely escape the endpoint parameter
+        cmd = (
+            f"echo | openssl s_client -connect {shlex.quote(rgw_endpoint)} -showcerts 2>/dev/null | "
+            f"openssl x509 -outform PEM"
+        )
+
+        ret, out, err = self.rhcs_conn.exec_cmd(cmd)
+        if ret != 0 or not out or "BEGIN CERTIFICATE" not in out:
+            raise ExternalClusterExporterRunFailed(
+                f"Failed to fetch RGW server certificate from {rgw_endpoint}: {err}"
+            )
+
+        pem = out.strip()
+        if not pem.endswith("\n"):
+            pem = f"{pem}\n"
+
+        logger.info(f"Fetched RGW server certificate from {rgw_endpoint} (Ceph < 19.0)")
+        return pem
 
     def get_rgw_endpoint_api_port(self):
         """
@@ -811,6 +872,57 @@ class ExternalCluster(object):
 
         return created_rules
 
+    def create_rbd_pool(
+        self,
+        pool_name: str,
+        pg_num: int,
+        pool_size: int,
+        crush_rule: str | None = None,
+        min_size: int | None = None,
+    ) -> None:
+        """
+        Create a single replicated RBD pool on the external Ceph cluster.
+
+        Args:
+            pool_name (str): Name of the pool to create.
+            pg_num (int): Placement groups for the pool.
+            pool_size (int): Replication factor.
+            crush_rule (str): Optional CRUSH rule name for the pool.
+            min_size (int): Optional minimum replication size.
+
+        Raises:
+            ExternalClusterPoolCreationFailed: If any step fails.
+
+        """
+        rule_part = f" {crush_rule}" if crush_rule else ""
+        self.exec_external_ceph_cmd(
+            cmd=f"ceph osd pool create {pool_name} {pg_num} {pg_num} replicated{rule_part}",
+            error_msg=f"Failed to create pool {pool_name}",
+            exception_class=ExternalClusterPoolCreationFailed,
+        )
+
+        force_flag = " --yes-i-really-mean-it" if pool_size == 1 else ""
+        self.exec_external_ceph_cmd(
+            cmd=f"ceph osd pool set {pool_name} size {pool_size}{force_flag}",
+            error_msg=f"Failed to set size {pool_size} for pool {pool_name}",
+            exception_class=ExternalClusterPoolCreationFailed,
+        )
+
+        if min_size is not None:
+            self.exec_external_ceph_cmd(
+                cmd=f"ceph osd pool set {pool_name} min_size {min_size}",
+                error_msg=f"Failed to set min_size {min_size} for pool {pool_name}",
+                exception_class=ExternalClusterPoolCreationFailed,
+            )
+
+        self.exec_external_ceph_cmd(
+            cmd=f"ceph osd pool application enable {pool_name} rbd",
+            error_msg=f"Failed to enable rbd for pool {pool_name}",
+            exception_class=ExternalClusterPoolCreationFailed,
+        )
+
+        logger.info(f"Created RBD pool: {pool_name} (size={pool_size})")
+
     def create_replica_one_pools(
         self, topology_config: TopologyReplica1Config
     ) -> list[str]:
@@ -846,10 +958,7 @@ class ExternalCluster(object):
         logger.debug(f"Existing pools: {existing_pools}")
 
         created_pools = []
-        for zone in topology_config.zones:
-            pool_name = (
-                zone.pool_name or f"{topology_config.pool_prefix}-{zone.zone_name}"
-            )
+        for zone, pool_name in zip(topology_config.zones, topology_config.pool_names):
             rule_name = f"{zone.zone_name}-rule"
             pg_num = topology_config.pg_num
 
@@ -859,53 +968,26 @@ class ExternalCluster(object):
                 created_pools.append(pool_name)
                 continue
 
-            logger.info(f"Creating replica-1 pool: {pool_name} with rule: {rule_name}")
-
-            # Create pool with CRUSH rule (pg_num appears twice for pg_num and pgp_num)
-            self.exec_external_ceph_cmd(
-                cmd=f"ceph osd pool create {pool_name} {pg_num} {pg_num} replicated {rule_name}",
-                error_msg=f"Failed to create pool {pool_name}",
-                exception_class=ExternalClusterPoolCreationFailed,
+            self.create_rbd_pool(
+                pool_name,
+                pg_num=pg_num,
+                pool_size=1,
+                crush_rule=rule_name,
+                min_size=1,
             )
-
-            # Set pool size to 1
-            self.exec_external_ceph_cmd(
-                cmd=f"ceph osd pool set {pool_name} size 1 --yes-i-really-mean-it",
-                error_msg=f"Failed to set size 1 for pool {pool_name}",
-                exception_class=ExternalClusterPoolCreationFailed,
-            )
-
-            # Set pool min_size to 1
-            self.exec_external_ceph_cmd(
-                cmd=f"ceph osd pool set {pool_name} min_size 1",
-                error_msg=f"Failed to set min_size 1 for pool {pool_name}",
-                exception_class=ExternalClusterPoolCreationFailed,
-            )
-
-            # Enable RBD application
-            self.exec_external_ceph_cmd(
-                cmd=f"ceph osd pool application enable {pool_name} rbd",
-                error_msg=f"Failed to enable rbd for pool {pool_name}",
-                exception_class=ExternalClusterPoolCreationFailed,
-            )
-
-            logger.info(f"Created replica-1 pool: {pool_name}")
             created_pools.append(pool_name)
 
         return created_pools
 
     def verify_replica_one_setup(
         self, expected_pools: list[str], expected_rules: list[str]
-    ) -> bool:
+    ) -> None:
         """
         Verify that replica-1 pools and CRUSH rules are properly configured.
 
         Args:
             expected_pools (list[str]): List of expected pool names.
             expected_rules (list[str]): List of expected CRUSH rule names.
-
-        Returns:
-            bool: True if all pools and rules exist with correct configuration.
 
         Raises:
             ExternalClusterReplica1ConfigurationFailed: If verification fails.
@@ -944,7 +1026,64 @@ class ExternalCluster(object):
         logger.info(f"All expected pools have size 1: {expected_pools}")
 
         logger.info("Replica-1 setup verification passed")
-        return True
+
+    def discover_zones_from_crush_tree(self) -> list[ZoneConfig]:
+        """
+        Auto-detect zones from the external cluster's CRUSH tree.
+
+        Queries 'ceph osd tree' and extracts host-type buckets.
+        Each host becomes a zone (zone-a, zone-b, ...).
+
+        Returns:
+            list[ZoneConfig]: Zone configurations derived from CRUSH hosts.
+
+        Raises:
+            CommandFailed: If 'ceph osd tree' command fails.
+
+        """
+        _, out, _ = self.exec_external_ceph_cmd(
+            cmd="ceph osd tree --format json",
+            error_msg="Failed to get OSD tree from external cluster",
+            exception_class=CommandFailed,
+        )
+        osd_tree = json.loads(out)
+        hosts = [node["name"] for node in osd_tree["nodes"] if node["type"] == "host"]
+
+        zones = [
+            ZoneConfig(zone_name=f"zone-{chr(ord('a') + i)}", host_name=host)
+            for i, host in enumerate(hosts)
+        ]
+        logger.info(f"Auto-detected {len(zones)} zones from CRUSH tree: {zones}")
+        return zones
+
+    def build_topology_replica1_config(self) -> TopologyReplica1Config:
+        """
+        Build topology configuration from EXTERNAL_MODE config or CRUSH tree.
+
+        Reads replica1_zones from config.EXTERNAL_MODE if available.
+        Falls back to auto-detecting zones from the cluster's CRUSH tree.
+
+        Returns:
+            TopologyReplica1Config: Configuration for replica-1 setup.
+
+        """
+        zones_config = config.EXTERNAL_MODE.get("replica1_zones", [])
+        if zones_config:
+            logger.info(f"Using replica1_zones from config: {zones_config}")
+            zones = [
+                ZoneConfig(
+                    zone_name=z["zone_name"],
+                    host_name=z["host_name"],
+                    pool_name=z.get("pool_name", ""),
+                )
+                for z in zones_config
+            ]
+        else:
+            logger.info("replica1_zones not configured, auto-detecting from CRUSH tree")
+            zones = self.discover_zones_from_crush_tree()
+
+        logger.info(f"Built topology config with {len(zones)} zones")
+        return TopologyReplica1Config(zones=zones)
 
     def setup_topology_replica_one(
         self, topology_config: TopologyReplica1Config
@@ -1103,32 +1242,139 @@ class ExternalCluster(object):
                 created_pools.append(pool_name)
                 continue
 
-            logger.info(
-                f"Creating topology pool: {pool_name} (size={pool_size}, pg_num={pg_num})"
-            )
-
-            self.exec_external_ceph_cmd(
-                cmd=f"ceph osd pool create {pool_name} {pg_num} {pg_num} replicated",
-                error_msg=f"Failed to create pool {pool_name}",
-                exception_class=ExternalClusterPoolCreationFailed,
-            )
-
-            self.exec_external_ceph_cmd(
-                cmd=f"ceph osd pool set {pool_name} size {pool_size}",
-                error_msg=f"Failed to set size {pool_size} for pool {pool_name}",
-                exception_class=ExternalClusterPoolCreationFailed,
-            )
-
-            self.exec_external_ceph_cmd(
-                cmd=f"ceph osd pool application enable {pool_name} rbd",
-                error_msg=f"Failed to enable rbd for pool {pool_name}",
-                exception_class=ExternalClusterPoolCreationFailed,
-            )
-
-            logger.info(f"Created topology pool: {pool_name}")
+            self.create_rbd_pool(pool_name, pg_num=pg_num, pool_size=pool_size)
             created_pools.append(pool_name)
 
         return created_pools
+
+    def run_topology_exporter_script(
+        self, topology_config: TopologyReplica1Config, additional_params: str = ""
+    ) -> list[dict]:
+        """
+        Run exporter script with topology flags for replica-1 pools.
+
+        Builds topology-specific parameters from the configuration:
+        - --topology-pools (comma-separated pool names)
+        - --topology-failure-domain-label (from constants.ZONE_LABEL)
+        - --topology-failure-domain-values (comma-separated zone names)
+        - --rbd-data-pool-name (first pool in list)
+        - --format json
+
+        Args:
+            topology_config (TopologyReplica1Config): Topology configuration with zones.
+            additional_params (str): Additional parameters to pass to the script.
+
+        Returns:
+            list[dict]: Parsed JSON output from the exporter script.
+
+        Raises:
+            ExternalClusterExporterRunFailed: If script execution fails.
+            ValueError: If topology_config.zones is empty.
+
+        """
+        if not topology_config.zones:
+            raise ValueError("topology_config.zones cannot be empty")
+
+        pool_names = topology_config.pool_names
+        zone_names = topology_config.zone_names
+
+        # Build topology params
+        topology_params = (
+            f"--rbd-data-pool-name {pool_names[0]} "
+            f"--topology-pools {','.join(pool_names)} "
+            f"--topology-failure-domain-label {constants.ZONE_LABEL} "
+            f"--topology-failure-domain-values {','.join(zone_names)} "
+            f"--format json"
+        )
+
+        if additional_params:
+            topology_params = f"{topology_params} {additional_params}"
+
+        logger.info(f"Running topology exporter with params: {topology_params}")
+
+        # Run the exporter script using existing infrastructure
+        out = self.run_exporter_script(params=topology_params)
+
+        # Parse JSON output
+        try:
+            resources = json.loads(out)
+            logger.info(f"Parsed {len(resources)} resources from exporter output")
+            return resources
+        except json.JSONDecodeError as e:
+            logger.error(f"Failed to parse exporter JSON output: {e}")
+            logger.debug(f"Raw output: {out}")
+            raise ExternalClusterExporterRunFailed(
+                f"Failed to parse topology exporter output as JSON: {e}"
+            ) from e
+
+    def apply_topology_export_resources(
+        self, resources: list[dict], namespace: str | None = None
+    ) -> dict[str, list[str]]:
+        """
+        Apply exported topology resources (secrets, configmaps) to the cluster.
+
+        Args:
+            resources (list[dict]): List of resource dicts from exporter script.
+                Each dict has 'name', 'kind', and 'data' keys.
+            namespace (str): Namespace to create resources in.
+                Defaults to cluster_namespace from config.
+
+        Returns:
+            dict[str, list[str]]: Dictionary with keys 'secrets' and 'configmaps',
+                each containing list of created resource names.
+
+        Raises:
+            CommandFailed: If resource creation fails.
+
+        """
+        namespace = namespace or config.ENV_DATA["cluster_namespace"]
+        created = {"secrets": [], "configmaps": []}
+
+        for resource in resources:
+            name = resource.get("name")
+            kind = resource.get("kind")
+            data = resource.get("data", {})
+
+            if kind == "Secret":
+                resource_data = {
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": {"name": name, "namespace": namespace},
+                    "type": "Opaque",
+                    "stringData": data,
+                }
+            elif kind == "ConfigMap":
+                resource_data = {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": name, "namespace": namespace},
+                    "data": data,
+                }
+
+            else:
+                logger.debug(f"Skipping resource kind '{kind}': {name}")
+                continue
+
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".yaml", delete=False
+            ) as f:
+                yaml.dump(resource_data, f)
+                tmp_path = f.name
+
+            try:
+                ocp_resource = OCP(kind=kind, namespace=namespace)
+                ocp_resource.apply(yaml_file=tmp_path)
+                key = "secrets" if kind == "Secret" else "configmaps"
+                created[key].append(name)
+                logger.info(f"Created {kind}: {name}")
+            finally:
+                os.remove(tmp_path)
+
+        logger.info(
+            f"Applied topology resources - Secrets: {created['secrets']}, "
+            f"ConfigMaps: {created['configmaps']}"
+        )
+        return created
 
 
 def save_external_cluster_secret():
@@ -1415,7 +1661,8 @@ def try_embed_rgw_ca_pem_in_mcg_cli_resources(service_ca_data, sts_dict):
 def get_and_apply_rgw_cert_ca(apply=True):
     """
     Obtain the RGW TLS CA: for external Ceph **19.0+**, fetch ``cephadm_root_ca_cert``
-    from the ``_admin`` node via SSH; otherwise download from ``rgw_cert_ca`` URL.
+    from the ``_admin`` node via SSH; for Ceph **18.x (Reef)**, fetch the certificate
+    directly from the RGW server; otherwise download from ``rgw_cert_ca`` URL.
 
     Args:
         apply (bool): if True, the certificate is applied as trusted CA by the OCP cluster
@@ -1432,7 +1679,12 @@ def get_and_apply_rgw_cert_ca(apply=True):
     ).name
     config.EXTERNAL_MODE.pop("embedded_external_rgw_ca_pem", None)
 
-    if external_rgw_ca_should_use_cephadm_fetch():
+    ceph_version = _external_ceph_semantic_version_or_none()
+
+    # Ceph 19.0+ (Squid): Use cephadm certmgr
+    if ceph_version and ceph_version >= version.get_semantic_version(
+        "19.0", only_major_minor=True
+    ):
         try:
             host, user, password, ssh_key = get_external_cluster_client("_admin")
             pem = ExternalCluster(
@@ -1448,15 +1700,66 @@ def get_and_apply_rgw_cert_ca(apply=True):
             logger.warning(
                 "cephadm CA fetch failed (%s); falling back to rgw_cert_ca URL", exc
             )
-            download_file(
+            downloaded = download_with_retries(
                 config.EXTERNAL_MODE["rgw_cert_ca"],
                 rgw_cert_ca_path,
             )
+            if not downloaded:
+                raise CommandFailed(
+                    f"Failed to download RGW CA cert from "
+                    f"{config.EXTERNAL_MODE['rgw_cert_ca']}"
+                )
+
+    # Ceph 18.x (Reef): Fetch directly from RGW server
+    elif ceph_version and ceph_version >= version.get_semantic_version(
+        "18.0", only_major_minor=True
+    ):
+        try:
+            rgw_endpoint = get_rgw_endpoint()
+            ext = get_external_cluster_instance()
+            rgw_port = ext.get_rgw_endpoint_api_port()
+            rgw_full_endpoint = f"{rgw_endpoint}:{rgw_port}"
+
+            pem = ext.fetch_rgw_server_certificate(rgw_full_endpoint)
+            with open(rgw_cert_ca_path, "w", encoding="utf-8") as pem_fd:
+                pem_fd.write(pem)
+            config.EXTERNAL_MODE["embedded_external_rgw_ca_pem"] = pem
+            logger.info(
+                f"Using server certificate from RGW endpoint {rgw_full_endpoint} (Ceph 18.x)"
+            )
+        except Exception as exc:
+            logger.warning(
+                "RGW server certificate fetch failed (%s); falling back to rgw_cert_ca URL",
+                exc,
+            )
+            downloaded = download_with_retries(
+                config.EXTERNAL_MODE["rgw_cert_ca"],
+                rgw_cert_ca_path,
+            )
+            if not downloaded:
+                raise CommandFailed(
+                    f"Failed to download RGW CA cert from "
+                    f"{config.EXTERNAL_MODE['rgw_cert_ca']}"
+                )
+
+    # Older versions or version detection failed: Use rgw_cert_ca URL
     else:
-        download_file(
+        if ceph_version is None:
+            logger.warning(
+                "Could not determine Ceph version, falling back to rgw_cert_ca URL"
+            )
+        else:
+            logger.info(f"Ceph version {ceph_version} < 18.0, using rgw_cert_ca URL")
+        downloaded = download_with_retries(
             config.EXTERNAL_MODE["rgw_cert_ca"],
             rgw_cert_ca_path,
         )
+        if not downloaded:
+            raise CommandFailed(
+                f"Failed to download RGW CA cert from "
+                f"{config.EXTERNAL_MODE['rgw_cert_ca']}"
+            )
+
     # configure the CA cert to be trusted by the OCP cluster
     if apply:
         ssl_certs.configure_trusted_ca_bundle(ca_cert_path=rgw_cert_ca_path)
@@ -1486,9 +1789,10 @@ def get_rgw_endpoint():
             if config.EXTERNAL_MODE.get("use_fqdn_rgw_endpoint"):
                 logger.info("using FQDN as rgw endpoint")
                 rgw_endpoint = each["hostname"]
-            elif config.EXTERNAL_MODE.get("use_ipv6_rgw_endpoint"):
+            elif config.DEPLOYMENT.get("ipv6"):
                 logger.info("using IPv6 as rgw endpoint")
-                rgw_endpoint = each["ipv6_address"]
+                # This is a workaround for DFBUGS-5859 till 4.22 rgw must use hostname in ipv6
+                rgw_endpoint = each["hostname"]
             else:
                 logger.info("using IPv4 as rgw endpoint")
                 rgw_endpoint = each["ip_address"]

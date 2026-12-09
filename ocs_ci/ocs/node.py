@@ -40,6 +40,7 @@ from ocs_ci.utility.utils import (
     convert_device_size,
     get_az_count,
     mask_secrets,
+    should_probe_cluster,
 )
 from ocs_ci.ocs import machine
 from ocs_ci.ocs.resources import pod
@@ -328,7 +329,7 @@ def get_all_nodes():
 
 
 def wait_for_nodes_status(
-    node_names=None, status=constants.NODE_READY, timeout=180, sleep=3
+    node_names=None, status=constants.NODE_READY, timeout=600, sleep=3
 ):
     """
     Wait until all nodes are in the given status
@@ -445,9 +446,17 @@ def drain_nodes(node_names, timeout=1800, disable_eviction=False):
                 timeout=timeout,
             )
     except TimeoutExpired:
-        ct_pod = pod.get_ceph_tools_pod()
-        ceph_status = ct_pod.exec_cmd_on_pod("ceph status", out_yaml_format=False)
-        log.error(f"Drain command failed to complete. Ceph status: {ceph_status}")
+        try:
+            ct_pod = pod.get_ceph_tools_pod(skip_creating_pod=True)
+            ceph_status = ct_pod.exec_cmd_on_pod("ceph status", out_yaml_format=False)
+            log.error(f"Drain command failed to complete. Ceph status: {ceph_status}")
+        except (
+            exceptions.CephToolBoxNotFoundException,
+            exceptions.NoRunningCephToolBoxException,
+            CommandFailed,
+            TimeoutExpired,
+        ):
+            log.warning("Cannot collect Ceph status after drain timeout", exc_info=True)
         # TODO: Add re-balance status once pull/1679 is merged
         raise
 
@@ -1545,6 +1554,13 @@ def get_worker_nodes(skip_master_nodes=None):
 
     """
     from ocs_ci.ocs.cluster import is_hci_provider_cluster
+
+    # Fresh OCP deploy: kubeconfig not present yet — no workers to query
+    if not should_probe_cluster():
+        log.info(
+            "Skipping get_worker_nodes: kubeconfig not available during fresh OCP deploy"
+        )
+        return []
 
     label = "node-role.kubernetes.io/worker"
     ocp_node_obj = ocp.OCP(kind=constants.NODE)
@@ -3282,6 +3298,11 @@ def gracefully_reboot_nodes(disable_eviction=False):
         nodes.restart_nodes([node], wait=False)
         log.info(f"Waiting for {waiting_time} seconds")
         time.sleep(waiting_time)
+        wait_for_nodes_status(
+            node_names=[node_name],
+            status=constants.NODE_READY_SCHEDULING_DISABLED,
+            timeout=1800,
+        )
         schedule_nodes([node_name])
         wait_for_nodes_status(
             node_names=[node_name], status=constants.NODE_READY, timeout=1800
@@ -3678,11 +3699,11 @@ def get_worker_node_allocatable():
     This function queries the OpenShift (okd) cluster's API using 'oc' command to retrieve the
     available CPU and memory resources for each worker node. The results are then parsed
     and returned as a dictionary with node names as keys, and nested dictionaries containing
-    CPU (in millicores) and Memory (in GB) values.
+    CPU (in fractional cores) and Memory (in GB) values.
 
     Returns:
         dict: A dictionary where keys are worker node names and values are another
-            dictionary containing 'cpu' (int, in millicores) and 'mem' (float, in GB).
+            dictionary containing 'cpu' (float, in fractional cores) and 'mem' (float, in GB).
     """
     cmd = [
         "oc",
@@ -3700,9 +3721,9 @@ def get_worker_node_allocatable():
         name = node["metadata"]["name"]
         cpu_str = node["status"]["allocatable"]["cpu"]
         if cpu_str.endswith("m"):  # e.g. "500m"
-            cpu = int(int(cpu_str[:-1]) / 1000)
+            cpu = int(cpu_str[:-1]) / 1000
         else:
-            cpu = int(cpu_str)
+            cpu = float(cpu_str)
         mem_raw = node["status"]["allocatable"]["memory"]  # e.g. "31948256Ki"
         mem_gib = int(mem_raw.replace("Ki", "")) / (1024**2)
         alloc[name] = {"cpu": cpu, "mem": mem_gib}
@@ -3858,6 +3879,13 @@ def check_cluster_resources(ram_gb=65, cpu_cores=6):
     Returns:
         bool: True if resources are sufficient, False otherwise.
     """
+    # Fresh OCP deploy: kubeconfig not present yet — don't block on capacity
+    if not should_probe_cluster():
+        log.info(
+            "Skipping cluster resource check: kubeconfig not available during "
+            "fresh OCP deploy"
+        )
+        return True
     try:
         free_ram, free_cpu, breakdown = get_cluster_resource_capacity()
 
@@ -3898,3 +3926,51 @@ def check_cluster_resources(ram_gb=65, cpu_cores=6):
             f"Resource capacity check failed due to environment or parsing error: {e}"
         )
         return True
+
+
+def get_host_uid_for_pod(node_name, pod_name):
+    """
+    Get the host-level UID for the container process of a pod.
+
+    Uses ``crictl`` on the node (via ``oc debug``) to find the
+    container PID, then reads ``/proc/<pid>/status`` to extract the
+    real UID as seen by the host kernel.  Useful for verifying user
+    namespace UID remapping (``hostUsers: false``).
+
+    Args:
+        node_name (str): Node where the pod runs
+        pod_name (str): Kubernetes pod name
+
+    Returns:
+        int: Host-level real UID of the container process
+    """
+    oc_cmd = OCP()
+    pod_id_cmd = f"crictl pods --name ^{pod_name}$ --state ready -q | head -1"
+    pod_id = oc_cmd.exec_oc_debug_cmd(node=node_name, cmd_list=[pod_id_cmd]).strip()
+    assert pod_id, f"crictl found no ready pod matching {pod_name} on {node_name}"
+    log.info(f"crictl pod ID for {pod_name}: {pod_id}")
+
+    container_id_cmd = f"crictl ps --pod {pod_id} --state running -q | head -1"
+    container_id = oc_cmd.exec_oc_debug_cmd(
+        node=node_name, cmd_list=[container_id_cmd]
+    ).strip()
+    assert container_id, f"No running container found in pod {pod_id} on {node_name}"
+    log.info(f"Container ID: {container_id}")
+
+    inspect_cmd = f"crictl inspect {container_id}"
+    inspect_output = oc_cmd.exec_oc_debug_cmd(node=node_name, cmd_list=[inspect_cmd])
+    pid_match = re.search(r'"pid"\s*:\s*(\d+)', inspect_output)
+    assert pid_match, (
+        f"Could not find container PID in crictl inspect "
+        f"output for pod {pod_name} on node {node_name}"
+    )
+    pid = pid_match.group(1)
+    log.info(f"Container PID for {pod_name} on {node_name}: {pid}")
+
+    status_cmd = f"cat /proc/{pid}/status"
+    status_output = oc_cmd.exec_oc_debug_cmd(node=node_name, cmd_list=[status_cmd])
+    uid_match = re.search(r"Uid:\s+(\d+)", status_output)
+    assert uid_match, f"Could not parse Uid from /proc/{pid}/status on node {node_name}"
+    host_uid = int(uid_match.group(1))
+    log.info(f"Host UID for {pod_name} on {node_name}: {host_uid}")
+    return host_uid

@@ -22,14 +22,17 @@ from ocs_ci.utility.utils import TimeoutSampler
 logger = logging.getLogger(__name__)
 
 
-def _restart_csi_addons_controller(namespace: str) -> None:
+def restart_csi_addons_controller(namespace: str = "") -> None:
     """
     Restart the CSI Addons controller manager and wait for it to be Ready.
 
     Args:
         namespace (str): The namespace where the controller runs.
+            Defaults to the cluster namespace from config.
 
     """
+    if not namespace:
+        namespace = config.ENV_DATA.get("cluster_namespace", "openshift-storage")
     logger.info("Restarting CSI Addons controller manager pods...")
     pod.restart_pods_having_label(
         label=constants.CSI_ADDONS_CONTROLLER_MANAGER_LABEL,
@@ -50,10 +53,12 @@ def _restart_csi_addons_controller(namespace: str) -> None:
             break
 
 
-def update_csi_addons_config(key: str, value: str) -> None:
+def update_csi_addons_config(key: str, value: str, *, restart: bool = True) -> None:
     """
-    Create or update a key in the 'csi-addons-config' ConfigMap and restart
-    the CSI Addons controller manager so the change is picked up.
+    Create or update a key in the 'csi-addons-config' ConfigMap.
+
+    Optionally restarts the CSI Addons controller manager so the change
+    is picked up immediately.
 
     Handles both cases: ConfigMap exists / does not exist.
     Uses JSON merge patch to preserve existing keys.
@@ -61,6 +66,8 @@ def update_csi_addons_config(key: str, value: str) -> None:
     Args:
         key (str): The ConfigMap data key to set (e.g. 'cronjob-stagger-window').
         value (str): The value to assign to the key.
+        restart (bool): Whether to restart the controller after updating.
+            Defaults to True.
 
     Raises:
         CommandFailed: If the ConfigMap patch or create operation fails.
@@ -110,7 +117,10 @@ def update_csi_addons_config(key: str, value: str) -> None:
                 pass
 
     logger.info("ConfigMap '%s' updated: %s=%s", configmap_name, key, value)
-    _restart_csi_addons_controller(namespace)
+    if restart:
+        restart_csi_addons_controller(namespace)
+    else:
+        logger.info("Skipping controller restart (restart=False)")
 
 
 def remove_csi_addons_config_key(key: str) -> None:
@@ -163,7 +173,7 @@ def remove_csi_addons_config_key(key: str) -> None:
     )
 
     logger.info("Key '%s' removed from ConfigMap '%s'", key, configmap_name)
-    _restart_csi_addons_controller(namespace)
+    restart_csi_addons_controller(namespace)
 
 
 def get_csi_addons_config_value(key: str, default: str = "") -> str:
@@ -221,3 +231,46 @@ def get_csi_addons_config_value(key: str, default: str = "") -> str:
             default,
         )
         return default
+
+
+def get_csi_addon_pod_on_node(node_name, driver):
+    """
+    Find the csi-addons sidecar pod running on a specific node.
+
+    Args:
+        node_name (str): Name of the worker node.
+        driver (str): CSI driver type — 'cephfs' or 'rbd'.
+
+    Returns:
+        str: Pod name of the csi-addons sidecar on that node.
+
+    Raises:
+        AssertionError: If no matching pod is found.
+        ValueError: If `driver` is not "cephfs" or "rbd".
+    """
+    _DRIVER_LABELS = {
+        "cephfs": constants.CSI_CEPHFS_ADDON_NODEPLUGIN_LABEL_420,
+        "rbd": constants.CSI_RBD_ADDON_NODEPLUGIN_LABEL_420,
+    }
+    try:
+        label = _DRIVER_LABELS[driver]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported CSI driver: {driver!r}") from exc
+
+    namespace = config.ENV_DATA.get("cluster_namespace", "openshift-storage")
+    pod_ocp = OCP(kind="pod", namespace=namespace)
+    pods = pod_ocp.get(
+        selector=label,
+        field_selector=f"spec.nodeName={node_name},status.phase=Running",
+    )["items"]
+    pods = [p for p in pods if not p.get("metadata", {}).get("deletionTimestamp")]
+    logger.assertion(f"csi-addons pod with label {label} exists on node {node_name}")
+    assert pods, f"No csi-addons pod with label {label} found on node {node_name}"
+    pod_name = pods[0]["metadata"]["name"]
+    logger.info(
+        "Found csi-addons pod '%s' on node '%s' (driver=%s)",
+        pod_name,
+        node_name,
+        driver,
+    )
+    return pod_name

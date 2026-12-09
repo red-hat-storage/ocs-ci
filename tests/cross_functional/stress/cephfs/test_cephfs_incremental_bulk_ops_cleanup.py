@@ -3,7 +3,11 @@ import time
 
 from concurrent.futures import ThreadPoolExecutor
 
-from ocs_ci.framework.pytest_customization.marks import magenta_squad, stress
+from ocs_ci.framework.pytest_customization.marks import (
+    magenta_squad,
+    polarion_id,
+    stress,
+)
 from ocs_ci.framework.testlib import E2ETest
 from ocs_ci.helpers.cephfs_stress_helpers import (
     run_stress_cleanup,
@@ -24,7 +28,10 @@ class TestCephfsStressCleanUp(E2ETest):
     Test Cephfs incremental bulk operations cleanup
     """
 
-    def test_cephfs_stress_cleanup(self, project_factory, teardown_factory):
+    @polarion_id("OCS-8414")
+    def test_cephfs_stress_cleanup(
+        self, project_factory, teardown_factory, storageclass_factory
+    ):
         """
         Stress the cluster by performing bulk Cephfs data operations - Data creation, deletion and File operations
         in incremental stages and perform a stress clean up at the end by executing a parallelized deletion.
@@ -53,7 +60,9 @@ class TestCephfsStressCleanUp(E2ETest):
         project_factory(project_name=proj_name)
         stress_mgr = CephFSStressTestManager(namespace=proj_name)
 
-        pvc_obj, _ = stress_mgr.setup_stress_test_environment(pvc_size="500Gi")
+        pvc_obj, _ = stress_mgr.setup_stress_test_environment(
+            pvc_size="500Gi", storageclass_factory=storageclass_factory
+        )
 
         pods_list = []
         pod_count = int(parallelism)
@@ -69,16 +78,19 @@ class TestCephfsStressCleanUp(E2ETest):
 
         teardown_factory(pods_list)
         try:
-            stress_mgr.start_background_checks(
-                interval_minutes=CHECKS_RUNNER_INTERVAL_MINUTES
-            )
-
             cephfs_stress_job_obj = stress_mgr.create_cephfs_stress_job(
                 pvc_name=pvc_obj.name,
                 multiplication_factors=m_factor,
                 parallelism=parallelism,
                 completions=completions,
                 base_file_count=100,
+            )
+
+            # Start the watchdog only after resource creation so that
+            # fs_monitoring_enabled already reflects the ENABLE_FS_MONITORING
+            # value resolved from the job template.
+            stress_mgr.start_background_checks(
+                interval_minutes=CHECKS_RUNNER_INTERVAL_MINUTES
             )
             logger.info(
                 f"The CephFS-stress Job {cephfs_stress_job_obj.name} has been submitted"

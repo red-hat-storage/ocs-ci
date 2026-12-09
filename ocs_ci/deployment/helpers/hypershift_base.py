@@ -29,6 +29,8 @@ from ocs_ci.utility.utils import (
     TimeoutSampler,
     get_latest_release_version,
     get_random_letters,
+    get_registry_svc,
+    prepare_bin_dir,
 )
 from ocs_ci.utility.decorators import switch_to_orig_index_at_last
 from ocs_ci.ocs.utils import get_namespce_name_by_pattern
@@ -60,12 +62,111 @@ def get_hosted_cluster_names():
     """
 
     logger.info("Getting HyperShift hosted cluster names")
-    hosted_clusters_obj = OCP(
-        kind=constants.HOSTED_CLUSTERS, namespace=constants.CLUSTERS_NAMESPACE
-    ).get()
+    hosted_clusters_obj = OCP(kind=constants.HOSTED_CLUSTERS).get(all_namespaces=True)
     return [
         cluster.get("metadata").get("name") for cluster in hosted_clusters_obj["items"]
     ]
+
+
+def get_hosted_cluster_namespace(cluster_name=None):
+    """
+    Resolve the namespace that contains the HostedCluster CR. Default value is constants.CLUSTERS_NAMESPACE
+
+    Args:
+        cluster_name (str): Name of the hosted cluster.
+
+    Returns:
+        str: Namespace on the management cluster that owns the HostedCluster CR.
+    """
+    cluster_name = cluster_name or config.ENV_DATA.get("cluster_name")
+
+    # Get the hostedcluster namespace if available in config
+    hc_namespace = config.ENV_DATA.get("hostedcluster_namespace")
+    with config.RunWithProviderConfigContextIfAvailable():
+        # Explicit per-cluster config override
+        hc_namespace = (
+            config.ENV_DATA.get("clusters", {})
+            .get(cluster_name, {})
+            .get("hostedcluster_namespace", hc_namespace)
+        )
+        if hc_namespace:
+            logger.debug(
+                f"Using configured hostedcluster_namespace '{hc_namespace}' for '{cluster_name}'"
+            )
+            return hc_namespace
+
+        # Dynamic discovery — find from the list of HostedClusters across all namespaces
+        # If not available, return the default value constants.CLUSTERS_NAMESPACE because there are usages to identify
+        # if a cluster is hostedcluster or not.
+        try:
+            all_hc = OCP(kind=constants.HOSTED_CLUSTERS).get(all_namespaces=True)
+            for item in all_hc.get("items", []):
+                if item.get("metadata", {}).get("name") == cluster_name:
+                    hc_namespace = item["metadata"]["namespace"]
+                    logger.debug(
+                        f"Discovered hostedcluster_namespace '{hc_namespace}' for '{cluster_name}'"
+                    )
+                    break
+        except CommandFailed as exc:
+            logger.warning(
+                f"Could not list HostedClusters to resolve namespace for '{cluster_name}': {exc}. "
+                f"Use the default value {constants.CLUSTERS_NAMESPACE}"
+            )
+
+    return hc_namespace or constants.CLUSTERS_NAMESPACE
+
+
+def get_hcp_agent_namespace(cluster_name=None):
+    """
+    Get the agent namespace for an agent-based hosted cluster by querying
+    the HostedCluster CR and extracting spec.platform.agent.agentNamespace.
+
+    Args:
+        cluster_name (str): Name of the hosted cluster. If None, uses current cluster.
+
+    Returns:
+        str: The agent namespace where Agent resources are located, or None if not found.
+
+    Raises:
+        CommandFailed: If unable to query the HostedCluster resource
+    """
+    cluster_name = cluster_name or config.ENV_DATA.get("cluster_name")
+    hc_namespace = get_hosted_cluster_namespace(cluster_name)
+
+    with config.RunWithProviderConfigContextIfAvailable():
+        try:
+            hc_ocp = OCP(
+                kind=constants.HOSTED_CLUSTERS,
+                namespace=hc_namespace,
+                resource_name=cluster_name,
+            )
+            hc_data = hc_ocp.get()
+
+            # Extract the agent namespace from spec.platform.agent.agentNamespace
+            agent_namespace = (
+                hc_data.get("spec", {})
+                .get("platform", {})
+                .get("agent", {})
+                .get("agentNamespace")
+            )
+
+            if agent_namespace:
+                logger.info(
+                    f"Found agent namespace '{agent_namespace}' for hosted cluster '{cluster_name}'"
+                )
+            else:
+                logger.warning(
+                    f"No agent namespace found in HostedCluster '{cluster_name}' "
+                    f"spec.platform.agent.agentNamespace. This may not be an agent-based cluster."
+                )
+
+            return agent_namespace
+
+        except CommandFailed as exc:
+            logger.error(
+                f"Failed to get agent namespace for hosted cluster '{cluster_name}': {exc}"
+            )
+            raise
 
 
 @catch_exceptions((CommandFailed, TimeoutExpiredError))
@@ -248,7 +349,8 @@ def is_hosted_cluster(cluster_name=None):
     except ClusterNotFoundException:
         return False
     ocp_obj = OCP(
-        kind=constants.HOSTED_CLUSTERS, namespace=constants.CLUSTERS_NAMESPACE
+        kind=constants.HOSTED_CLUSTERS,
+        namespace=get_hosted_cluster_namespace(cluster_name),
     )
     return ocp_obj.is_exist(resource_name=cluster_name)
 
@@ -271,7 +373,7 @@ def get_hosted_cluster_type(cluster_name=None):
     config.switch_to_provider()
     ocp_hosted_cluster_obj = OCP(
         kind=constants.HOSTED_CLUSTERS,
-        namespace=constants.CLUSTERS_NAMESPACE,
+        namespace=get_hosted_cluster_namespace(cluster_name),
         resource_name=cluster_name,
     )
     return ocp_hosted_cluster_obj.get()["spec"]["platform"]["type"].lower()
@@ -292,7 +394,7 @@ def get_current_nodepool_size(name):
 
     logger.info(f"Getting existing nodepool of HyperShift hosted cluster {name}")
     with config.RunWithProviderConfigContextIfAvailable():
-        nodepools = OCP(kind="nodepools", namespace=constants.CLUSTERS_NAMESPACE).get()
+        nodepools = OCP(kind="nodepools").get(all_namespaces=True)
     total = sum(
         item.get("status", {}).get("replicas", 0)
         for item in nodepools.get("items", [])
@@ -315,7 +417,7 @@ def get_desired_nodepool_size(name: str):
 
     logger.info(f"Getting desired nodepool of HyperShift hosted cluster {name}")
     with config.RunWithProviderConfigContextIfAvailable():
-        nodepools = OCP(kind="nodepools", namespace=constants.CLUSTERS_NAMESPACE).get()
+        nodepools = OCP(kind="nodepools").get(all_namespaces=True)
     total = sum(
         item.get("spec", {}).get("replicas", 0)
         for item in nodepools.get("items", [])
@@ -383,7 +485,7 @@ def get_hosted_cluster_kubeconfig_name(name: str):
     with config.RunWithProviderConfigContextIfAvailable():
         data = OCP(
             kind=constants.HOSTED_CLUSTERS,
-            namespace=constants.CLUSTERS_NAMESPACE,
+            namespace=get_hosted_cluster_namespace(name),
             resource_name=name,
         ).get()
     return data.get("status", {}).get("kubeconfig", {}).get("name", "")
@@ -453,12 +555,12 @@ def resolve_ocp_image(ocp_version: str) -> str:
         with config.RunWithProviderConfigContextIfAvailable():
             provider_version = get_ocp_version()
         if "nightly" in provider_version:
-            index_image = f"{constants.REGISTRY_SVC}:{provider_version}"
+            index_image = f"{get_registry_svc(provider_version)}:{provider_version}"
         else:
             index_image = f"{constants.QUAY_REGISTRY_SVC}:{provider_version}-x86_64"
     else:
         if "nightly" in ocp_version:
-            index_image = f"{constants.REGISTRY_SVC}:{ocp_version}"
+            index_image = f"{get_registry_svc(ocp_version)}:{ocp_version}"
         else:
             index_image = f"{constants.QUAY_REGISTRY_SVC}:{ocp_version}-x86_64"
     return index_image
@@ -505,6 +607,27 @@ class HyperShiftBase:
 
         return os.path.isfile(self.hypershift_binary_path)
 
+    def ensure_hcp_binaries(self, download_hcp_binary=False):
+        """
+        Ensure hcp and hypershift binaries are available.
+
+        Downloads them if explicitly requested or if they are missing (self-heal
+        for partial dependency setups that failed before completing the download).
+
+        Args:
+            download_hcp_binary (bool): If True, always download/update the binaries.
+
+        """
+        if download_hcp_binary:
+            self.update_hcp_binary()
+        elif not (self.hcp_binary_exists() and self.hypershift_binary_exists()):
+            logger.warning(
+                "HCP/hypershift binary not found but download_hcp_binary=False. "
+                "This may happen when a previous cluster's dependency setup failed "
+                "before completing the download. Downloading now."
+            )
+            self.update_hcp_binary()
+
     def install_hcp_and_hypershift_from_git(self, install_latest=False):
         """
         Install hcp binary from git
@@ -530,21 +653,33 @@ class HyperShiftBase:
                 logger.error("Falling back to configured hcp_version.")
                 return self.install_hcp_and_hypershift_from_git(install_latest=False)
         else:
-            hcp_version = config.ENV_DATA.get("hcp_version")
+            raw_version = config.ENV_DATA.get("hcp_version")
+            match = re.match(r"^(\d+\.\d+)", str(raw_version))
+            hcp_version = match.group(1) if match else str(raw_version)
+            if hcp_version != str(raw_version):
+                logger.warning(
+                    f"Configured hcp_version '{raw_version}' contains extra qualifiers; "
+                    f"normalized to '{hcp_version}' for git branch name."
+                )
             logger.info(
-                f"Using configured hcp_version: {hcp_version} (branch release-{hcp_version})."
+                f"Using configured hcp_version: {raw_version} (branch release-{hcp_version})."
             )
+
+        hcp_branch_version = hcp_version.split("-")[0] if hcp_version else hcp_version
 
         logger.info("Downloading hcp binary from git")
 
         temp_dir = tempfile.mkdtemp()
 
         exec_cmd(
-            f"git clone --single-branch --branch release-{hcp_version} "
+            f"git clone --single-branch --branch release-{hcp_branch_version} "
             f"--depth 1 {constants.HCP_REPOSITORY} {temp_dir}"
         )
 
         exec_cmd(f"cd {temp_dir} && make hypershift product-cli", shell=True)
+
+        # Ensure bin directory exists before moving binaries
+        prepare_bin_dir(self.bin_dir)
 
         shutil.move(
             os.path.join(temp_dir, "bin", "hypershift"), self.hypershift_binary_path
@@ -606,6 +741,8 @@ class HyperShiftBase:
         # I was unable to wait until the file is downloaded in subprocess and decided not to invest in
         # finding the solution and adjust exec_cmd. This 20 sec is a workaround.
         time.sleep(20)
+        # Ensure bin directory exists before copying binaries
+        prepare_bin_dir(self.bin_dir)
         exec_cmd(f"podman cp hcp:/bin/hcp {self.bin_dir}")
         # check hcp binary is downloaded
         if os.path.isfile(self.hcp_binary_path):
@@ -752,7 +889,9 @@ class HyperShiftBase:
             if not ocp_version:
                 provider_version = get_ocp_version()
                 if "nightly" in provider_version:
-                    index_image = f"{constants.REGISTRY_SVC}:{provider_version}"
+                    index_image = (
+                        f"{get_registry_svc(provider_version)}:{provider_version}"
+                    )
                 else:
                     index_image = (
                         f"{constants.QUAY_REGISTRY_SVC}:{provider_version}-x86_64"
@@ -951,21 +1090,26 @@ class HyperShiftBase:
 
         return name
 
-    def verify_hosted_ocp_cluster_from_provider(self, name):
+    def verify_hosted_ocp_cluster_from_provider(
+        self,
+        name,
+        timeout_pods_wait_min=30,
+        timeout_hosted_cluster_completed_min=20,
+        timeout_worker_nodes_ready_min=30,
+    ):
         """
         Verify HyperShift hosted cluster from provider
 
         Args:
             name (str): hosted OCP cluster name
+            timeout_pods_wait_min (int): timeout in minutes for pods to be ready (default: 30)
+            timeout_hosted_cluster_completed_min (int): timeout in minutes for hosted cluster completion (default: 20)
+            timeout_worker_nodes_ready_min (int): timeout in minutes for worker nodes to be ready (default: 30)
 
         Returns:
             bool: True if hosted OCP cluster is verified, False otherwise
 
         """
-
-        timeout_pods_wait_min = 30
-        timeout_hosted_cluster_completed_min = 20
-        timeout_worker_nodes_ready_min = 30
 
         namespace = f"clusters-{name}"
         logger.info(
@@ -1166,7 +1310,7 @@ class HyperShiftBase:
             with config.RunWithProviderConfigContextIfAvailable():
                 data = OCP(
                     kind=constants.HOSTED_CLUSTERS,
-                    namespace=constants.CLUSTERS_NAMESPACE,
+                    namespace=get_hosted_cluster_namespace(name),
                     resource_name=name,
                 ).get()
             history = data.get("status", {}).get("version", {}).get("history", [])
@@ -1241,7 +1385,7 @@ class HyperShiftBase:
                     return True
                 ocp_hc = OCP(
                     kind=constants.HOSTED_CLUSTERS,
-                    namespace=constants.CLUSTERS_NAMESPACE,
+                    namespace=get_hosted_cluster_namespace(name),
                 )
                 hosted = ocp_hc.get(name)
                 existing = hosted.get("spec", {}).get("imageContentSources") or []
@@ -1644,7 +1788,8 @@ def get_hosted_cluster_condition_status(cluster_name, condition_type="Available"
 
     try:
         ocp_hc = OCP(
-            kind=constants.HOSTED_CLUSTERS, namespace=constants.CLUSTERS_NAMESPACE
+            kind=constants.HOSTED_CLUSTERS,
+            namespace=get_hosted_cluster_namespace(cluster_name),
         )
         jsonpath = f'{{.status.conditions[?(@.type=="{condition_type}")].status}}'
 

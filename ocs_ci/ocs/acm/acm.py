@@ -13,7 +13,10 @@ from selenium.common.exceptions import (
 
 from ocs_ci.deployment.helpers.hypershift_base import is_hosted_cluster
 from ocs_ci.helpers.dr_helpers import get_cluster_set_name
-from ocs_ci.helpers.helpers import create_unique_resource_name, create_resource
+from ocs_ci.helpers.helpers import (
+    apply_resource,
+    create_unique_resource_name,
+)
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.acm.acm_constants import (
     ACM_NAMESPACE,
@@ -36,6 +39,7 @@ from ocs_ci.ocs.utils import (
     get_recovery_cluster_config,
     get_non_acm_and_non_recovery_cluster_config,
 )
+from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import (
     TimeoutSampler,
     get_running_acm_version,
@@ -219,7 +223,47 @@ class AcmAddClusters(AcmPageNavigator):
         self.do_click(self.page_nav["cluster-sets"])
         self.page_has_loaded(retries=15, sleep_time=5)
         log.info("Click on Create cluster set")
+        # In PF6 ACM (OCP 4.22+) the button uses aria-disabled (not the HTML
+        # disabled attribute) when the page is still loading or the user lacks
+        # permissions. This is commonly observed when ACM is under high load
+        # and the cluster sets data has not yet been fetched — the button
+        # starts aria-disabled and becomes enabled once the API response
+        # arrives. Selenium's element_to_be_clickable does NOT detect
+        # aria-disabled, so clicking it silently does nothing and the modal
+        # never opens. Wait up to 4 min for the button to become enabled;
+        # raise a clear error only if it never becomes enabled (likely a real
+        # permissions issue rather than a transient loading delay).
+        log.info("Waiting for 'Create cluster set' button to become enabled")
+        create_btn_wait = 240
+        create_btn_interval = 5
+        elapsed = 0
+        while elapsed < create_btn_wait:
+            create_btn_elements = self.get_elements(self.page_nav["create-cluster-set"])
+            if create_btn_elements:
+                aria_disabled = create_btn_elements[0].get_attribute("aria-disabled")
+                if not aria_disabled or aria_disabled.lower() != "true":
+                    log.info("'Create cluster set' button is enabled")
+                    break
+                log.warning(
+                    f"'Create cluster set' button still aria-disabled, "
+                    f"retrying in {create_btn_interval}s "
+                    f"({elapsed}/{create_btn_wait}s elapsed)"
+                )
+            time.sleep(create_btn_interval)
+            elapsed += create_btn_interval
+        else:
+            raise PermissionError(
+                "The 'Create cluster set' button remained aria-disabled=true "
+                f"after {create_btn_wait}s. The logged-in user likely lacks "
+                "permission to create cluster sets. Ensure the user has the "
+                "'open-cluster-management:cluster-manager-admin' ClusterRole."
+            )
         self.do_click(self.page_nav["create-cluster-set"])
+        # Allow the "Create cluster set" modal to fully render before interacting
+        # with the name input — without this the modal may still be animating when
+        # do_send_keys runs, causing page_has_loaded() to be triggered and the
+        # modal to be dismissed before the element is found.
+        time.sleep(3)
         global cluster_set_name
         cluster_set_name = config.ENV_DATA.get(
             "cluster_set"
@@ -228,26 +272,120 @@ class AcmAddClusters(AcmPageNavigator):
         self.do_send_keys(self.page_nav["cluster-set-name"], text=cluster_set_name)
         log.info("Click on Create")
         self.do_click(self.page_nav["click-create"], enable_screenshot=True)
-        time.sleep(1)
+        # In PF6 the submit button transitions through pf-m-in-progress (spinner,
+        # disabled) while the cluster set API call is in flight. The modal stays
+        # open and only shows "Manage resource assignments" once the creation
+        # completes. Wait up to 300 s for the in-progress state to clear before
+        # clicking the next button, instead of a fixed sleep that races the API.
+        # On a loaded cluster the creation API can take well over 60 s.
+        log.info(
+            "Waiting for cluster set creation to complete "
+            "(submit button to leave pf-m-in-progress state, timeout=300s)"
+        )
+        try:
+            WebDriverWait(self.driver, 300).until_not(
+                ec.presence_of_element_located(
+                    (
+                        By.XPATH,
+                        "//button[contains(@class,'pf-m-in-progress')]"
+                        "[.//*[normalize-space()='Creating'] or "
+                        "normalize-space()='Creating']",
+                    )
+                )
+            )
+            log.info("Cluster set creation completed")
+        except Exception:
+            log.warning(
+                "Timed out waiting for in-progress state to clear; "
+                "proceeding to click 'Manage resource assignments'"
+            )
         log.info("Click on Manage resource assignments")
         self.do_click(
             self.page_nav["click-manage-resource-assignments"], enable_screenshot=True
         )
-        log.info(f"Search and select cluster '{cluster_name_a}'")
-        self.do_send_keys(self.page_nav["search-cluster"], text=cluster_name_a)
-        self.do_click(self.page_nav["select-first-checkbox"], enable_screenshot=True)
-        log.info(f"Clear search by clicking on cross mark for cluster {cluster_name_a}")
-        self.do_click(self.page_nav["clear-search"])
-        log.info(f"Search and select cluster '{cluster_name_b}'")
-        self.do_send_keys(self.page_nav["search-cluster"], text=cluster_name_b)
-        self.do_click(self.page_nav["select-first-checkbox"], enable_screenshot=True)
-        log.info(f"Clear search by clicking on cross mark for cluster {cluster_name_b}")
-        self.do_click(self.page_nav["clear-search"])
+        # The manage-resources page renders skeleton loaders while it fetches the
+        # cluster list from the ACM API.  On a loaded cluster this can take several
+        # minutes.  Wait up to 240 s for:
+        #   1. All pf-v6-c-skeleton elements to disappear (data loaded), AND
+        #   2. The search input to become visible (table rendered).
+        # Without this wait the search input does not yet exist in the DOM and
+        # do_send_keys fails immediately.
+        log.info(
+            "Waiting for manage-resources page to finish loading "
+            "(skeleton loaders to clear, timeout=240s)"
+        )
+        try:
+            WebDriverWait(self.driver, 240).until_not(
+                ec.presence_of_element_located((By.CSS_SELECTOR, ".pf-v6-c-skeleton"))
+            )
+            log.info("Skeleton loaders cleared, waiting for search input to appear")
+            WebDriverWait(self.driver, 60).until(
+                ec.visibility_of_element_located(
+                    (By.XPATH, self.page_nav["search-cluster"][0])
+                )
+            )
+            log.info("manage-resources page fully loaded")
+        except Exception:
+            log.warning(
+                "Timed out waiting for manage-resources page to load; "
+                "proceeding anyway"
+            )
+        for cluster_name in (cluster_name_a, cluster_name_b):
+            log.info(f"Search and select cluster '{cluster_name}'")
+            self.do_send_keys(self.page_nav["search-cluster"], text=cluster_name)
+            # The search is a substring match — typing "f39l052" also shows
+            # "f39l052-hcp-2", "f39l052-c1-h1", etc.  Wait for the exact-name
+            # row checkbox to appear (confirms the table has re-rendered after
+            # the keystroke), then click only that row's checkbox.
+            exact_checkbox_xpath = (
+                "//tr[.//td[@data-label='Name' and "
+                f"normalize-space()='{cluster_name}']]//input[@type='checkbox'] | "
+                "//tr[.//td[@data-label='Name']"
+                f"//*[normalize-space()='{cluster_name}']]//input[@type='checkbox']"
+            )
+            log.info(f"Waiting for exact-match row for '{cluster_name}' to appear")
+            try:
+                checkbox_el = WebDriverWait(self.driver, 60).until(
+                    ec.visibility_of_element_located((By.XPATH, exact_checkbox_xpath))
+                )
+                log.info(
+                    f"Found exact-match row for '{cluster_name}', clicking checkbox"
+                )
+                self.driver.execute_script(
+                    "arguments[0].scrollIntoView({block:'center'});", checkbox_el
+                )
+                checkbox_el.click()
+            except Exception:
+                log.warning(
+                    f"Exact-match row for '{cluster_name}' not found within 60s; "
+                    "falling back to first visible checkbox"
+                )
+                self.do_click(
+                    self.page_nav["select-first-checkbox"], enable_screenshot=True
+                )
+            log.info(f"Clear search after selecting cluster '{cluster_name}'")
+            self.do_click(self.page_nav["clear-search"])
         log.info("Click on 'Review'")
         self.do_click(self.page_nav["review-btn"], enable_screenshot=True)
         log.info("Click on 'Save' to confirm the changes")
         self.do_click(self.page_nav["confirm-btn"], enable_screenshot=True)
-        time.sleep(3)
+        # After clicking Save the browser navigates from /manage-resources to
+        # the cluster-set detail page (/overview).  Wait up to 240 s for that
+        # navigation to complete before looking for the Submariner add-ons tab.
+        log.info(
+            "Waiting for navigation away from manage-resources page "
+            "(to cluster-set detail, timeout=240s)"
+        )
+        try:
+            WebDriverWait(self.driver, 240).until(
+                lambda d: "manage-resources" not in d.current_url
+            )
+            log.info(f"Navigated to: {self.driver.current_url}")
+        except Exception:
+            log.warning(
+                "Timed out waiting for manage-resources navigation; "
+                "proceeding anyway"
+            )
         log.info("Click on 'Submariner add-ons' tab")
         self.do_click(self.page_nav["submariner-tab"])
         log.info("Click on 'Install Submariner add-ons' button")
@@ -285,6 +423,10 @@ class AcmAddClusters(AcmPageNavigator):
             config.ENV_DATA["platform"] == constants.IBMCLOUD_PLATFORM
             and config.ENV_DATA["deployment_type"] == "managed"
         )
+        is_disconnected = False
+        if config.DEPLOYMENT.get("disconnected"):
+            is_disconnected = True
+            log.info("Submariner is in disconnected mode")
         azure_ipi_clusters_indices = [
             cluster_index
             for cluster_index in [primary_index, secondary_index]
@@ -301,9 +443,10 @@ class AcmAddClusters(AcmPageNavigator):
         for cluster_nr in range(1, 3):
             if azure_ipi_clusters_indices:
                 try:
-                    azure_page = self.get_element_text(
-                        self.page_nav["submariner_addon_azure_page"]
-                    )
+                    locator_azure = self.page_nav["submariner_addon_azure_page"]
+                    azure_page = self.driver.find_element(
+                        by=locator_azure[1], value=locator_azure[0]
+                    ).text
                     found_azure_page = True
                     azure_index = [
                         cluster_index
@@ -320,6 +463,9 @@ class AcmAddClusters(AcmPageNavigator):
                     f"Click on 'Enable NAT-T' to uncheck it for cluster [{cluster_nr}]"
                 )
                 self.do_click(self.page_nav["nat-t-checkbox"])
+            if is_disconnected:
+                log.info(f"Click on 'Diconnected Clsuter for cluster [{cluster_nr}]")
+                self.do_click(self.page_nav["disconnected-checkbox"])
             if increase_gateway:
                 log.info(
                     f"Increase the gateway count by {increase_gateway_number} clicking"
@@ -341,6 +487,49 @@ class AcmAddClusters(AcmPageNavigator):
         self.take_screenshot()
         log.info("Click on 'Install'")
         self.do_click(self.page_nav["install-btn"])
+
+        # Workaround: patch SubmarinerConfig with the correct subscriptionConfig
+        # channel for released installs. Remove once fixed in next ACM z-stream.
+        submariner_channel = (
+            config.ENV_DATA.get("submariner_channel")
+            or config.ENV_DATA.get("submariner_version", "").rpartition(".")[0]
+        )
+        if submariner_channel and not submariner_image:
+            subscription_config = {
+                "channel": f"stable-{submariner_channel}",
+                "source": "redhat-operators",
+                "sourceNamespace": "openshift-marketplace",
+                "installPlanApproval": "automatic",
+            }
+            patch_param = json.dumps(
+                [
+                    {
+                        "op": "add",
+                        "path": "/spec/subscriptionConfig",
+                        "value": subscription_config,
+                    }
+                ]
+            )
+
+            for cluster_name in (cluster_name_a, cluster_name_b):
+                submariner_config = OCP(
+                    kind=constants.SUBMARINERCONFIG,
+                    namespace=cluster_name,
+                    resource_name="submariner",
+                )
+                log.info(
+                    f"Waiting for SubmarinerConfig/submariner in namespace {cluster_name}"
+                )
+                assert submariner_config.check_resource_existence(
+                    should_exist=True,
+                    timeout=300,
+                    resource_name="submariner",
+                ), f"SubmarinerConfig/submariner not found in namespace {cluster_name} "
+                log.info(
+                    f"Patching SubmarinerConfig/submariner subscriptionConfig to "
+                    f"{subscription_config} for cluster {cluster_name}"
+                )
+                submariner_config.patch(params=patch_param, format_type="json")
 
         # Add loadBalancerEnable: true and hostedCluster: true in the submarinerconfig for kubevirt hcp clusters
         if dr_cluster_relations:
@@ -524,19 +713,28 @@ class AcmAddClusters(AcmPageNavigator):
             submariner_config_yaml["metadata"]["namespace"] = cluster.ENV_DATA[
                 "cluster_name"
             ]
+            submariner_channel = (
+                config.ENV_DATA.get("submariner_channel")
+                or config.ENV_DATA.get("submariner_version", "").rpartition(".")[0]
+            )
             if submariner_image:
-                submariner_channel = (
-                    config.ENV_DATA.get("submariner_channel")
-                    if config.ENV_DATA.get("submariner_channel")
-                    else config.ENV_DATA.get("submariner_version").rpartition(".")[0]
-                )
-
-                channel_name = "stable-" + submariner_channel
                 subscription_config = {
                     "source": "submariner-catalogsource",
                     "sourceNamespace": "openshift-marketplace",
-                    "channel": channel_name,
+                    "channel": f"stable-{submariner_channel}",
                     "startingCSV": None,
+                    "installPlanApproval": "automatic",
+                }
+                submariner_config_yaml["spec"][
+                    "subscriptionConfig"
+                ] = subscription_config
+            elif submariner_channel:
+                # Workaround: ACM defaults to an older channel
+                # Remove once fixed in next ACM z-stream.
+                subscription_config = {
+                    "source": "redhat-operators",
+                    "sourceNamespace": "openshift-marketplace",
+                    "channel": f"stable-{submariner_channel}",
                     "installPlanApproval": "automatic",
                 }
                 submariner_config_yaml["spec"][
@@ -546,7 +744,8 @@ class AcmAddClusters(AcmPageNavigator):
             all_documents.append(submariner_addon_yaml)
             all_documents.append(submariner_config_yaml)
         if not globalnet:
-            submariner_broker_yaml["spec"]["globalnetEnabled"] = "false"
+            submariner_broker_yaml["spec"]["globalnetEnabled"] = False
+            submariner_broker_yaml["spec"]["globalnetCIDRRange"] = ""
         submariner_broker_yaml["metadata"]["namespace"] = cluster_set_name + "-broker"
         all_documents.append(submariner_broker_yaml)
 
@@ -711,10 +910,13 @@ def login_to_acm():
     locator = ["click-local-cluster", "click-admin-dropdown"]
     expected_text = ["local-cluster", "Administrator"]
     for expected_text, locator in zip(expected_text, locator):
+        # use_fallback=False: a timeout here is the expected "not found"
+        # outcome for the alternative branch — suppress AI fallback noise.
         dropdown_found = page_nav.wait_until_expected_text_is_found(
             locator=page_nav.acm_page_nav[locator],
             expected_text=expected_text,
             timeout=15,
+            use_fallback=False,
         )
         if dropdown_found:
             log.info(
@@ -758,6 +960,7 @@ def login_to_acm():
     return driver
 
 
+@retry(AssertionError, 2, 10, 1)
 def verify_running_acm():
     """
     Detect ACM and its version on Cluster
@@ -827,35 +1030,312 @@ def get_clusters_env():
     return clusters_env
 
 
-def import_clusters_via_cli(clusters):
+def is_cluster_already_imported(cluster_name):
     """
-    Import clusters via cli
+    Check whether a ManagedCluster is already imported and available in ACM.
 
     Args:
-        clusters (list): list of tuples (cluster name, kubeconfig path)
+        cluster_name (str): Name of the managed cluster to check.
+
+    Returns:
+        bool: True if the ManagedCluster resource exists and its AVAILABLE
+              condition is True, False otherwise.
+    """
+    ocp_obj = OCP(kind=constants.ACM_MANAGEDCLUSTER)
+    try:
+        resource = ocp_obj.get(resource_name=cluster_name)
+    except CommandFailed as ex:
+        if "NotFound" in str(ex):
+            return False
+        raise
+    if not resource:
+        return False
+    for condition in resource.get("status", {}).get("conditions", []):
+        if condition.get("type") == "ManagedClusterConditionAvailable":
+            return condition.get("status") == "True"
+    return False
+
+
+def _cleanup_failed_cluster_import(cluster_name):
+    """
+    Clean up resources from a failed cluster import attempt before retrying.
+
+    Deletes the managed cluster resource and its namespace from the ACM hub,
+    then waits for the namespace to be fully removed so the retry starts clean.
+    Uses extended polling with backoff to handle stuck namespace deletions.
+
+    Args:
+        cluster_name (str): Name of the cluster whose import resources should be cleaned up
+
+    Raises:
+        TimeoutError: If namespace is not deleted after extended polling (1200s total)
+
+    """
+    config.switch_acm_ctx()
+    log.info(f"Cleaning up failed import resources for cluster '{cluster_name}'")
+    for kind in [constants.ACM_MANAGEDCLUSTER, "namespace"]:
+        try:
+            exec_cmd(
+                f"oc delete {kind} {cluster_name} --ignore-not-found --wait=false",
+                timeout=120,
+            )
+            log.info(f"Initiated deletion of {kind} '{cluster_name}'")
+        except CommandFailed as ex:
+            # --ignore-not-found means NotFound is success, so any failure here is real
+            log.error(
+                f"Failed to initiate deletion of {kind} '{cluster_name}': {ex}. "
+                f"Cannot proceed with cleanup."
+            )
+            raise
+
+    # Poll for namespace deletion with a total of 1200s (20 minutes)
+    # Only proceed with retry after confirmed deletion
+    log.info(f"Waiting for namespace '{cluster_name}' to be fully removed")
+    namespace_obj = OCP(kind="namespace")
+
+    try:
+        namespace_obj.wait_for_delete(
+            resource_name=cluster_name, timeout=1200, sleep=15
+        )
+        log.info(f"Namespace '{cluster_name}' fully removed")
+    except (CommandFailed, TimeoutError) as ex:
+        log.error(
+            f"Namespace '{cluster_name}' still not deleted after 1200s. "
+            f"It may be stuck with finalizers. Cannot proceed with retry."
+        )
+        raise TimeoutError(
+            f"Namespace '{cluster_name}' deletion timed out after 1200s"
+        ) from ex
+
+
+def _import_single_cluster_cli(cluster_name, kubeconfig, klusterletconfig_name=None):
+    """
+    Import a single cluster via CLI.
+
+    Args:
+        cluster_name (str): Name of the cluster to import
+        kubeconfig (str): Kubeconfig content for the cluster
+        klusterletconfig_name (str): Optional KlusterletConfig name for MCE import
+
+    Raises:
+        Exception: For any import failures
+
+    """
+    log.info("Importing clusters via CLI method")
+    log.info(f"**** clustername={cluster_name}")
+
+    # Check if project already exists before creating
+    project_ocp = OCP(kind="Project")
+    if project_ocp.check_resource_existence(
+        timeout=10, should_exist=True, resource_name=cluster_name
+    ):
+        log.info(f"Project '{cluster_name}' already exists, skipping creation")
+    else:
+        create_project(cluster_name)
+
+    log.info("Create and apply managed-cluster.yaml")
+    managed_cluster = templating.load_yaml(
+        "ocs_ci/templates/acm-deployment/managed-cluster.yaml"
+    )
+    managed_cluster["metadata"]["name"] = cluster_name
+
+    # Apply KlusterletConfig if provided (for MCE import)
+    if klusterletconfig_name:
+        managed_cluster["metadata"]["annotations"] = {
+            "agent.open-cluster-management.io/klusterlet-config": klusterletconfig_name
+        }
+        # Add 'leaseDurationSeconds' obtained from ACM documentation
+        managed_cluster["spec"]["leaseDurationSeconds"] = 60
+
+    managed_cluster_obj = OCS(**managed_cluster)
+    managed_cluster_obj.apply(**managed_cluster)
+
+    log.info("Create and Apply the auto-import-secret.yaml")
+    auto_import_secret = templating.load_yaml(
+        "ocs_ci/templates/acm-deployment/auto-import-secret.yaml"
+    )
+    auto_import_secret["metadata"]["namespace"] = cluster_name
+    auto_import_secret["stringData"]["kubeconfig"] = kubeconfig
+    auto_import_secret_obj = OCS(**auto_import_secret)
+    try:
+        auto_import_secret_obj.apply(**auto_import_secret)
+    except CommandFailed as ex:
+        if (
+            'Error is Error from server (NotFound): secrets "auto-import-secret" not found'
+            in str(ex)
+        ):
+            pass
+        else:
+            raise
+
+    log.info("Wait for managedcluster to reach Available state")
+    time.sleep(60)
+    ocp_obj = OCP(kind=constants.ACM_MANAGEDCLUSTER)
+
+    # Wait for cluster to reach AVAILABLE state (accepts JOINED too in case of fast transition)
+    for sample in TimeoutSampler(
+        timeout=2000,
+        sleep=15,
+        func=lambda: ocp_obj.get(resource_name=cluster_name),
+    ):
+        conditions = sample.get("status", {}).get("conditions", [])
+        available_condition = next(
+            (
+                c
+                for c in conditions
+                if c.get("type") == "ManagedClusterConditionAvailable"
+            ),
+            None,
+        )
+        joined_condition = next(
+            (c for c in conditions if c.get("type") == "ManagedClusterJoined"),
+            None,
+        )
+
+        joined = bool(joined_condition and joined_condition.get("status") == "True")
+        available = bool(
+            available_condition and available_condition.get("status") == "True"
+        )
+        if joined and available:
+            log.info(f"Cluster '{cluster_name}' is Joined and Available")
+            break
+
+    log.info("Creating klusterlet addon configuration")
+    klusterlet_config = templating.load_yaml(constants.ACM_HUB_KLUSTERLET_YAML)
+    klusterlet_config["metadata"]["name"] = cluster_name
+    klusterlet_config["metadata"]["namespace"] = cluster_name
+    klusterlet_config_obj = OCS(**klusterlet_config)
+    klusterlet_config_obj.apply(**klusterlet_config)
+
+    log.info("Waiting for addon pods to be in running state")
+    config.switch_to_cluster_by_name(cluster_name)
+
+    wait_for_pods_to_be_running(
+        namespace=constants.ACM_ADDONS_NAMESPACE,
+        timeout=300,
+        sleep=15,
+        skip_for_status=[constants.STATUS_COMPLETED],
+    )
+
+    config.switch_acm_ctx()
+    ocp_obj.wait_for_resource(
+        timeout=1200,
+        condition="true",
+        column="HUB ACCEPTED",
+        resource_name=cluster_name,
+    )
+    log.info(f"Cluster '{cluster_name}' imported successfully")
+
+
+def _import_single_cluster_with_cleanup(
+    cluster_name, kubeconfig, klusterletconfig_name=None
+):
+    """
+    Import a single cluster with cleanup after failures.
+
+    Uses @retry decorator with attempt tracking via closure. Cleanup happens after
+    failures EXCEPT on the last attempt, where we preserve the failed state for
+    debugging (ManagedCluster and namespace remain for inspection).
+
+    Args:
+        cluster_name (str): Name of the cluster to import
+        kubeconfig (str): Kubeconfig content for the cluster
+        klusterletconfig_name (str): Optional KlusterletConfig name for MCE import
+
+    Raises:
+        Exception: After all retry attempts are exhausted
+
+    """
+    # Track attempt number using closure variable
+    attempt_tracker = {"current": 0, "max_tries": 3}
+
+    @retry(Exception, tries=3, delay=30, backoff=1)
+    def _do_import():
+        # Increment counter at the START of each attempt
+        attempt_tracker["current"] += 1
+        log.info(
+            f"Import attempt {attempt_tracker['current']}/{attempt_tracker['max_tries']} "
+            f"for cluster '{cluster_name}'"
+        )
+
+        try:
+            _import_single_cluster_cli(cluster_name, kubeconfig, klusterletconfig_name)
+        except Exception as ex:
+            # Check if this is the last attempt
+            is_last_attempt = attempt_tracker["current"] >= attempt_tracker["max_tries"]
+
+            if not is_last_attempt:
+                # Cleanup before retry (not the last attempt)
+                log.warning(
+                    f"Import failed for cluster '{cluster_name}': {ex}. "
+                    f"Cleaning up before retry..."
+                )
+                _cleanup_failed_cluster_import(cluster_name)
+            else:
+                # Last attempt failed - preserve state for debugging
+                log.error(
+                    f"All {attempt_tracker['max_tries']} import attempts failed for "
+                    f"cluster '{cluster_name}': {ex}. "
+                    f"Preserving failed state for debugging (no cleanup)."
+                )
+            # Re-raise for @retry decorator
+            raise
+
+    # Execute the retry-decorated import
+    _do_import()
+
+
+def import_clusters_via_cli(clusters):
+    """
+    Import clusters via CLI with retry logic for transient failures.
+
+    Each cluster import is attempted up to 3 times using @retry decorator.
+    On failure, the managed cluster resource and namespace are cleaned up
+    before the next attempt so that the retry starts from a clean state.
+
+    Args:
+        clusters (list): list of tuples (cluster name, kubeconfig content)
 
     Raises:
         ResourceNotFoundError: If the managed cluster is MCE cluster and applicable KlusterletConfig is not found
+        Exception: If cluster import fails after all retries
+
     """
     for cluster in clusters:
-        log.info("Importing clusters via CLI method")
-        log.info(f"**** clustername={cluster[0]}")
-        log.info(f"**** kubeconfig={cluster[1]}")
-        create_project(cluster[0])
+        cluster_name, kubeconfig = cluster[0], cluster[1]
 
-        log.info("Create and apply managed-cluster.yaml")
-        managed_cluster = templating.load_yaml(
-            "ocs_ci/templates/acm-deployment/managed-cluster.yaml"
-        )
-        managed_cluster["metadata"]["name"] = cluster[0]
+        # Check if cluster is already imported
+        if is_cluster_already_imported(cluster_name):
+            log.info(
+                f"ManagedCluster '{cluster_name}' is already imported and available, skipping import"
+            )
+            continue
 
-        # TODO: This check is based on current requirements of RDR in provider mode. Change the condition and add
-        #  additional check to verify whether Multicluster Engine (MCE) is installed in the managedcluster
-        if config.ENV_DATA.get("configure_acm_to_import_mce"):
+        log.info(f"Attempting to import cluster '{cluster_name}'")
+
+        # Check if MCE is present on this specific cluster (per-cluster check from PR #16536)
+        mce_present = False
+        with config.RunWithConfigContext(
+            config.get_cluster_index_by_name(cluster_name)
+        ):
+            multicluster_engine = OCP(
+                kind=constants.MULTICLUSTER_ENGINE,
+                namespace=constants.MCE_NAMESPACE,
+            )
+            try:
+                mce_present = multicluster_engine.get().get("items", False)
+            except CommandFailed as exc:
+                if "the server doesn't have a resource type" in str(exc):
+                    mce_present = False
+                else:
+                    raise
+
+        # Determine klusterletconfig_name for this specific cluster
+        cluster_klusterletconfig_name = None
+        if config.ENV_DATA.get("configure_acm_to_import_mce") and mce_present:
             # Find the klusterletconfig to import MCE cluster
             klusterletconfig_obj = OCP(kind=constants.KLUSTERLET_CONFIG)
             klusterletconfigs = klusterletconfig_obj.get().get("items", [])
-            klusterletconfig_name = ""
             for klusterletconfig in klusterletconfigs:
                 if (
                     klusterletconfig.get("spec", {})
@@ -864,79 +1344,21 @@ def import_clusters_via_cli(clusters):
                     .get("postfix")
                     == "mce-import"
                 ):
-                    klusterletconfig_name = klusterletconfig.get("metadata").get("name")
+                    cluster_klusterletconfig_name = klusterletconfig.get(
+                        "metadata"
+                    ).get("name")
                     break
-            if klusterletconfig_name:
-                managed_cluster["metadata"]["annotations"] = {
-                    "agent.open-cluster-management.io/klusterlet-config": klusterletconfig_name
-                }
-            else:
+            if not cluster_klusterletconfig_name:
                 raise ResourceNotFoundError(
                     "No KlusterletConfig found to import MCE clusters"
                 )
-            # Add 'leaseDurationSeconds' obtained from ACM documentation
-            managed_cluster["spec"]["leaseDurationSeconds"] = 60
+            log.info(
+                f"Using KlusterletConfig '{cluster_klusterletconfig_name}' for MCE import of cluster '{cluster_name}'"
+            )
 
-        managed_cluster_obj = OCS(**managed_cluster)
-        managed_cluster_obj.apply(**managed_cluster)
-
-        log.info("Create and Apply the auto-import-secret.yaml")
-        auto_import_secret = templating.load_yaml(
-            "ocs_ci/templates/acm-deployment/auto-import-secret.yaml"
-        )
-        auto_import_secret["metadata"]["namespace"] = cluster[0]
-        auto_import_secret["stringData"]["kubeconfig"] = cluster[1]
-        auto_import_secret_obj = OCS(**auto_import_secret)
-        try:
-            auto_import_secret_obj.apply(**auto_import_secret)
-        except CommandFailed as ex:
-            if (
-                'Error is Error from server (NotFound): secrets "auto-import-secret" not found'
-                in str(ex)
-            ):
-                pass
-            else:
-                raise
-
-        log.info("Wait managedcluster move to Available state")
-        time.sleep(60)
-        ocp_obj = OCP(kind=constants.ACM_MANAGEDCLUSTER)
-        ocp_obj.wait_for_resource(
-            timeout=2000,
-            condition="True",
-            column="AVAILABLE",
-            resource_name=cluster[0],
-        )
-        ocp_obj.wait_for_resource(
-            timeout=1200,
-            condition="True",
-            column="JOINED",
-            resource_name=cluster[0],
-        )
-
-        log.info("Creating klusterlet addon configuration")
-        klusterlet_config = templating.load_yaml(constants.ACM_HUB_KLUSTERLET_YAML)
-        klusterlet_config["metadata"]["name"] = cluster[0]
-        klusterlet_config["metadata"]["namespace"] = cluster[0]
-        klusterlet_config_obj = OCS(**klusterlet_config)
-        klusterlet_config_obj.create()
-
-        log.info("Waiting for addon pods to be in running state")
-        config.switch_to_cluster_by_name(cluster[0])
-
-        wait_for_pods_to_be_running(
-            namespace=constants.ACM_ADDONS_NAMESPACE,
-            timeout=300,
-            sleep=15,
-            skip_for_status=[constants.STATUS_COMPLETED],
-        )
-
-        config.switch_acm_ctx()
-        ocp_obj.wait_for_resource(
-            timeout=1200,
-            condition="true",
-            column="HUB ACCEPTED",
-            resource_name=cluster[0],
+        # Import with retry and cleanup after failures
+        _import_single_cluster_with_cleanup(
+            cluster_name, kubeconfig, cluster_klusterletconfig_name
         )
 
 
@@ -947,12 +1369,62 @@ def import_clusters_with_acm():
     """
     # TODO: Import action should be dynamic per cluster count (Use config.nclusters loop)
     clusters_env = get_clusters_env()
-    primary_index = get_primary_cluster_config().MULTICLUSTER["multicluster_index"]
-    secondary_index = [
-        s.MULTICLUSTER["multicluster_index"]
-        for s in get_non_acm_cluster_config()
-        if s.MULTICLUSTER["multicluster_index"] != primary_index
-    ][0]
+    primary_cluster_config = get_primary_cluster_config()
+    primary_index = primary_cluster_config.MULTICLUSTER["multicluster_index"]
+
+    dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
+    if dr_cluster_relations:
+        # dr_cluster_relations is a list containing cluster pairs list with the index 0 pair as current pair under test
+        dr_cluster_names = dr_cluster_relations[0]
+        primary_name = config.get_cluster_name_by_index(primary_index)
+        secondary_index = config.get_cluster_index_by_name(
+            [
+                cluster_name
+                for cluster_name in dr_cluster_names
+                if cluster_name != primary_name
+            ][0]
+        )
+    else:
+        secondary_index = [
+            s.MULTICLUSTER["multicluster_index"]
+            for s in get_non_acm_cluster_config()
+            if s.MULTICLUSTER["multicluster_index"] != primary_index
+        ][0]
+
+    primary_is_hosted = is_hosted_cluster(
+        primary_cluster_config.ENV_DATA["cluster_name"]
+    )
+    secondary_is_hosted = is_hosted_cluster(
+        config.get_cluster_name_by_index(secondary_index)
+    )
+    secondary_cluster_config = config.clusters[secondary_index]
+
+    # Do not import hosted cluster directly, instead import the host which is the provider cluster.
+    # At this stage the ACM is supposed to be configured to import MCE cluster.
+    # This works if base cluster pair is not already an RDR pair and not imported.
+    # Also works for MDR pair as clients on same provider cluster
+    provider_index_of_primary = None
+    provider_index_of_secondary = None
+    if primary_cluster_config.ENV_DATA.get("cluster_type") in [
+        constants.EXT_CLIENT,
+        constants.HCI_CLIENT,
+    ]:
+        with config.RunWithConfigContext(primary_index):
+            provider_index_of_primary = config.get_provider_index()
+            if primary_is_hosted:
+                primary_index = provider_index_of_primary
+                provider_index_of_primary = None
+
+    if secondary_cluster_config.ENV_DATA.get("cluster_type") in [
+        constants.EXT_CLIENT,
+        constants.HCI_CLIENT,
+    ]:
+        with config.RunWithConfigContext(secondary_index):
+            provider_index_of_secondary = config.get_provider_index()
+            if secondary_is_hosted:
+                secondary_index = provider_index_of_secondary
+                provider_index_of_secondary = None
+
     log.info(clusters_env)
     kubeconfig_a = copy_kubeconfig(
         file=clusters_env.get(f"kubeconfig_location_c{primary_index}"), return_str=True
@@ -964,14 +1436,31 @@ def import_clusters_with_acm():
     cluster_name_a = clusters_env.get(f"cluster_name_{primary_index}")
     cluster_name_b = clusters_env.get(f"cluster_name_{secondary_index}")
     clusters = ((cluster_name_a, kubeconfig_a), (cluster_name_b, kubeconfig_b))
+
+    # Use set because both indices can be same or different
+    for provider_index in {provider_index_of_primary, provider_index_of_secondary}:
+        if provider_index is not None:
+            kubeconfig_of_cluster = copy_kubeconfig(
+                file=clusters_env.get(f"kubeconfig_location_c{provider_index}"),
+                return_str=True,
+            )
+            cluster_name = clusters_env.get(f"cluster_name_{provider_index}")
+            clusters = clusters + ((cluster_name, kubeconfig_of_cluster),)
+
     verify_running_acm()
     if config.DEPLOYMENT.get("ui_acm_import"):
         login_to_acm()
         acm_nav = AcmAddClusters()
-        acm_nav.import_cluster(
-            cluster_name=cluster_name_a,
-            kubeconfig_location=kubeconfig_a,
-        )
+        for cluster_name, kubeconfig in clusters:
+            if is_cluster_already_imported(cluster_name):
+                log.info(
+                    f"ManagedCluster '{cluster_name}' is already imported and available, skipping UI import"
+                )
+            else:
+                acm_nav.import_cluster(
+                    cluster_name=cluster_name,
+                    kubeconfig_location=kubeconfig,
+                )
     else:
         import_clusters_via_cli(clusters)
 
@@ -1008,12 +1497,25 @@ def discover_hosted_clusters():
         "name": "discoveryPrefix",
         "value": constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX,
     }
-    spec_data.append(discovery_prefix_data_to_add)
-    addondeploymentconfig.patch(
-        resource_name="hypershift-addon-deploy-config",
-        params=json.dumps({"spec": {"customizedVariables": spec_data}}),
-        format_type="merge",
-    )
+    existing_discovery_prefix_entries = [
+        entry for entry in spec_data if entry.get("name") == "discoveryPrefix"
+    ]
+    if (
+        len(existing_discovery_prefix_entries) == 1
+        and existing_discovery_prefix_entries[0].get("value")
+        == constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX
+    ):
+        log.info("discoveryPrefix is already set to the expected value, skipping patch")
+    else:
+        spec_data = [
+            entry for entry in spec_data if entry.get("name") != "discoveryPrefix"
+        ]
+        spec_data.append(discovery_prefix_data_to_add)
+        addondeploymentconfig.patch(
+            resource_name="hypershift-addon-deploy-config",
+            params=json.dumps({"spec": {"customizedVariables": spec_data}}),
+            format_type="merge",
+        )
 
     # Find the relevant managedcluster names
     managed_cluster_names = []
@@ -1074,10 +1576,10 @@ def automate_import_of_hosted_clusters():
     Enable automatic import of hosted clusters that are created on the imported multicluster engine clusters
 
     """
-    policy_mce_hcp_autoimport = create_resource(
+    policy_mce_hcp_autoimport = apply_resource(
         **templating.load_yaml(constants.POLICY_MCE_HCP_AUTOIMPORT_YAML)
     )
-    policy_mce_hcp_autoimport_placement = create_resource(
+    policy_mce_hcp_autoimport_placement = apply_resource(
         **templating.load_yaml(constants.POLICY_MCE_HCP_AUTOIMPORT_PLACEMENT_YAML)
     )
     placement_binding_data = templating.load_yaml(
@@ -1087,7 +1589,7 @@ def automate_import_of_hosted_clusters():
         "name"
     ] = policy_mce_hcp_autoimport_placement.name
     placement_binding_data["subjects"][0]["name"] = policy_mce_hcp_autoimport.name
-    create_resource(**placement_binding_data)
+    apply_resource(**placement_binding_data)
 
 
 def import_recovery_clusters_with_acm():

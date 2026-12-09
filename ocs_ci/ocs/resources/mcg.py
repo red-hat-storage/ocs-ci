@@ -672,6 +672,7 @@ class MCG:
         namespace_policy,
         replication_policy,
         vector_policy=None,
+        archive_policy=None,
     ):
         """
         Creates a new NooBaa bucket class using a template YAML
@@ -684,6 +685,8 @@ class MCG:
             replication_policy (dict): The replication policy dictionary
             vector_policy (dict): The vector policy for vector buckets with
                 resource and vectorDBType fields
+            archive_policy (str): Name of the archive NamespaceStore to use
+                as the deepArchiveResource in the archivePolicy spec
 
         Returns:
             OCS: The bucket class resource
@@ -740,6 +743,11 @@ class MCG:
             bc_data["spec"]["vectorPolicy"] = {
                 "resource": vector_policy["resource"],
                 "vectorDBType": vector_policy["vectorDBType"],
+            }
+
+        if archive_policy:
+            bc_data["spec"]["archivePolicy"] = {
+                "deepArchiveResource": archive_policy,
             }
 
         return create_resource(**bc_data)
@@ -1188,9 +1196,11 @@ class MCG:
         """
         from ocs_ci.ocs.resources.pod import wait_for_pods_by_label_count
 
+        ocs_version = version.get_semantic_ocs_version_from_config()
+        expected_count = 2 if ocs_version >= version.VERSION_4_23 else 1
         self.core_pod.delete(wait=True)
         wait_for_pods_by_label_count(
-            label=constants.NOOBAA_CORE_POD_LABEL, expected_count=1
+            label=constants.NOOBAA_CORE_POD_LABEL, expected_count=expected_count
         )
         self.core_pod = Pod(
             **get_pods_having_label(constants.NOOBAA_CORE_POD_LABEL, self.namespace)[0]

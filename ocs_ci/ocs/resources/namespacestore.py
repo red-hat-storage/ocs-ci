@@ -253,6 +253,13 @@ def cli_create_namespacestore(
             f"--secret-key {get_attr_chain(cld_mgr, 'rgw_client.secret_key')} "
             f"--target-bucket {uls_name}"
         ),
+        constants.SELF_REF_MCG_PLATFORM: lambda: (
+            f"s3-compatible {nss_name} "
+            f"--endpoint {get_attr_chain(cld_mgr, 'self_ref_mcg_client.s3_internal_endpoint')} "
+            f"--access-key {get_attr_chain(cld_mgr, 'self_ref_mcg_client.access_key')} "
+            f"--secret-key {get_attr_chain(cld_mgr, 'self_ref_mcg_client.secret_key')} "
+            f"--target-bucket {uls_name}"
+        ),
         constants.IBM_COS_PLATFORM: lambda: (
             f"s3-compatible {nss_name} "
             f"--endpoint {get_attr_chain(cld_mgr, 'ibmcos_client.endpoint')} "
@@ -306,11 +313,23 @@ def oc_create_namespacestore(
             pvc_size (int): Size in Gi of the PVC that will host the namespace filesystem
             sub_path (str): The path to a subdirectory inside the PVC FS which the NSS will use as the root directory
             fs_backend (str): The file system backend type - CEPH_FS | GPFS | NFSv4. Defaults to None.
+            For the archive platform (constants.ARCHIVE_PLATFORM) the tuple is instead
+            (amount, target_bucket, account_name): the number of namespacestores to
+            create, the existing MCG bucket to use as the archive target, and the MCG
+            account whose noobaa-account-<name> secret grants access to it.
 
     """
     nss_data = templating.load_yaml(constants.MCG_NAMESPACESTORE_YAML)
     nss_data["metadata"]["name"] = nss_name
     nss_data["metadata"]["namespace"] = config.ENV_DATA["cluster_namespace"]
+
+    if platform.lower() == constants.ARCHIVE_PLATFORM and (
+        not nss_tup or len(nss_tup) < 3 or not nss_tup[2]
+    ):
+        raise ValueError(
+            f"Archive namespacestore tuple must be "
+            f"(amount, target_bucket, account_name), got: {nss_tup}"
+        )
 
     NSS_MAPPING = {
         constants.AWS_PLATFORM: lambda: {
@@ -357,6 +376,20 @@ def oc_create_namespacestore(
                 },
             },
         },
+        constants.SELF_REF_MCG_PLATFORM: lambda: {
+            "type": "s3-compatible",
+            "s3Compatible": {
+                "targetBucket": uls_name,
+                "endpoint": get_attr_chain(
+                    cld_mgr, "self_ref_mcg_client.s3_internal_endpoint"
+                ),
+                "signatureVersion": "v4",
+                "secret": {
+                    "name": get_attr_chain(cld_mgr, "self_ref_mcg_client.secret.name"),
+                    "namespace": nss_data["metadata"]["namespace"],
+                },
+            },
+        },
         constants.NAMESPACE_FILESYSTEM: lambda: {
             "type": "nsfs",
             "nsfs": {
@@ -383,6 +416,19 @@ def oc_create_namespacestore(
                 "clientId": get_attr_chain(cld_mgr, "azure_sts_client.client_id"),
                 "secret": {
                     "name": get_attr_chain(cld_mgr, "azure_sts_client.secret.name"),
+                    "namespace": nss_data["metadata"]["namespace"],
+                },
+            },
+        },
+        constants.ARCHIVE_PLATFORM: lambda: {
+            "type": "s3-compatible",
+            "archive": True,
+            "s3Compatible": {
+                "targetBucket": uls_name,
+                "endpoint": mcg_obj.s3_internal_endpoint,
+                "signatureVersion": "v4",
+                "secret": {
+                    "name": f"noobaa-account-{nss_tup[2]}",
                     "namespace": nss_data["metadata"]["namespace"],
                 },
             },
@@ -484,7 +530,9 @@ def namespace_store_factory(
             for platform, nss_lst in nss_dict.items():
                 for nss_tup in nss_lst:
                     for _ in range(nss_tup[0] if isinstance(nss_tup[0], int) else 1):
-                        if platform.lower() == "nsfs":
+                        if platform.lower() == constants.ARCHIVE_PLATFORM:
+                            uls_name = nss_tup[1]
+                        elif platform.lower() == "nsfs":
                             # Use nss_tup[0] as PVC name only if it's a string
                             # If it's an int (amount) or None, generate a unique name
                             if isinstance(nss_tup[0], str) and nss_tup[0].strip():

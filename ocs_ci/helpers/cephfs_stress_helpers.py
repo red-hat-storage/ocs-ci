@@ -29,13 +29,15 @@ from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.resources import pod
 from ocs_ci.ocs.resources.job import get_job_pods
 from ocs_ci.helpers.helpers import (
-    validate_pod_oomkilled,
     get_mon_db_size_in_kb,
     create_pod,
+    create_project,
     create_pvc,
     wait_for_resource_state,
+    wait_for_pv_delete,
     get_current_test_name,
 )
+from ocs_ci.ocs.resources.pvc import PVC
 from ocs_ci.ocs.resources.pod import (
     check_pods_in_running_state,
     get_all_pods,
@@ -58,6 +60,9 @@ from ocs_ci.ocs.resources import pod as pod_module
 
 
 logger = logging.getLogger(__name__)
+
+_SMALLFILE_OK_STATUSES = {"ok", "success", "no error information", ""}
+_SMALLFILE_ELAPSED_SENTINEL = 1e8
 
 
 class CephFSStressTestManager:
@@ -85,25 +90,49 @@ class CephFSStressTestManager:
         self.standby_pod = None
         # Reuse PrometheusAPI instance to prevent memory leaks from creating new instances
         self.prometheus_api = PrometheusAPI(threading_lock=self.verification_lock)
+        self.pod_restart_baseline = {}
+        # Mirrors the ENABLE_FS_MONITORING env-var set in the pod/job YAML.
+        # Updated by create_cephfs_stress_pod / create_cephfs_stress_job so that
+        # the watchdog skips filesystem hang checks when monitoring is disabled.
+        self.fs_monitoring_enabled = True
 
-    def setup_stress_test_environment(self, pvc_size):
+    def setup_stress_test_environment(self, pvc_size, storageclass_factory):
         """
         Creates the foundational resources (PVC and Standby Pod) for the stress test.
 
         Args:
             pvc_size (str): Size of pvc to create
+            storageclass_factory (function): Factory function to create storageclass
 
         Returns:
             tuple: Created PVC and standby pod objs
 
         """
+        sc_name = constants.CEPHFILESYSTEM_SC_SELINUX
+        logger.info(f"Creating SELinux CephFS storageclass: {sc_name}")
+        try:
+            sc_obj = storageclass_factory(
+                sc_name=sc_name,
+                interface=constants.CEPHFILESYSTEM,
+                kernelMountOptions='context="system_u:object_r:container_file_t:s0"',
+            )
+            logger.info(f"Created SELinux CephFS StorageClass: {sc_name}")
+            self.created_resources.append(sc_obj)
+        except CommandFailed as e:
+            if "(AlreadyExists)" not in str(e):
+                raise
+            logger.warning(f"StorageClass '{sc_name}' already exists")
+            sc_data = ocp.OCP(kind=constants.STORAGECLASS).get(resource_name=sc_name)
+            sc_obj = OCS(**sc_data)
+
         pvc_obj = create_pvc(
-            sc_name=constants.CEPHFILESYSTEM_SC,
+            sc_name=sc_name,
             namespace=self.namespace,
             size=pvc_size,
             access_mode=constants.ACCESS_MODE_RWX,
             pvc_name="cephfs-stress-pvc",
         )
+        self.created_resources.append(pvc_obj)
         standby_pod_obj = create_pod(
             interface_type=constants.CEPHFILESYSTEM,
             pvc_name=pvc_obj.name,
@@ -165,6 +194,18 @@ class CephFSStressTestManager:
         ] = pvc_name
         logger.info("Set environment variables in the pod template")
         self._set_env_vars(cephfs_stress_pod_data, env_vars, type=constants.POD)
+        self.fs_monitoring_enabled = (
+            self._read_env_var_from_spec(
+                cephfs_stress_pod_data["spec"]["containers"][0].get("env", []),
+                "ENABLE_FS_MONITORING",
+                default="true",
+            ).lower()
+            == "true"
+        )
+        logger.info(
+            f"Filesystem monitoring {'enabled' if self.fs_monitoring_enabled else 'DISABLED'} "
+            "(ENABLE_FS_MONITORING)"
+        )
         cephfs_stress_pod_obj = pod.Pod(**cephfs_stress_pod_data)
         logger.info(f"Creating CephFS stress pod with PVC: {pvc_name}")
         created_resource = cephfs_stress_pod_obj.create()
@@ -232,8 +273,22 @@ class CephFSStressTestManager:
             cephfs_stress_job_data["spec"]["parallelism"] = parallelism
         if completions:
             cephfs_stress_job_data["spec"]["completions"] = completions
-        logger.info("Set environment variables in the pod template")
+        logger.info("Set environment variables in the job template")
         self._set_env_vars(cephfs_stress_job_data, env_vars, type=constants.JOB)
+        self.fs_monitoring_enabled = (
+            self._read_env_var_from_spec(
+                cephfs_stress_job_data["spec"]["template"]["spec"]["containers"][0].get(
+                    "env", []
+                ),
+                "ENABLE_FS_MONITORING",
+                default="true",
+            ).lower()
+            == "true"
+        )
+        logger.info(
+            f"Filesystem monitoring {'enabled' if self.fs_monitoring_enabled else 'DISABLED'} "
+            "(ENABLE_FS_MONITORING)"
+        )
         job_name = cephfs_stress_job_data["metadata"]["name"]
         job_ocs_obj = OCS(**cephfs_stress_job_data)
         created_resource = job_ocs_obj.create()
@@ -271,6 +326,26 @@ class CephFSStressTestManager:
         """
         wait_for_resource_state(resource, state=state, timeout=timeout)
 
+    def _read_env_var_from_spec(
+        self, env_list: list, name: str, default: str = ""
+    ) -> str:
+        """
+        Return the value of an env variable from a container env list.
+
+        Args:
+            env_list (list): The ``env`` list from the container spec.
+            name (str): The env variable name to look up.
+            default (str): Value to return when the variable is not found.
+
+        Returns:
+            str: The value string, or *default* if not present.
+
+        """
+        for item in env_list:
+            if item.get("name") == name:
+                return str(item.get("value", default))
+        return default
+
     def _set_env_vars(self, resource_data, env_vars, type):
         """
         Updates the pod's environment variables in the container spec based on the provided mapping
@@ -302,6 +377,9 @@ class CephFSStressTestManager:
         specified interval. If the thread is already running, this method returns
         without creating a new thread.
 
+        Snapshots current restart counts for all openshift-storage pods before starting
+        so the first check cycle can report only new restarts, not pre-existing ones.
+
         Args:
             interval_minutes: Interval in minutes between check executions
 
@@ -312,6 +390,33 @@ class CephFSStressTestManager:
             )
             return
 
+        logger.info("Snapshotting pod restart baseline before starting watchdog...")
+        try:
+            baseline = {}
+            for pod_obj in get_filtered_pods():
+                pod_data = pod_obj.ocp.get(resource_name=pod_obj.name, retry=3, wait=3)
+                if not pod_data:
+                    continue
+                pod_name = pod_data.get("metadata", {}).get("name")
+                pod_status = pod_data.get("status", {})
+                all_statuses = pod_status.get("containerStatuses", []) + pod_status.get(
+                    "initContainerStatuses", []
+                )
+                for item in all_statuses:
+                    key = f"{pod_name}/{item.get('name')}"
+                    baseline[key] = item.get("restartCount", 0)
+            with self.verification_lock:
+                self.pod_restart_baseline = baseline
+            logger.info(
+                f"Restart baseline captured: {len(baseline)} containers across "
+                f"{len(set(k.split('/')[0] for k in baseline))} pods"
+            )
+        except Exception as e:
+            logger.warning(
+                f"Failed to snapshot restart baseline: {e} — "
+                "new-restart tracking will compare against zero"
+            )
+
         self.stop_event.clear()
         self.background_checks_thread = threading.Thread(
             target=self._continuous_checks_runner,
@@ -320,9 +425,9 @@ class CephFSStressTestManager:
             daemon=True,
         )
         self.background_checks_thread.start()
-        logger.info("Background checks ('StressWatchdog')thread started.")
+        logger.info("Background checks ('StressWatchdog') thread started.")
 
-    def stop_background_checks(self, timeout=10):
+    def stop_background_checks(self, timeout=300):
         """
         Signals the background thread ('StressWatchdog') to stop and waits for it to join.
 
@@ -448,8 +553,14 @@ class CephFSStressTestManager:
         verifications_to_run = [
             check_ceph_health,
             verify_openshift_storage_ns_pods_in_running_state,
-            verify_no_filesystem_hangs,
         ]
+        if self.fs_monitoring_enabled:
+            verifications_to_run.append(verify_no_filesystem_hangs)
+        else:
+            logger.info(
+                "Skipping filesystem hang verification - "
+                "ENABLE_FS_MONITORING is disabled"
+            )
         try:
             for verification_func in verifications_to_run:
                 if self.stop_event.is_set():
@@ -517,7 +628,7 @@ class CephFSStressTestManager:
             (get_nodes_resource_utilization, {}),
             (get_pods_resource_utilization, {}),
             (get_osd_disk_utilization, {}),
-            (verify_openshift_storage_ns_pods_health, {}),
+            (verify_openshift_storage_ns_pods_health, {"stress_manager": self}),
         ]
         for check_func, kwargs in checks_to_run:
             if self.stop_event.is_set():
@@ -552,6 +663,7 @@ class CephFSStressTestManager:
             logger.info("Collecting output directory from shared CephFS mount...")
             try:
                 collect_stress_job_output_directory(self.standby_pod)
+                report_smallfile_op_failures()
             except Exception as e:
                 logger.warning(f"Failed to collect output directory: {e}")
         else:
@@ -564,12 +676,32 @@ class CephFSStressTestManager:
             for f in self.verification_failures:
                 logger.error(f"Failure: {f}")
 
+        pv_objs_to_wait = []
+        for resource in self.created_resources:
+            if isinstance(resource, PVC):
+                try:
+                    pv_objs_to_wait.append(resource.backed_pv_obj)
+                except Exception as e:
+                    logger.warning(
+                        f"Could not capture backing PV for PVC {resource.name}: {e}"
+                    )
+
         logger.info(f"Cleaning up {len(self.created_resources)} resources...")
         for resource in reversed(self.created_resources):
             try:
                 resource.delete()
             except Exception as e:
                 logger.warning(f"Failed to delete {resource.name}: {e}")
+
+        if pv_objs_to_wait:
+            logger.info(
+                f"Waiting for {len(pv_objs_to_wait)} backing PV(s) to be fully deleted..."
+            )
+            try:
+                wait_for_pv_delete(pv_objs_to_wait)
+                logger.info("All backing PVs deleted.")
+            except Exception as e:
+                logger.warning(f"Timed out waiting for backing PV deletion: {e}")
 
 
 def check_ceph_health(stress_manager=None):
@@ -638,7 +770,8 @@ def verify_openshift_storage_ns_pods_in_running_state(stress_manager=None):
             "\n"
         )
         result = check_pods_in_running_state(
-            namespace=config.ENV_DATA["cluster_namespace"]
+            namespace=config.ENV_DATA["cluster_namespace"],
+            skip_for_status=[constants.STATUS_CONTAINER_STATUS_UNKNOWN],
         )
         if not result:
             raise CommandFailed(
@@ -689,8 +822,11 @@ def verify_openshift_storage_ns_pods_health(stress_manager=None):
     Retries on CommandFailed, then raises PodStabilityError if verification fails after all retries.
 
     It checks for:
-    1. Pods with OOMKilled containers (fails the test)
-    2. Pods with restarts (informational only, logged as warning)
+    1. OOMKilled containers in both regular containers and init containers (fails the test)
+    2. Pods with restarts across all containers (informational only, logged as warning)
+
+    OOMKilled detection reads lastState.terminated.reason directly from the already-fetched
+    pod spec.
 
     Args:
         stress_manager: CephFSStressTestManager instance to check pause status
@@ -727,71 +863,120 @@ def verify_openshift_storage_ns_pods_health(stress_manager=None):
         pod_restarts = []
         oomkilled_pods = []
 
-        for pod_obj in pod_objs:
-            # Fetch pod data once and reuse to avoid redundant API calls
-            pod_data = pod_obj.get()
-            pod_name = pod_data.get("metadata", {}).get("name")
+        # Take a consistent snapshot of the baseline under the lock so we compare
+        # against a stable reference even if start_background_checks ran concurrently.
+        if stress_manager:
+            with stress_manager.verification_lock:
+                current_baseline = dict(stress_manager.pod_restart_baseline)
+        else:
+            current_baseline = {}
+        new_baseline = {}
 
-            container_statuses = pod_data.get("status", {}).get("containerStatuses", [])
-            if not container_statuses:
-                logger.warning(f"Pod {pod_name} has no containerStatuses")
-                continue
+        try:
+            for pod_obj in pod_objs:
+                pod_data = pod_obj.ocp.get(resource_name=pod_obj.name, retry=3, wait=3)
+                if not pod_data:
+                    continue
+                pod_name = pod_data.get("metadata", {}).get("name")
+                pod_status = pod_data.get("status", {})
 
-            # Check restart counts for all containers
-            total_restarts = 0
-            container_restart_details = []
-            for item in container_statuses:
-                container_name = item.get("name")
-                restart_count = item.get("restartCount", 0)
-                if restart_count > 0:
-                    total_restarts += restart_count
-                    container_restart_details.append(
-                        f"{container_name}:{restart_count}"
+                # Combine regular containers and init containers into one pass
+                all_container_statuses = pod_status.get(
+                    "containerStatuses", []
+                ) + pod_status.get("initContainerStatuses", [])
+
+                if not all_container_statuses:
+                    logger.warning(f"Pod {pod_name} has no containerStatuses")
+                    continue
+
+                # Check restart counts and OOMKilled state for every container
+                new_restarts = 0
+                container_restart_details = []
+                for item in all_container_statuses:
+                    container_name = item.get("name")
+                    restart_count = item.get("restartCount", 0)
+                    key = f"{pod_name}/{container_name}"
+
+                    baseline_count = current_baseline.get(key, 0)
+                    delta = restart_count - baseline_count
+
+                    if delta < 0:
+                        # restartCount went backwards — the pod was recreated with the
+                        # same name and its counter reset to 0.
+                        delta = restart_count
+                        new_baseline[key] = restart_count
+                        logger.warning(
+                            f"Pod {pod_name} container {container_name}: restartCount "
+                            f"dropped from baseline {baseline_count} to {restart_count} "
+                            f"— pod likely recreated, resetting baseline"
+                        )
+                    else:
+                        new_baseline[key] = restart_count
+
+                    if delta > 0:
+                        new_restarts += delta
+                        container_restart_details.append(
+                            f"{container_name}: +{delta} (total: {restart_count})"
+                        )
+
+                    current_state_reason = (
+                        item.get("state", {}).get("terminated", {}).get("reason", "")
+                    )
+                    last_state_reason = (
+                        item.get("lastState", {})
+                        .get("terminated", {})
+                        .get("reason", "")
+                    )
+                    if current_state_reason == "OOMKilled":
+                        oomkilled_pods.append(
+                            f"Pod: {pod_name}, Container: {container_name} (state: current)"
+                        )
+                    elif last_state_reason == "OOMKilled":
+                        oomkilled_pods.append(
+                            f"Pod: {pod_name}, Container: {container_name} (state: previous)"
+                        )
+
+                if new_restarts > 0:
+                    container_details = ", ".join(container_restart_details)
+                    logger.warning(
+                        f"Pod {pod_name} has {new_restarts} NEW restart(s) since last check "
+                        f"— {container_details}"
+                    )
+                    pod_restarts.append(
+                        f"{pod_name} (new restarts: {new_restarts}, details: {container_details})"
                     )
 
-            if total_restarts > 0:
-                container_details = ", ".join(container_restart_details)
-                logger.info(
-                    f"Pod {pod_name} has {total_restarts} total restart(s) "
-                    f"across containers: {container_details}"
-                )
-                pod_restarts.append(
-                    f"{pod_name} (restarts: {total_restarts}, "
-                    f"details: {container_details})"
+            if pod_restarts:
+                logger.warning(
+                    f"Found {len(pod_restarts)} pods with new restarts since last check: "
+                    f"{pod_restarts}"
                 )
 
-            # Check for OOMKilled containers
-            for item in container_statuses:
-                container_name = item.get("name")
-                if not validate_pod_oomkilled(
-                    pod_name=pod_name, container=container_name
-                ):
-                    oomkilled_pods.append(
-                        f"Pod: {pod_name}, Container: {container_name}"
-                    )
+            if oomkilled_pods:
+                logger.error("Openshift-storage pods health check verification failed")
+                logger.error(
+                    f"Found {len(oomkilled_pods)} OOMKilled containers: {oomkilled_pods}"
+                )
+                raise CommandFailed(
+                    "Openshift-storage pods health check verification failed due to OOMKilled containers"
+                )
 
-        if pod_restarts:
-            logger.warning(
-                f"Found {len(pod_restarts)} pods with restarts: {pod_restarts}"
+            logger.info(
+                "All pods in the openshift-storage namespace are healthy (no OOMs)"
             )
+            return True
 
-        if oomkilled_pods:
-            logger.error("Openshift-storage pods health check verification failed")
-            logger.error(
-                f"Found {len(oomkilled_pods)} OOMKilled containers: {oomkilled_pods}"
-            )
-            raise CommandFailed(
-                "Openshift-storage pods health check verification failed due to OOMKilled containers"
-            )
-
-        # Explicitly clean up pod objects to prevent memory leaks
-        del pod_objs
-        del pod_restarts
-        del oomkilled_pods
-        gc.collect()
-
-        logger.info("All pods in the openshift-storage namespace are healthy (no OOMs)")
-        return True
+        finally:
+            # Update baseline to current counts so the next cycle reports only
+            # restarts that happen after this cycle, not repeated noise.
+            if new_baseline and stress_manager:
+                with stress_manager.verification_lock:
+                    stress_manager.pod_restart_baseline.update(new_baseline)
+            del pod_objs
+            del pod_restarts
+            del oomkilled_pods
+            del new_baseline
+            gc.collect()
 
     try:
         return _check_pods_health()
@@ -874,7 +1059,7 @@ def get_mon_db_usage():
 def get_nodes_resource_utilization():
     """
     Gets the node cpu and memory utilization in percentage using 'adm top' and 'oc describe'
-    for both master and worker node types
+    for both master and worker nodes.
 
     """
     logger.info(
@@ -883,7 +1068,7 @@ def get_nodes_resource_utilization():
         "\n=================================================="
         "\n"
     )
-    for node_type in ["master", "worker"]:
+    for node_type in [constants.MASTER_MACHINE, constants.WORKER_MACHINE]:
         get_node_resource_utilization_from_adm_top(
             node_type=node_type, print_table=True
         )
@@ -1178,6 +1363,87 @@ def collect_stress_job_output_directory(standby_pod_obj, dir_name=None):
         logger.error(f"Failed to collect stress job output directory: {e}")
 
 
+def report_smallfile_op_failures(dir_name=None):
+    """
+    Scan the collected smallfile result JSONs and REPORT any operation-level failures.
+
+    This is a non-fatal, post-run visibility check. The stress test script already gates the run
+    (it counts op failures and aborts an iteration only when the failure rate exceeds 50%),
+    so this does NOT raise or fail the test -- it surfaces isolated op failures (for example a
+    single readdir "I/O error") that would otherwise be lost in per-op JSON files, because the
+    pod exits 0 even when individual smallfile threads error out.
+
+    Args:
+        dir_name (str): Optional subdirectory under stress_output (same value passed to
+            collect_stress_job_output_directory), when outputs were collected into one.
+
+    Returns:
+        list[dict]: One entry per failing op with keys {file, operation, status, elapsed}.
+            Empty list means every op reported success.
+
+    """
+    tmp_path = Path(ocsci_log_path())
+    base_output_dir = os.path.join(tmp_path, get_current_test_name(), "stress_output")
+    scan_dir = f"{base_output_dir}/{dir_name}" if dir_name else base_output_dir
+
+    failures = []
+    total = 0
+    if not os.path.isdir(scan_dir):
+        logger.warning(
+            f"smallfile op validation skipped: {scan_dir} not found "
+            f"(were outputs collected?)"
+        )
+        return failures
+
+    for root, _, files in os.walk(scan_dir):
+        for fname in files:
+            if not fname.endswith(".json"):
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                with open(fpath) as jf:
+                    data = json.load(jf)
+            except (OSError, ValueError):
+                continue
+            results = data.get("results")
+            if not isinstance(results, dict) or "status" not in results:
+                continue
+            total += 1
+            operation = data.get("params", {}).get("operation", "unknown")
+            status = str(results.get("status", "")).strip().lower()
+            try:
+                elapsed = float(results.get("elapsed", 0) or 0)
+            except (TypeError, ValueError):
+                elapsed = 0.0
+            if (
+                status not in _SMALLFILE_OK_STATUSES
+                or elapsed >= _SMALLFILE_ELAPSED_SENTINEL
+            ):
+                failures.append(
+                    {
+                        "file": os.path.relpath(fpath, scan_dir),
+                        "operation": operation,
+                        "status": results.get("status"),
+                        "elapsed": results.get("elapsed"),
+                    }
+                )
+
+    if failures:
+        table = PrettyTable()
+        table.field_names = ["operation", "status", "elapsed", "file"]
+        for f in failures:
+            table.add_row([f["operation"], f["status"], f["elapsed"], f["file"]])
+        logger.warning(
+            f"smallfile op validation: {len(failures)}/{total} operation result(s) reported "
+            f"a failure (reporting only, not failing the test):\n{table}"
+        )
+    else:
+        logger.info(
+            f"smallfile op validation: all {total} operation result(s) reported success"
+        )
+    return failures
+
+
 def check_for_filesystem_hangs(namespace, output_dir="/mnt/output"):
     """
     Check for filesystem hang markers created by the monitoring script.
@@ -1403,3 +1669,110 @@ def verify_no_filesystem_hangs(stress_manager=None):
         raise Exception(error_msg)
     logger.info("No filesystem hangs detected")
     return True
+
+
+def create_cephfs_subvolume_workload(
+    teardown_project_factory=None,
+    project_name="cephfs-subvolume-metrics-test",
+    pvc_size="5Gi",
+    fio_size="5GB",
+    fio_rate="100m",
+    fio_runtime=360,
+):
+    """
+    Create a CephFS subvolume workload: namespace, PVC, pod, and running FIO.
+
+    Provisions a CephFS subvolume by creating a namespace and RWX PVC, then
+    starts FIO on a pod so that Prometheus scrapes non-zero subvolume metrics.
+
+    Args:
+        teardown_project_factory (callable, optional): Pytest fixture that
+            registers the project for deletion at test teardown. Pass the
+            ``teardown_project_factory`` fixture from the test function.
+        project_name (str): Name of the namespace/project to create.
+        pvc_size (str): PVC capacity (e.g. '5Gi').
+        fio_size (str): Total IO size for the FIO workload (e.g. '5GB').
+        fio_rate (str): FIO target rate (e.g. '100m' for 100 MB/s). A higher
+            rate makes the subvolume appear in the top-10 subvolume list.
+        fio_runtime (int): FIO ``--runtime`` in seconds. Must be long enough
+            to still be running when the UI is checked; default 360 s (6 min)
+            covers the typical setup + 2-min Prometheus wait + UI assertions.
+
+    Returns:
+        tuple: (project_obj, pvc_obj, pod_obj)
+    """
+    project_obj = create_project(project_name=project_name)
+    if teardown_project_factory:
+        teardown_project_factory(project_obj)
+
+    pvc_obj = create_pvc(
+        sc_name=constants.CEPHFILESYSTEM_SC,
+        namespace=project_obj.namespace,
+        size=pvc_size,
+        access_mode=constants.ACCESS_MODE_RWX,
+    )
+
+    pod_obj = create_pod(
+        pvc_name=pvc_obj.name,
+        namespace=project_obj.namespace,
+        interface_type=constants.CEPHFILESYSTEM,
+    )
+    wait_for_resource_state(pod_obj, state=STATUS_RUNNING, timeout=300)
+    pod_obj.run_io(
+        storage_type=constants.WORKLOAD_STORAGE_TYPE_FS,
+        size=fio_size,
+        rate=fio_rate,
+        runtime=fio_runtime,
+    )
+
+    return project_obj, pvc_obj, pod_obj
+
+
+def create_cephfs_subvolume_workloads(
+    count=3,
+    teardown_project_factory=None,
+    project_name_prefix="cephfs-subvolume-metrics-test",
+    pvc_size="5Gi",
+    fio_size="5GB",
+    fio_rate="100m",
+    fio_runtime=360,
+):
+    """
+    Create multiple CephFS subvolume workloads by calling
+    :func:`create_cephfs_subvolume_workload` ``count`` times.
+
+    Each workload gets its own namespace named
+    ``<project_name_prefix>-<index>`` (e.g.
+    ``cephfs-subvolume-metrics-test-0``).
+
+    Args:
+        count (int): Number of workloads (subvolumes) to create.
+        teardown_project_factory (callable, optional): Pytest fixture that
+            registers each project for deletion at test teardown.
+        project_name_prefix (str): Common prefix for namespace names.
+        pvc_size (str): PVC capacity for each workload (e.g. '5Gi').
+        fio_size (str): Total IO size per FIO workload (e.g. '5GB').
+        fio_rate (str): FIO target rate per workload (e.g. '100m').
+        fio_runtime (int): FIO ``--runtime`` in seconds (default 360).
+
+    Returns:
+        list[tuple]: One ``(project_obj, pvc_obj, pod_obj)`` tuple per
+            workload, in creation order.
+    """
+    if count < 1:
+        raise ValueError(f"count must be >= 1, got {count}")
+
+    workloads = []
+    for i in range(count):
+        project_name = f"{project_name_prefix}-{i}"
+        workloads.append(
+            create_cephfs_subvolume_workload(
+                teardown_project_factory=teardown_project_factory,
+                project_name=project_name,
+                pvc_size=pvc_size,
+                fio_size=fio_size,
+                fio_rate=fio_rate,
+                fio_runtime=fio_runtime,
+            )
+        )
+    return workloads

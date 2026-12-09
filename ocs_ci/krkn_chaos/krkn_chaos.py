@@ -10,6 +10,7 @@ import yaml
 
 from ocs_ci.ocs.constants import (
     HCI_VSPHERE,
+    KRKN_DIR,
     KRKN_OUTPUT_DIR,
     KRKN_RUN_CMD,
     KRKNCTL,
@@ -40,6 +41,32 @@ class KrKnRunner:
         self._completed_due_to_failure = False
         os.makedirs(KRKN_OUTPUT_DIR, exist_ok=True)
 
+    def _is_nonfatal_krkn_exit(self, returncode, stdout, stderr):
+        """Return True when Krkn's non-zero exit is an expected chaos outcome.
+
+        Exit code 2 is Krkn's "some scenarios failed" status. Exit code 1 is
+        also treated as non-fatal when stdout/stderr/output.log contain known
+        benign markers (post-scenario SLO leftover, container kill-count miss).
+        """
+        if returncode == 2:
+            return True
+        from ocs_ci.krkn_chaos.krkn_helpers import KRKN_OUTPUT_IGNORED_ERROR_MESSAGES
+
+        combined = f"{stdout or ''}\n{stderr or ''}"
+        if any(marker in combined for marker in KRKN_OUTPUT_IGNORED_ERROR_MESSAGES):
+            return True
+        try:
+            if os.path.exists(self.output_log):
+                with open(self.output_log, "r", encoding="utf-8") as f:
+                    output_text = f.read()
+                return any(
+                    marker in output_text
+                    for marker in KRKN_OUTPUT_IGNORED_ERROR_MESSAGES
+                )
+        except Exception as ex:
+            log.debug("Could not scan Krkn output log for non-fatal markers: %s", ex)
+        return False
+
     def _print_config_file(self):
         """Print the contents of the Krkn config file before execution."""
         try:
@@ -47,7 +74,7 @@ class KrKnRunner:
             with open(self.krkn_config, "r", encoding="utf-8") as f:
                 config_contents = f.read()
                 log.info(
-                    f"Krkn config file contents:\n{'='*50}\n{config_contents}\n{'='*50}"
+                    f"Krkn config file contents:\n{'=' * 50}\n{config_contents}\n{'=' * 50}"
                 )
         except FileNotFoundError:
             log.warning(f"Config file {self.krkn_config} not found")
@@ -606,6 +633,7 @@ class KrKnRunner:
                     stderr=subprocess.PIPE,
                     text=True,
                     env=env,
+                    cwd=KRKN_DIR,
                 )
 
                 # CRITICAL FIX: Add timeout to prevent infinite blocking
@@ -639,18 +667,20 @@ class KrKnRunner:
                     )
 
                 if self.process.returncode != 0:
-                    if self.process.returncode == 2:
-                        # Exit code 2 typically means some scenarios failed, which is acceptable in chaos testing
+                    if self._is_nonfatal_krkn_exit(
+                        self.process.returncode, stdout, stderr
+                    ):
+                        # Exit 2, leftover SLO post-checks, or a container
+                        # kill-count miss are expected chaos outcomes. Do not
+                        # retry — the result is deterministic for this run.
                         log.warning(
-                            "Krkn completed with exit code 2 - some scenarios may have failed"
-                        )
-                        log.warning(
-                            "This is expected in chaos testing and does not indicate a framework failure"
+                            "Krkn completed with exit code %s - treating as "
+                            "non-fatal chaos outcome (not a framework failure)",
+                            self.process.returncode,
                         )
                         if stderr:
-                            log.warning(f"Krkn stderr: {stderr}")
-                        # Don't raise an exception for exit code 2 - let the test continue
-                        return  # Success case - exit retry loop
+                            log.warning("Krkn stderr: %s", stderr)
+                        return
                     else:
                         # Check if this is a port conflict that we can resolve
                         if attempt < max_retries - 1 and self._handle_port_conflict(
@@ -674,13 +704,16 @@ class KrKnRunner:
                         error_msg += f"\nConfig file: {self.krkn_config}"
 
                         if attempt == max_retries - 1:
-                            # Final attempt failed - log warning instead of raising
-                            log.warning(
-                                "Krkn command failed (non-zero exit code). "
-                                "Treating as warning and continuing: %s",
+                            log.error(
+                                "Krkn command failed after %d attempts "
+                                "(non-zero exit code): %s",
+                                max_retries,
                                 error_msg,
                             )
-                            return
+                            raise CommandFailed(
+                                f"Krkn command failed after {max_retries} "
+                                f"attempts: {error_msg}"
+                            )
                         else:
                             # Log error but continue retrying
                             log.warning(f"Attempt {attempt + 1} failed: {error_msg}")
@@ -693,12 +726,15 @@ class KrKnRunner:
 
             except Exception as e:
                 if attempt == max_retries - 1:
-                    # Final attempt failed - log warning instead of raising
-                    log.warning(
-                        "Failed to run Krkn command. Treating as warning and continuing: %s",
+                    log.error(
+                        "Krkn command failed after %d attempts: %s",
+                        max_retries,
                         str(e),
                     )
-                    return
+                    raise CommandFailed(
+                        f"Krkn command failed after {max_retries} "
+                        f"attempts: {str(e)}"
+                    )
                 else:
                     # Log error but continue retrying
                     log.warning(
@@ -718,7 +754,30 @@ class KrKnRunner:
         """Check if the Krkn process is still running."""
         return self.process and self.process.poll() is None
 
-    def wait_for_completion(self, check_interval=30, max_wait_time=None):
+    def _terminate_krkn_process(self):
+        """Stop the Krkn subprocess after an early abort (e.g. Ceph crash detected)."""
+        if self.process is None or self.process.poll() is not None:
+            return
+        log.warning("Terminating Krkn subprocess after Ceph crash detection")
+        try:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                log.warning("Krkn did not exit after SIGTERM; sending SIGKILL")
+                self.process.kill()
+                self.process.wait(timeout=15)
+        except Exception as ex:
+            log.warning("Error terminating Krkn process: %s", ex)
+
+    def wait_for_completion(
+        self,
+        check_interval=30,
+        max_wait_time=None,
+        ceph_crash_check_interval=180,
+        namespace=None,
+        chaos_context="krkn chaos",
+    ):
         """
         Wait for Krkn to complete, checking status every `check_interval` seconds.
 
@@ -727,13 +786,52 @@ class KrKnRunner:
             max_wait_time (int): Maximum time to wait in seconds. If None, waits indefinitely
                                 until completion is detected or thread exception occurs.
                                 This is recommended for large scenario sets.
+            ceph_crash_check_interval (int): Seconds between periodic Ceph crash checks
+                during the wait loop (default 180). Set to 0 to disable.
+            namespace (str, optional): OpenShift namespace for Ceph crash checks.
+            chaos_context (str): Context string for crash-check log messages.
 
         Raises:
             CommandFailed: If the Krkn thread encountered an exception.
+            AssertionError: If a Ceph crash is detected during periodic checks.
         """
+        from ocs_ci.krkn_chaos.krkn_helpers import (
+            CephHealthHelper,
+            raise_if_ceph_crashes_detected,
+        )
+        from ocs_ci.ocs.constants import OPENSHIFT_STORAGE_NAMESPACE
+
+        if namespace is None:
+            namespace = OPENSHIFT_STORAGE_NAMESPACE
+
+        health_helper = (
+            CephHealthHelper(namespace=namespace) if ceph_crash_check_interval else None
+        )
         start_time = time.time()
+        last_ceph_check_time = 0.0
 
         while self.thread.is_alive():
+            if (
+                health_helper
+                and ceph_crash_check_interval
+                and (time.time() - last_ceph_check_time) >= ceph_crash_check_interval
+            ):
+                last_ceph_check_time = time.time()
+                try:
+                    raise_if_ceph_crashes_detected(
+                        health_helper,
+                        None,
+                        f"{chaos_context} (periodic check every {ceph_crash_check_interval} s)",
+                        poll_interval=ceph_crash_check_interval,
+                    )
+                    log.info(
+                        "Krkn wait loop: periodic Ceph crash check passed; "
+                        "next check in %ss",
+                        ceph_crash_check_interval,
+                    )
+                except AssertionError:
+                    self._terminate_krkn_process()
+                    raise
             # Check for thread exceptions during execution
             if self.thread_exception:
                 log.error("Krkn thread encountered an exception")
@@ -835,6 +933,14 @@ class KrKnRunner:
         if self.thread_exception:
             log.error("Krkn thread completed with an exception")
             raise self.thread_exception
+
+        if health_helper and ceph_crash_check_interval:
+            raise_if_ceph_crashes_detected(
+                health_helper,
+                None,
+                f"{chaos_context} (final check after krkn exit)",
+                poll_interval=ceph_crash_check_interval,
+            )
 
         if self._completed_due_to_failure:
             log.info(

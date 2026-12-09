@@ -8,7 +8,11 @@ from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
 from ocs_ci.utility.utils import TimeoutSampler
 from ocs_ci.utility import version
 from ocs_ci.ocs.resources import csv
-from ocs_ci.ocs.exceptions import TimeoutExpiredError, ConfigurationError
+from ocs_ci.ocs.exceptions import (
+    TimeoutExpiredError,
+    ConfigurationError,
+    UnexpectedBehaviour,
+)
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants, defaults
 from ocs_ci.ocs.node import (
@@ -19,6 +23,10 @@ from ocs_ci.ocs.node import (
     label_nodes,
 )
 from ocs_ci.utility.operators import LocalStorageOperator
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    WebDriverException,
+)
 from selenium.webdriver.common.by import By
 
 logger = logging.getLogger(__name__)
@@ -168,6 +176,12 @@ class DeploymentUI(PageNavigator):
 
         """
         if config.DEPLOYMENT.get("local_storage"):
+            if csv.get_csvs_start_with_prefix(
+                constants.LOCAL_STORAGE_OPERATOR_NAME,
+                constants.LOCAL_STORAGE_NAMESPACE,
+            ):
+                logger.info("Local Storage operator already installed, skipping")
+                return
             self.navigate_operatorhub_page()
             logger.info(f"Search {self.operator_name} Operator")
             self.do_send_keys(self.dep_loc["search_operators"], text="Local Storage")
@@ -198,7 +212,12 @@ class DeploymentUI(PageNavigator):
         if ocs_version >= version.VERSION_4_20:
             logger.info("Navigate to Storage Cluster page")
 
-            self.nav_storage_cluster_default_page()
+            self.choose_expanded_mode(mode=True, locator=self.page_nav["Storage"])
+            self.do_click(
+                locator=self.page_nav["storage_cluster"],
+                timeout=90,
+            )
+            self.page_has_loaded(retries=15)
             logger.info("Click Configure ODF")
             self.do_click(locator=self.dep_loc["configure_odf"], enable_screenshot=True)
             self.do_click(
@@ -395,6 +414,13 @@ class DeploymentUI(PageNavigator):
                 )
             self.enable_forceful_deployment()
 
+        if config.DEPLOYMENT.get("test_forceful_deployment_invalid_key"):
+            if "enable_forceful_deployment" not in self.dep_loc:
+                raise ConfigurationError(
+                    "Forceful deployment UI automation is supported only on ODF/OCP 4.22+."
+                )
+            self.enable_forceful_deployment_invalid_key()
+
         if config.DEPLOYMENT.get("ec_default_pools"):
             if "use_erasure_coding" not in self.dep_loc:
                 raise ConfigurationError(
@@ -416,8 +442,18 @@ class DeploymentUI(PageNavigator):
         self.create_storage_cluster()
 
     def wait_next_button_lso(self):
+        next_loc = self.dep_loc.get("next_button_element", self.dep_loc["next"])
         try:
-            self.do_click(self.dep_loc["next"], enable_screenshot=True, timeout=20)
+            self.do_click(next_loc, enable_screenshot=True, copy_dom=True, timeout=20)
+        except ElementClickInterceptedException:
+            logger.warning(
+                "Next button click intercepted, retrying with JavaScript click"
+            )
+            try:
+                self.click_with_script(next_loc)
+            except Exception as e:
+                logger.error(f"JavaScript click on Next button also failed: {e}")
+                return False
         except Exception as e:
             logger.error(f"Next button on LSO error: {e}")
             return False
@@ -472,12 +508,65 @@ class DeploymentUI(PageNavigator):
         if self.ocp_version_semantic >= version.VERSION_4_7:
             logger.info("Next on step 'Select capacity and nodes'")
             self.do_click(locator=self.dep_loc["next"], enable_screenshot=True)
+            if ocs_version >= version.VERSION_4_22:
+                self.verify_forceful_deployment_option_disabled()
             self.configure_in_transit_encryption()
             self.configure_encryption()
 
         self.configure_data_protection()
 
         self.create_storage_cluster()
+
+    def verify_forceful_deployment_option_disabled(self):
+        """
+        Verify the 'Enable forceful deployment' checkbox is absent.
+
+        Attempts to navigate to the 'Advanced settings' wizard step
+        (if it exists) and then asserts the forceful deployment
+        checkbox is not present. In the non-LSO flow neither the
+        step nor the checkbox should appear.
+
+        Any exception other than finding the checkbox is logged and
+        suppressed so that deployment is not interrupted.
+
+        Raises:
+            UnexpectedBehaviour: If the checkbox element is found.
+
+        """
+        logger.info(
+            "Verify 'Enable forceful deployment' checkbox "
+            "is not present in non-LSO deployment flow"
+        )
+        if "enable_forceful_deployment" not in self.dep_loc:
+            logger.info(
+                "Locator 'enable_forceful_deployment' not "
+                "defined, skipping verification"
+            )
+            return
+        try:
+            self.take_screenshot()
+            if self.check_element_text("Advanced settings"):
+                logger.info("'Advanced settings' step found, clicking it")
+                self.do_click(
+                    locator=self.dep_loc["advanced_settings_step"],
+                    enable_screenshot=True,
+                )
+            elements = self.get_elements(
+                locator=self.dep_loc["enable_forceful_deployment"]
+            )
+            if elements:
+                raise UnexpectedBehaviour(
+                    "'Enable forceful deployment' checkbox should "
+                    "not appear in non-LSO deployment flow"
+                )
+            logger.info(
+                "'Enable forceful deployment' checkbox is not present, as expected"
+            )
+        except (WebDriverException, OSError):
+            logger.warning(
+                "Could not verify forceful deployment option, continuing deployment",
+                exc_info=True,
+            )
 
     def configure_performance(self):
         """
@@ -540,17 +629,65 @@ class DeploymentUI(PageNavigator):
         )
         self.take_screenshot("odf_forceful_deployment_enabled")
 
+    def enable_forceful_deployment_invalid_key(self):
+        """
+        Verify that typing an invalid confirmation string blocks the Next
+        button, then undo the checkbox.
+
+        Enables the forceful deployment checkbox, sends a random 5-8
+        character string to the confirmation input (not ``"CONFIRM"``),
+        asserts that the Next button is greyed out (the UI must reject
+        the invalid key), and finally unchecks the checkbox so deployment
+        can proceed normally.
+        """
+        import random
+        import string
+
+        invalid_key = "".join(
+            random.choices(string.ascii_letters, k=random.randint(5, 8))
+        )
+        if invalid_key == "CONFIRM":
+            invalid_key = invalid_key[:-1] + "x"
+        logger.info(
+            "Testing forceful deployment with invalid confirmation key %r",
+            invalid_key,
+        )
+        self.select_checkbox_status(
+            status=True, locator=self.dep_loc["enable_forceful_deployment"]
+        )
+        self.do_send_keys(
+            locator=self.dep_loc["forceful_deployment_confirmation"],
+            text=invalid_key,
+        )
+        self.take_screenshot("odf_forceful_deployment_invalid_key")
+        assert self.is_element_greyed_out(self.dep_loc["next_button_element"]), (
+            "Next button should be disabled when an invalid confirmation"
+            " key is typed for forceful deployment"
+        )
+        logger.info("Confirmed: Next button is disabled with invalid confirmation key")
+        self.select_checkbox_status(
+            status=False, locator=self.dep_loc["enable_forceful_deployment"]
+        )
+        self.take_screenshot("odf_forceful_deployment_unchecked")
+
     def is_element_greyed_out(self, locator):
         """
         Check if a UI element is disabled (greyed out).
+
+        Checks both the HTML ``disabled`` attribute and the PatternFly
+        ``aria-disabled`` attribute, since PF buttons use the latter
+        without setting the native disabled property.
 
         Args:
             locator (tuple): (selector str, By type) of the element to check.
 
         Returns:
-            bool: True if the element has the disabled attribute, False otherwise.
+            bool: True if the element is disabled by either attribute.
         """
-        return self.get_element_attribute(locator, "disabled") is not None
+        return (
+            self.get_element_attribute(locator, "disabled") is not None
+            or self.get_element_attribute(locator, "aria-disabled") == "true"
+        )
 
     def check_erasure_coding(self):
         """
