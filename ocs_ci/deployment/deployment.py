@@ -5109,7 +5109,7 @@ class MultiClusterDROperatorsDeploy(object):
         config.switch_ctx(get_active_acm_index())
 
         multicluster_engine = ocp.OCP(
-            kind="MultiClusterEngine",
+            kind=constants.MULTICLUSTER_ENGINE,
             resource_name=constants.MULTICLUSTER_ENGINE,
         )
         multicluster_engine._has_phase = True
