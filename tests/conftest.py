@@ -7526,6 +7526,114 @@ def nsfs_bucket_factory_fixture(
     return nsfs_bucket_factory_implementation
 
 
+@pytest.fixture(scope="function")
+def s3_bucket_on_store_factory(
+    backingstore_factory,
+    namespace_store_factory,
+    mcg_account_factory,
+    bucket_factory,
+):
+    """
+    Create a non-OBC S3 bucket that is placed on a specific store.
+
+    S3 CreateBucket has no placement parameter - NooBaa builds the bucket's tier from
+    the creating account's default_resource. So the factory creates a dedicated account
+    whose default_resource is the store, and creates the bucket with that account's
+    credentials.
+
+    Stores are always created with the "oc" method. The "cli" backingstore deletion flow
+    does not tolerate a store that the test already deleted, which breaks teardown.
+
+    Fixture ordering - teardown runs in reverse order of first use, and the account must be
+    deleted after its buckets and before the stores. Request this fixture before (or
+    instead of) mcg_account_factory, and do not request mcg_account_factory ahead of the
+    store factories. Safe:
+
+        def test_x(self, mcg_obj, s3_bucket_on_store_factory, backingstore_factory):
+            ...
+
+    Unsafe - mcg_account_factory is set up first, so its account is deleted after the
+    stores and can still reference one of them:
+
+        def test_x(self, mcg_account_factory, backingstore_factory, s3_bucket_on_store_factory):
+            ...
+
+    Returns:
+        func: Factory method - each call creates a store (or reuses a given one),
+            an account and a bucket
+
+    """
+
+    def _create(
+        uls_dict=None,
+        nss_dict=None,
+        store=None,
+        account_name=None,
+        **account_kwargs,
+    ):
+        """
+        Exactly one of uls_dict, nss_dict and store must be provided.
+
+        Args:
+            uls_dict (dict): Backingstore definition, as accepted by backingstore_factory
+                i.e. {"pv": [(1, 20, constants.DEFAULT_STORAGECLASS_RBD)]}
+            nss_dict (dict): Namespacestore definition, as accepted by namespace_store_factory
+                i.e. {"nsfs": [("pvc-name", "10Gi", "sub-path", "GPFS")]}
+                Only NSFS namespacestores can back an S3-created bucket. Cloud
+                namespacestores (aws, azure, ...) fail with HTTP 500, since NooBaa cannot
+                create the underlying bucket (NamespaceS3.create_uls is not implemented).
+                An NSFS namespacestore as an account's default_resource requires
+                nsfs_account_config=True (pass it and any other NSFS kwargs through
+                account_kwargs), otherwise bucket creation fails with
+                MISSING_NSFS_ACCOUNT_CONFIGURATION. The resulting bucket is a namespace
+                bucket with no tier, so a tier-based placement update does not apply to it.
+                The factory does not mount an NSFS PVC into the endpoint pods - see
+                nsfs_bucket_factory
+            store (object): An existing store object having a 'name' attribute
+            account_name (str): Name of the account to create. Generated when None
+            **account_kwargs: Passed as is to mcg_account_factory
+
+        Returns:
+            dict: store (the store used), account_name (str), creds (dict, the account's S3
+                credentials), s3_resource (boto3 S3 resource of the account) and
+                bucket (the created bucket object)
+
+        """
+        if sum(arg is not None for arg in (uls_dict, nss_dict, store)) != 1:
+            raise ValueError("Provide exactly one of uls_dict, nss_dict or store")
+        if uls_dict:
+            store = backingstore_factory("oc", uls_dict)[0]
+        elif nss_dict:
+            store = namespace_store_factory("oc", nss_dict)[0]
+
+        account_name = account_name or helpers.create_unique_resource_name(
+            resource_description="account", resource_type="mcg"
+        )
+        creds = mcg_account_factory(
+            name=account_name, default_resource=store.name, **account_kwargs
+        )
+        s3_resource = boto3.resource(
+            "s3",
+            verify=False,
+            endpoint_url=creds["endpoint"],
+            aws_access_key_id=creds["access_key_id"],
+            aws_secret_access_key=creds["access_key"],
+        )
+        # The new account needs a moment to propagate through the system
+        bucket = retry(ClientError, tries=5, delay=10)(bucket_factory)(
+            interface="s3", s3resource=s3_resource
+        )[0]
+        return {
+            "store": store,
+            "account_name": account_name,
+            "creds": creds,
+            "s3_resource": s3_resource,
+            "bucket": bucket,
+        }
+
+    return _create
+
+
 @pytest.fixture(scope="class")
 def revert_noobaa_endpoint_scc_class(request):
     """
