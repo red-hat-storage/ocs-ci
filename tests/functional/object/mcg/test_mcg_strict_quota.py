@@ -106,7 +106,8 @@ class StrictQuotaBuckets:
         if max_size:
             quota["maxSize"] = max_size
         if max_objects:
-            quota["maxObjects"] = max_objects
+            # The CRD types maxObjects as a string
+            quota["maxObjects"] = str(max_objects)
         if mode:
             quota[constants.QUOTA_MODE_KEY] = mode
         bucketclass_data = templating.load_yaml(constants.MCG_BUCKETCLASS_YAML)
