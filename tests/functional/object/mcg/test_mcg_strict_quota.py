@@ -234,7 +234,7 @@ def strict_quota_buckets(mcg_obj):
 
 
 @pytest.fixture
-def single_endpoint_only():
+def single_endpoint_only(nb_ensure_endpoint_count):
     """
     Hold the cluster at one endpoint for the duration of the test.
 
@@ -502,7 +502,7 @@ class TestMCGStrictQuota(MCGTest):
         for index in range(1, 6):
             s3_delete_object(obc, bucket, f"obj-{index}")
             verify_quota_usage(bucket, (limit - 1) * MIB, limit - 1, bucket_id)
-            s3_put_object(obc, bucket, f"refill-{index}", body)
+            obc.s3_client.put_object(Bucket=bucket, Key=f"refill-{index}", Body=body)
             verify_quota_usage(bucket, limit * MIB, limit, bucket_id)
 
         # S3 reports keys that never existed as deleted, but only the real ones
@@ -583,7 +583,7 @@ class TestMCGStrictQuota(MCGTest):
         verify_quota_usage(
             bucket, full - SIZE_LIMIT_PART, SIZE_LIMIT_PARTS - 1, bucket_id
         )
-        s3_put_object(obc, bucket, "refill-1", part)
+        obc.s3_client.put_object(Bucket=bucket, Key="refill-1", Body=part)
         verify_quota_usage(bucket, full, SIZE_LIMIT_PARTS, bucket_id)
 
         obc.s3_client.delete_objects(
