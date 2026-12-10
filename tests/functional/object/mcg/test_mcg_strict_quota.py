@@ -45,7 +45,9 @@ MIB = 1024**2
 # bucket is filled with eight parts of this size to land exactly on the limit.
 SIZE_LIMIT_PART = 128 * MIB
 SIZE_LIMIT_PARTS = 8
-NO_LIMIT_ERROR = "Must provide max-size and/or max-objects"
+# The OBC provisioner refuses strict mode with nothing to enforce. The CLI has
+# its own wording for the same rule, so this must stay the provisioner's.
+NO_LIMIT_ERROR = "strict quota requires maxSize and/or maxObjects"
 # An endpoint answers an admission check from a process local cache with a TTL
 # of about a second, so a refusal attempted sooner can be served a stale view
 # that lets the upload through. The TTL is configurable, hence the margin.
@@ -403,6 +405,19 @@ class TestMCGStrictQuota(MCGTest):
         assert not strict_quota_buckets.is_bound(
             obc_name
         ), f"OBC {obc_name} bound even though strict mode has no limit to enforce"
+
+        # An OBC left Pending proves nothing on its own: any provisioning
+        # failure looks the same from the phase. The refusal only counts once
+        # the provisioner has named the missing quota limit as the cause.
+        events = OCP(
+            kind=constants.EVENT, namespace=config.ENV_DATA["cluster_namespace"]
+        ).get(field_selector=f"involvedObject.name={obc_name}")["items"]
+        messages = [event.get("message", "") for event in events]
+        assert any(NO_LIMIT_ERROR in message for message in messages), (
+            f"OBC {obc_name} did not bind, but no event blamed the missing quota "
+            f"limit, so the refusal cannot be attributed to the quota. "
+            f"Expected {NO_LIMIT_ERROR!r} in one of: {messages}"
+        )
 
     @tier1
     @polarion_id("OCS-8483")
