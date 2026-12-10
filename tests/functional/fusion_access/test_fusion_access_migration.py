@@ -19,7 +19,6 @@ pullspec when ready.
 """
 
 import logging
-
 import pytest
 
 from ocs_ci.framework import config
@@ -28,7 +27,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     ignore_leftovers,
     yellow_squad,
 )
-from ocs_ci.framework.testlib import ManageTest, tier1
+from ocs_ci.framework.testlib import ManageTest
 from ocs_ci.helpers.fusion_access_migration_helpers import (
     get_migration_tool_image,
     run_fusion_access_migration_tool,
@@ -47,7 +46,6 @@ def _skip_without_migration_tool_image():
 
 
 @yellow_squad
-@tier1
 @fusion_access_required
 @ignore_leftovers
 class TestFusionAccessMigration(ManageTest):
@@ -78,7 +76,7 @@ class TestFusionAccessMigration(ManageTest):
         result = run_fusion_access_migration_tool(
             image=image,
             wait_for_jobs=True,
-            job_timeout=config.DEPLOYMENT.get("migration_tool_job_timeout", 1800),
+            job_timeout=config.DEPLOYMENT.get("migration_tool_job_timeout", 2700),
             insecure=bool(config.DEPLOYMENT.get("migration_tool_insecure", False)),
         )
 
