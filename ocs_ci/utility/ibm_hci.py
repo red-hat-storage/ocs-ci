@@ -301,6 +301,7 @@ class IBMHCI(object):
         ssh.set_missing_host_key_policy(AutoAddPolicy())
 
         try:
+            log.info(f"SSH to {rack_ip} with {username} and  {password}")
             ssh.connect(rack_ip, username=username, password=password, timeout=30)
             stdin, stdout, stderr = ssh.exec_command(command)
             exit_code = stdout.channel.recv_exit_status()
