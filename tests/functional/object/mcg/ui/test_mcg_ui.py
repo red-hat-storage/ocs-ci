@@ -36,7 +36,7 @@ from ocs_ci.ocs.ui.page_objects.buckets_tab import BucketsTab
 from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
 from ocs_ci.ocs.scale_noobaa_lib import fetch_noobaa_storage_class_name
 from ocs_ci.ocs.bucket_utils import wait_for_bucket_count_stability
-
+from ocs_ci.utility.utils import should_probe_cluster
 
 logger = logging.getLogger(__name__)
 
@@ -291,11 +291,11 @@ def generate_test_params():
     """
     Generate test parameters for the test_obc_creation_and_deletion - helper function to reuse fixture in parametrize
     """
-    # During collect-only mode, use a placeholder to avoid cluster connections
-    # Check sys.argv since config.RUN['cli_params'] is not populated at module import time
+    # During collect-only / fresh OCP deploy, use a placeholder to avoid cluster connections.
+    # Check sys.argv since config.RUN['cli_params'] is not populated at module import time.
     is_collect_only = "--collect-only" in sys.argv or "--co" in sys.argv
-    if is_collect_only:
-        noobaa_sc = "noobaa"
+    if is_collect_only or not should_probe_cluster():
+        noobaa_sc = constants.NOOBAA_SC
     else:
         noobaa_sc = fetch_noobaa_storage_class_name().decode("utf-8")
     return [
