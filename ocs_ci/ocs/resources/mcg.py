@@ -845,6 +845,35 @@ class MCG:
                 f"with policy {namespace_policy_type} is not supported"
             )
 
+    def update_bucket_placement(self, bucket_name, placement, backingstore_names):
+        """
+        Update the placement of a bucket's first tier using the NooBaa CLI
+
+        This is only valid for buckets created via S3. The placement of a bucket that
+        was created through an OBC is controlled by its BucketClass, and must be updated
+        there instead.
+
+        The command is run from the noobaa-operator pod, since the CLI binaries that
+        ocs-ci downloads do not include 'bucket update-placement' yet.
+        TODO: switch to self.exec_mcg_cmd once the odf/mcg CLI includes the command
+
+        Args:
+            bucket_name (str): Name of the bucket
+            placement (str): Spread or Mirror
+            backingstore_names (list): Names of the backingstores to place the bucket on
+
+        """
+        logger.info(
+            f"Updating the placement of {bucket_name} to {placement} "
+            f"over {backingstore_names}"
+        )
+        self.operator_pod.exec_cmd_on_pod(
+            f"noobaa-operator bucket update-placement {bucket_name} "
+            f"--placement {placement} --backingstores {','.join(backingstore_names)}",
+            out_yaml_format=False,
+            container_name="noobaa-operator",
+        )
+
     def check_if_mirroring_is_done(self, bucket_name, timeout=900):
         """
         Check whether all object chunks in a bucket
