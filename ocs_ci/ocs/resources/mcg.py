@@ -884,6 +884,9 @@ class MCG:
                                 "bucket": bucket_name,
                                 "key": written_object.get("key"),
                                 "obj_id": written_object.get("obj_id"),
+                                # size is required - without it, core computes a NaN
+                                # byte range and the read_object_mapping RPC fails
+                                "size": written_object.get("size"),
                             },
                         )
                         .json()
