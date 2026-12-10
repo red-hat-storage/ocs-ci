@@ -219,6 +219,7 @@ from ocs_ci.utility.utils import (
 )
 
 from ocs_ci.helpers import dr_helpers, helpers
+from ocs_ci.helpers import fusionaccess_dr_helpers as fa_dr_helpers
 from ocs_ci.helpers.helpers import (
     add_scc_policy,
     ceph_health_check_with_toolbox_recovery,
@@ -8374,6 +8375,180 @@ def dr_workload(request):
     factory, teardown = create_workload_factory()
 
     request.addfinalizer(teardown)
+    return factory
+
+
+@pytest.fixture(scope="session")
+def fusion_access_dr_setup():
+    """
+    Bring a freshly deployed Fusion Access pair to the state a Metro-DR test
+    needs, and hand the test what it needs to know about the two sites.
+
+    """
+    return fusion_access_dr_setup_fixture()
+
+
+def fusion_access_dr_setup_fixture():
+    """
+    Implementation of the ``fusion_access_dr_setup`` fixture.
+
+    Returns:
+        function: Factory preparing the Fusion Access Metro-DR setup
+
+    """
+
+    def factory(fs_names=None):
+        """
+        Prepare both managed clusters of a Fusion Access Metro-DR setup.
+
+        The Fusion Access LUN group wizard is run per cluster, which leaves
+        the peer of every filesystem without the filesystem itself, the
+        StorageClasses and the VolumeGroupReplicationClass that Ramen has to
+        pair the two sites with. This fills that gap:
+
+        1. Find out which managed cluster is the primary of each filesystem.
+           They do not all have to be on the same site, so the two directions
+           are prepared separately.
+        2. Verify the filesystems and their LocalDisks are healthy there.
+        3. Hand the replication of the filesystems over to the SAN, the only
+           mode a Metro-DR setup supports.
+        4. Wait for the Scale operator to stamp the Ramen DR labels.
+        5. Collect the filesystem recovery data on the primary site and apply
+           it on the recovery site, with the IBM scripts.
+        6. Make sure the recovery site ends up with a storage id of its own,
+           without which a DRPolicy cannot build its peerClasses.
+
+        The whole sequence is idempotent. A filesystem whose recovery data is
+        already on its peer, with a storage id of its own, has its health
+        checked and is then left alone: the scripts are not even downloaded
+        when there is nothing left for them to do.
+
+        The namespace is not a parameter: both IBM recovery scripts hard-code
+        ibm-spectrum-scale and take no namespace option, so collection would
+        read a different namespace than the one the primary was changed in.
+        The replication is not one either, external is the only one supported.
+
+        Args:
+            fs_names (list): Names of the filesystems to set up. Defaults to
+                every filesystem found on either managed cluster.
+
+        Returns:
+            dict: ``fs_names``, ``cluster_map``, the ``primary_index`` and
+                ``recovery_index`` of each filesystem, its
+                ``primary_storage_ids`` and ``recovery_storage_ids``, and the
+                ``tarballs`` the collect step wrote, keyed by primary cluster
+
+        """
+        namespace = constants.IBM_STORAGE_SCALE_NAMESPACE
+
+        log.info("Finding the primary site of every Fusion Access filesystem")
+        cluster_map = fa_dr_helpers.get_filesystem_cluster_map(fs_names, namespace)
+
+        workdir = os.path.join(ocsci_log_path(), "fa-mdr-recovery-data")
+        scripts_downloaded = False
+        primary_index_of = {}
+        recovery_index_of = {}
+        primary_storage_ids = {}
+        recovery_storage_ids = {}
+        tarballs = {}
+
+        for primary_index, primary_fs_names in cluster_map.items():
+            recovery_index = fa_dr_helpers.get_peer_cluster_index(primary_index)
+            primary_kubeconfig = ocsci_config.get_cluster_kubeconfig_by_index(
+                primary_index
+            )
+            recovery_kubeconfig = ocsci_config.get_cluster_kubeconfig_by_index(
+                recovery_index
+            )
+
+            with ocsci_config.RunWithConfigContext(primary_index):
+                for fs_name in primary_fs_names:
+                    fa_dr_helpers.verify_filesystem_healthy(fs_name, namespace)
+                    fa_dr_helpers.verify_localdisks_healthy(fs_name, namespace)
+                    fa_dr_helpers.set_filesystem_replication_external(
+                        fs_name, namespace
+                    )
+                for fs_name in primary_fs_names:
+                    # the filesystem goes through a remount on the way to external
+                    fa_dr_helpers.verify_filesystem_healthy(fs_name, namespace)
+                    fa_dr_helpers.wait_for_filesystem_dr_labels(fs_name, namespace)
+                    primary_storage_ids[fs_name] = (
+                        fa_dr_helpers.get_filesystem_storage_id(fs_name, namespace)
+                    )
+
+            with ocsci_config.RunWithConfigContext(recovery_index):
+                pending = [
+                    fs_name
+                    for fs_name in primary_fs_names
+                    if not fa_dr_helpers.is_recovery_data_applied(
+                        fs_name, primary_storage_ids[fs_name], namespace
+                    )
+                ]
+
+            if pending:
+                # the download is work of the runner rather than of a cluster,
+                # but every log line is tagged with the context it is emitted
+                # in, so it runs in the one of the primary to keep the whole
+                # collect side of the sequence on a single cluster
+                with ocsci_config.RunWithConfigContext(primary_index):
+                    if not scripts_downloaded:
+                        fa_dr_helpers.verify_recovery_script_dependencies()
+                        os.makedirs(workdir, exist_ok=True)
+                        fa_dr_helpers.download_fs_recovery_scripts(workdir)
+                        scripts_downloaded = True
+                    tarballs[primary_index] = fa_dr_helpers.collect_fs_recovery_data(
+                        pending, workdir, primary_kubeconfig
+                    )
+                with ocsci_config.RunWithConfigContext(recovery_index):
+                    fa_dr_helpers.apply_fs_recovery_data(
+                        tarballs[primary_index],
+                        pending,
+                        workdir,
+                        recovery_kubeconfig,
+                    )
+            else:
+                with ocsci_config.RunWithConfigContext(recovery_index):
+                    log.info(
+                        f"Filesystem(s) {primary_fs_names} already have their "
+                        f"recovery data on "
+                        f"{ocsci_config.get_cluster_name_by_index(recovery_index)}, "
+                        f"skipping the collect and apply scripts"
+                    )
+
+            with ocsci_config.RunWithConfigContext(recovery_index):
+                recovery_fs_names = fa_dr_helpers.get_filesystem_names(namespace)
+                for fs_name in primary_fs_names:
+                    # the copy on the recovery site is a kubectl apply of the CR
+                    # of the primary, so it exists but never mounts. Asking it to
+                    # be healthy here would hang until the timeout.
+                    assert fs_name in recovery_fs_names, (
+                        f"Filesystem {fs_name} is not on the recovery cluster "
+                        f"{ocsci_config.get_cluster_name_by_index(recovery_index)}, "
+                        f"which has {recovery_fs_names}"
+                    )
+                    recovery_storage_ids[fs_name] = (
+                        fa_dr_helpers.ensure_peer_storage_id(
+                            fs_name, primary_storage_ids[fs_name], namespace=namespace
+                        )
+                    )
+                    primary_index_of[fs_name] = primary_index
+                    recovery_index_of[fs_name] = recovery_index
+
+        log.info(
+            f"Fusion Access Metro-DR setup is ready for filesystem(s) "
+            f"{sorted(primary_index_of)}, storage ids {primary_storage_ids} on "
+            f"the primary sites and {recovery_storage_ids} on the recovery sites"
+        )
+        return {
+            "fs_names": sorted(primary_index_of),
+            "cluster_map": cluster_map,
+            "primary_index": primary_index_of,
+            "recovery_index": recovery_index_of,
+            "primary_storage_ids": primary_storage_ids,
+            "recovery_storage_ids": recovery_storage_ids,
+            "tarballs": tarballs,
+        }
+
     return factory
 
 
