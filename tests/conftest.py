@@ -8549,7 +8549,7 @@ def cnv_dr_workload(request):
                 workload_details = ocsci_config.ENV_DATA[data_key][index]
                 workload = CnvWorkload(
                     workload_type=workload_type,
-                    workload_dir=workload_details["workload_dir"],
+                    workload_path=workload_details["workload_path"],
                     vm_name=workload_details["vm_name"],
                     vm_secret=workload_details["vm_secret"],
                     vm_username=workload_details["vm_username"],
@@ -8588,11 +8588,16 @@ def cnv_dr_workload(request):
                         "continuing with teardown so delete_workload still runs. "
                         f"Error: {gather_ex}"
                     )
+        failed_to_delete = []
         for instance in instances:
             try:
                 instance.delete_workload()
             except ResourceNotDeleted:
-                raise ResourceNotDeleted("Workload deletion was unsuccessful")
+                failed_to_delete.append(instance.workload_namespace)
+        if failed_to_delete:
+            raise ResourceNotDeleted(
+                f"Workload deletion was unsuccessful in namespaces: {failed_to_delete}"
+            )
 
     request.addfinalizer(teardown)
     return factory
