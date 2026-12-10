@@ -9,6 +9,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     skipif_ocs_version,
     skipif_proxy_cluster,
     tier2,
+    polarion_id,
 )
 from ocs_ci.framework.testlib import MCGTest
 from ocs_ci.ocs.bucket_utils import (
@@ -41,6 +42,7 @@ class TestBucketUpdatePlacement(MCGTest):
 
     @tier2
     @jira("DFBUGS-6233")
+    @polarion_id("OCS-8487")
     def test_replace_backingstore_of_s3_bucket(
         self,
         mcg_obj,
