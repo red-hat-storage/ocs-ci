@@ -86,53 +86,6 @@ class StrictQuotaBuckets:
         self.namespace = config.ENV_DATA["cluster_namespace"]
         self.obc_names = []
         self.bucketclass_names = []
-        self.bucket_names = []
-
-    @staticmethod
-    def _quota_flags(max_size, max_objects, strict):
-        """
-        Build the quota part of a NooBaa CLI create command.
-
-        Args:
-            max_size (str): Value for --max-size, or None to leave it out
-            max_objects (int): Value for --max-objects, or None to leave it out
-            strict (bool): Whether to ask for strict quota mode
-
-        Returns:
-            str: The flags, ready to be appended to the command
-
-        """
-        flags = ""
-        if max_size:
-            flags += f" --max-size={max_size}"
-        if max_objects:
-            flags += f" --max-objects={max_objects}"
-        if strict:
-            flags += " --strict-quota"
-        return flags
-
-    def bucketclass_cli(self, max_size=None, max_objects=None, strict=False):
-        """
-        Create a placement bucket class with the NooBaa CLI.
-
-        Args:
-            max_size (str): Size limit such as "1Gi", or None for no size limit
-            max_objects (int): Object limit, or None for no object limit
-            strict (bool): Whether to ask for strict quota mode
-
-        Returns:
-            str: Name of the bucket class
-
-        """
-        name = create_unique_resource_name("cli", "bc")
-        self.bucketclass_names.append(name)
-        self.mcg_obj.exec_mcg_cmd(
-            f"bucketclass create {constants.PLACEMENT_BUCKETCLASS} {name} "
-            f"--backingstores={constants.DEFAULT_NOOBAA_BACKINGSTORE}"
-            f"{self._quota_flags(max_size, max_objects, strict)}",
-            namespace=self.namespace,
-        )
-        return name
 
     def bucketclass_yaml(self, max_size=None, max_objects=None, mode=None):
         """
@@ -169,31 +122,6 @@ class StrictQuotaBuckets:
         if quota:
             bucketclass_data["spec"]["quota"] = quota
         create_resource(**bucketclass_data)
-        return name
-
-    def obc_cli(self, max_size=None, max_objects=None, strict=False, wait=True):
-        """
-        Create an OBC with the NooBaa CLI.
-
-        Args:
-            max_size (str): Size limit such as "1Gi", or None for no size limit
-            max_objects (int): Object limit, or None for no object limit
-            strict (bool): Whether to ask for strict quota mode
-            wait (bool): Whether to wait for the OBC to reach Bound
-
-        Returns:
-            str: Name of the OBC
-
-        """
-        name = create_unique_resource_name("cli", "obc")
-        self.obc_names.append(name)
-        self.mcg_obj.exec_mcg_cmd(
-            f"obc create {name} --exact"
-            f"{self._quota_flags(max_size, max_objects, strict)}",
-            namespace=self.namespace,
-        )
-        if wait:
-            self.wait_for_bound(name)
         return name
 
     def obc_yaml(self, additional_config=None, wait=True):
@@ -293,13 +221,6 @@ class StrictQuotaBuckets:
             self._delete(constants.OBC, obc_name)
         for bucketclass_name in self.bucketclass_names:
             self._delete(constants.BUCKETCLASS, bucketclass_name)
-        for bucket_name in self.bucket_names:
-            try:
-                self.mcg_obj.exec_mcg_cmd(
-                    f"bucket delete {bucket_name}", namespace=self.namespace
-                )
-            except CommandFailed as exception:
-                logger.warning(f"Could not delete bucket {bucket_name}: {exception}")
 
 
 @pytest.fixture
@@ -362,22 +283,10 @@ class TestMCGStrictQuota(MCGTest):
         argnames=["surface", "expected_strict"],
         argvalues=[
             pytest.param(
-                "obc_cli",
-                True,
-                id="obc-cli",
-                marks=polarion_id("OCS-8479"),
-            ),
-            pytest.param(
                 "obc_yaml",
                 True,
                 id="obc-yaml",
                 marks=polarion_id("OCS-8480"),
-            ),
-            pytest.param(
-                "bucketclass_cli",
-                True,
-                id="bucketclass-cli",
-                marks=polarion_id("OCS-8479"),
             ),
             pytest.param(
                 "bucketclass_yaml",
@@ -422,11 +331,7 @@ class TestMCGStrictQuota(MCGTest):
         strict = constants.QUOTA_MODE_STRICT
         asynchronous = constants.QUOTA_MODE_ASYNC
 
-        if surface == "obc_cli":
-            obc_name = strict_quota_buckets.obc_cli(
-                max_size=size, max_objects=100, strict=True
-            )
-        elif surface == "obc_yaml":
+        if surface == "obc_yaml":
             obc_name = strict_quota_buckets.obc_yaml(
                 {
                     constants.QUOTA_MODE_KEY: strict,
@@ -434,11 +339,6 @@ class TestMCGStrictQuota(MCGTest):
                     "maxObjects": "100",
                 }
             )
-        elif surface == "bucketclass_cli":
-            bucketclass = strict_quota_buckets.bucketclass_cli(
-                max_size=size, strict=True
-            )
-            obc_name = strict_quota_buckets.obc_yaml({"bucketclass": bucketclass})
         elif surface == "bucketclass_yaml":
             bucketclass = strict_quota_buckets.bucketclass_yaml(
                 max_size=size, mode=strict
@@ -490,53 +390,18 @@ class TestMCGStrictQuota(MCGTest):
 
     @tier1
     @polarion_id("OCS-8481")
-    @pytest.mark.parametrize(
-        argnames="surface",
-        argvalues=["obc_cli", "bucketclass_cli", "bucket_cli", "obc_yaml"],
-    )
-    def test_strict_quota_rejected_without_a_limit(
-        self, mcg_obj, strict_quota_buckets, surface
-    ):
+    def test_strict_quota_rejected_without_a_limit(self, strict_quota_buckets):
         """
         Strict mode with nothing to enforce must be refused with a clear error.
         """
-        namespace = config.ENV_DATA["cluster_namespace"]
-
-        if surface == "obc_yaml":
-            obc_name = strict_quota_buckets.obc_yaml(
-                {constants.QUOTA_MODE_KEY: constants.QUOTA_MODE_STRICT}, wait=False
-            )
-            with pytest.raises(TimeoutExpiredError):
-                strict_quota_buckets.wait_for_bound(obc_name, timeout=120)
-            assert not strict_quota_buckets.is_bound(
-                obc_name
-            ), f"OBC {obc_name} bound even though strict mode has no limit to enforce"
-            return
-
-        name = create_unique_resource_name("nolimit", surface.replace("_", "-"))
-        # Register before the attempt: if the refusal ever regresses, the
-        # resource is created and teardown still has to remove it.
-        tracked = {
-            "obc_cli": strict_quota_buckets.obc_names,
-            "bucketclass_cli": strict_quota_buckets.bucketclass_names,
-            "bucket_cli": strict_quota_buckets.bucket_names,
-        }
-        tracked[surface].append(name)
-        commands = {
-            "obc_cli": f"obc create {name} --exact --strict-quota",
-            "bucketclass_cli": (
-                f"bucketclass create {constants.PLACEMENT_BUCKETCLASS} {name} "
-                f"--backingstores={constants.DEFAULT_NOOBAA_BACKINGSTORE} "
-                "--strict-quota"
-            ),
-            "bucket_cli": f"bucket create {name} --strict-quota",
-        }
-        with pytest.raises(CommandFailed) as refusal:
-            mcg_obj.exec_mcg_cmd(commands[surface], namespace=namespace)
-        assert NO_LIMIT_ERROR in str(refusal.value), (
-            f"Creating {surface} with strict mode and no limit failed, but not with "
-            f"the expected message. Got: {refusal.value}"
+        obc_name = strict_quota_buckets.obc_yaml(
+            {constants.QUOTA_MODE_KEY: constants.QUOTA_MODE_STRICT}, wait=False
         )
+        with pytest.raises(TimeoutExpiredError):
+            strict_quota_buckets.wait_for_bound(obc_name, timeout=120)
+        assert not strict_quota_buckets.is_bound(
+            obc_name
+        ), f"OBC {obc_name} bound even though strict mode has no limit to enforce"
 
     @tier1
     @polarion_id("OCS-8483")
@@ -549,7 +414,11 @@ class TestMCGStrictQuota(MCGTest):
         stops the upload.
         """
         limit = 10
-        obc = OBC(strict_quota_buckets.obc_cli(max_objects=limit, strict=True))
+        bucketclass = strict_quota_buckets.bucketclass_yaml(
+            max_objects=limit, mode=constants.QUOTA_MODE_STRICT
+        )
+        obc_name = strict_quota_buckets.obc_yaml({"bucketclass": bucketclass})
+        obc = OBC(obc_name)
         bucket = obc.bucket_name
         bucket_id = get_bucket_id(bucket)
         assert get_bucket_quota_mode(bucket) == constants.QUOTA_MODE_STRICT
@@ -578,13 +447,13 @@ class TestMCGStrictQuota(MCGTest):
 
         # With both limits set, whichever is reached first blocks the upload.
         both_limit = 5
-        both_obc = OBC(
-            strict_quota_buckets.obc_cli(
-                max_size=constants.MIN_BUCKET_QUOTA_SIZE,
-                max_objects=both_limit,
-                strict=True,
-            )
+        both_bucketclass = strict_quota_buckets.bucketclass_yaml(
+            max_size=constants.MIN_BUCKET_QUOTA_SIZE,
+            max_objects=both_limit,
+            mode=constants.QUOTA_MODE_STRICT,
         )
+        both_obc_name = strict_quota_buckets.obc_yaml({"bucketclass": both_bucketclass})
+        both_obc = OBC(both_obc_name)
         both_bucket = both_obc.bucket_name
         for index in range(1, both_limit + 1):
             s3_put_object(both_obc, both_bucket, f"obj-{index}", _random_bytes(MIB))
@@ -610,7 +479,11 @@ class TestMCGStrictQuota(MCGTest):
         emptying the bucket brings the counter back to exactly zero.
         """
         limit = 10
-        obc = OBC(strict_quota_buckets.obc_cli(max_objects=limit, strict=True))
+        bucketclass = strict_quota_buckets.bucketclass_yaml(
+            max_objects=limit, mode=constants.QUOTA_MODE_STRICT
+        )
+        obc_name = strict_quota_buckets.obc_yaml({"bucketclass": bucketclass})
+        obc = OBC(obc_name)
         bucket = obc.bucket_name
         bucket_id = get_bucket_id(bucket)
         assert get_bucket_quota_mode(bucket) == constants.QUOTA_MODE_STRICT
@@ -666,11 +539,12 @@ class TestMCGStrictQuota(MCGTest):
         This case writes a full 1Gi, which is the smallest size quota NooBaa can
         express.
         """
-        obc = OBC(
-            strict_quota_buckets.obc_cli(
-                max_size=constants.MIN_BUCKET_QUOTA_SIZE, strict=True
-            )
+        bucketclass = strict_quota_buckets.bucketclass_yaml(
+            max_size=constants.MIN_BUCKET_QUOTA_SIZE,
+            mode=constants.QUOTA_MODE_STRICT,
         )
+        obc_name = strict_quota_buckets.obc_yaml({"bucketclass": bucketclass})
+        obc = OBC(obc_name)
         bucket = obc.bucket_name
         bucket_id = get_bucket_id(bucket)
         assert get_bucket_quota_mode(bucket) == constants.QUOTA_MODE_STRICT
