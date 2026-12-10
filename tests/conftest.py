@@ -8486,12 +8486,16 @@ def fusion_access_dr_setup_fixture():
                 ]
 
             if pending:
-                if not scripts_downloaded:
-                    fa_dr_helpers.verify_recovery_script_dependencies()
-                    os.makedirs(workdir, exist_ok=True)
-                    fa_dr_helpers.download_fs_recovery_scripts(workdir)
-                    scripts_downloaded = True
+                # the download is work of the runner rather than of a cluster,
+                # but every log line is tagged with the context it is emitted
+                # in, so it runs in the one of the primary to keep the whole
+                # collect side of the sequence on a single cluster
                 with ocsci_config.RunWithConfigContext(primary_index):
+                    if not scripts_downloaded:
+                        fa_dr_helpers.verify_recovery_script_dependencies()
+                        os.makedirs(workdir, exist_ok=True)
+                        fa_dr_helpers.download_fs_recovery_scripts(workdir)
+                        scripts_downloaded = True
                     tarballs[primary_index] = fa_dr_helpers.collect_fs_recovery_data(
                         pending, workdir, primary_kubeconfig
                     )
@@ -8503,12 +8507,13 @@ def fusion_access_dr_setup_fixture():
                         recovery_kubeconfig,
                     )
             else:
-                log.info(
-                    f"Filesystem(s) {primary_fs_names} already have their "
-                    f"recovery data on "
-                    f"{ocsci_config.get_cluster_name_by_index(recovery_index)}, "
-                    f"skipping the collect and apply scripts"
-                )
+                with ocsci_config.RunWithConfigContext(recovery_index):
+                    log.info(
+                        f"Filesystem(s) {primary_fs_names} already have their "
+                        f"recovery data on "
+                        f"{ocsci_config.get_cluster_name_by_index(recovery_index)}, "
+                        f"skipping the collect and apply scripts"
+                    )
 
             with ocsci_config.RunWithConfigContext(recovery_index):
                 recovery_fs_names = fa_dr_helpers.get_filesystem_names(namespace)

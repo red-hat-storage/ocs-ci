@@ -389,10 +389,12 @@ def get_filesystem_cluster_map(
                 present_on.setdefault(name, []).append(index)
                 if is_filesystem_mounted(name, namespace):
                     mounted_on.setdefault(name, []).append(index)
-        logger.info(
-            f"Cluster {config.get_cluster_name_by_index(index)} has the "
-            f"filesystem(s) {found}"
-        )
+            # inside the context, so the line is tagged with the cluster it is
+            # about rather than with whichever one happens to be current
+            logger.info(
+                f"Cluster {config.get_cluster_name_by_index(index)} has the "
+                f"filesystem(s) {found}"
+            )
 
     if fs_names:
         missing = [name for name in fs_names if name not in present_on]
