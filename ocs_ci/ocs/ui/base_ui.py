@@ -556,22 +556,19 @@ class BaseUI:
         # re-render and raise StaleElementReferenceException. Read the toast in a
         # single, atomic execute_script instead: it returns textContent directly,
         # so there is no element to go stale, and it is fast even during churn.
+        group_sel = self.generic_locators["toast_alert_group"][0]
+        alert_sel = self.generic_locators["toast_alert"][0]
+        title_sel = self.generic_locators["toast_alert_title"][0]
+        description_sel = self.generic_locators["toast_alert_description"][0]
         read_toast_js = """
             const expected = arguments[0];
-            const groups = document.querySelectorAll(
-                "[data-test='toast-notifications'], "
-                + "[class*='c-alert-group'][class*='m-toast']"
-            );
+            const groups = document.querySelectorAll(arguments[1]);
             for (const group of groups) {
-                const alerts = group.querySelectorAll(
-                    "[class*='c-alert']:not([class*='c-alert__'])"
-                );
+                const alerts = group.querySelectorAll(arguments[2]);
                 for (const alert of alerts) {
-                    const titleEl = alert.querySelector("[class*='c-alert__title']");
+                    const titleEl = alert.querySelector(arguments[3]);
                     if (titleEl && titleEl.textContent.includes(expected)) {
-                        const descEl = alert.querySelector(
-                            "[class*='c-alert__description']"
-                        );
+                        const descEl = alert.querySelector(arguments[4]);
                         return [
                             titleEl.textContent.trim(),
                             descEl ? descEl.textContent.trim() : "",
@@ -583,7 +580,14 @@ class BaseUI:
         """
 
         def _read(driver):
-            return driver.execute_script(read_toast_js, expected_text)
+            return driver.execute_script(
+                read_toast_js,
+                expected_text,
+                group_sel,
+                alert_sel,
+                title_sel,
+                description_sel,
+            )
 
         try:
             title, description = WebDriverWait(

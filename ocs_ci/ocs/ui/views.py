@@ -608,18 +608,21 @@ generic_locators = {
         "[class*='empty-state--danger'], [class*='empty-state'][class*='danger']",
         By.CSS_SELECTOR,
     ),
+    "toast_alert_group": (
+        "[data-test='toast-notifications'], [class*='c-alert-group'][class*='m-toast']",
+        By.CSS_SELECTOR,
+    ),
     "toast_alert": (
-        "//*[contains(@class, 'c-alert-group') and contains(@class, 'm-toast')]"
-        "//*[contains(@class, 'c-alert') and not(contains(@class, 'c-alert__'))]",
-        By.XPATH,
+        "[class*='c-alert']:not([class*='c-alert__'])",
+        By.CSS_SELECTOR,
     ),
     "toast_alert_title": (
-        ".//*[contains(@class, 'c-alert__title')]",
-        By.XPATH,
+        "[class*='c-alert__title']",
+        By.CSS_SELECTOR,
     ),
     "toast_alert_description": (
-        ".//*[contains(@class, 'c-alert__description')]",
-        By.XPATH,
+        "[class*='c-alert__description']",
+        By.CSS_SELECTOR,
     ),
 }
 
@@ -4782,6 +4785,7 @@ locators = {
         "external_systems": external_systems,
         "data_foundation_overview": data_foundation_overview,
         "attach_storage": attach_storage,
+        "autoscaling": configure_autoscaling,
         "virtualmachine": virtualmachine,
         "fusion_access_storage_cluster": fusion_access_storage_cluster,
         "configure_performance": configure_performance,
