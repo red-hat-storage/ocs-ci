@@ -1,6 +1,6 @@
 import logging
 
-from ocs_ci.framework.pytest_customization.marks import mdr, tier2, turquoise_squad
+from ocs_ci.framework.pytest_customization.marks import libtest
 from ocs_ci.helpers.dr_helpers import (
     gracefully_reboot_ocp_nodes,
 )
@@ -12,9 +12,7 @@ polarion_id_cnv_primary_up = "OCS-XXXX"
 polarion_id_cnv_primary_down = "OCS-XXXX"
 
 
-@mdr
-@tier2
-@turquoise_squad
+@libtest
 class TestNodeReboot:
     """
     Test reboot node

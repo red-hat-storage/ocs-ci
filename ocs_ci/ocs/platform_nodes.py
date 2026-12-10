@@ -4641,11 +4641,6 @@ class IBMHCIAgentNode(object):
             )
 
         manufacturer = details["manufacturer"].lower()
-        logger.info(f"NODE for POWER OPERATION IS {node_name}")
-        logger.info(
-            "NODE for POWER OPERATION IS "
-            f"{config.ENV_DATA.get('ipmitool_machine_ip', 'No ipmitool_machine_ip in config')}"
-        )
         rack_ip = (
             config.ENV_DATA.get("ipmitool_machine_ip")
             if "mdr-hcp3" in node_name

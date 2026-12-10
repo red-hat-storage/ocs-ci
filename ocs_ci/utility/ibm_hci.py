@@ -304,7 +304,6 @@ class IBMHCI(object):
         password = config.AUTH["ibm_hci"]["rack_ssh_password"]
 
         try:
-            log.info(f"SSH to {rack_ip} with {username} and  {password}")
             ssh.connect(rack_ip, username=username, password=password, timeout=30)
             stdin, stdout, stderr = ssh.exec_command(command)
             exit_code = stdout.channel.recv_exit_status()
