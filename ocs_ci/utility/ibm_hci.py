@@ -5,6 +5,7 @@ import shlex
 from pathlib import Path
 from paramiko import SSHClient, AutoAddPolicy
 
+from ocs_ci.framework import config
 from ocs_ci.ocs import constants
 from ocs_ci.utility.utils import genereate_cred_file_rack
 from ocs_ci.ocs.ocp import OCP
@@ -331,8 +332,10 @@ class IBMHCI(object):
         log.info(f"Checking if ipmitool is installed on rack {rack_ip}")
 
         try:
+            rack_ssh_username = config.AUTH["ibm_hci"]["rack_ssh_username"]
+            rack_ssh_password = config.AUTH["ibm_hci"]["rack_ssh_password"]
             stdout, stderr, exit_code = self._execute_ssh_command(
-                rack_ip, self.rack_ssh_username, self.rack_ssh_password, check_cmd
+                rack_ip, rack_ssh_username, rack_ssh_password, check_cmd
             )
 
             if exit_code == 0:
