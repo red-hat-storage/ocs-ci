@@ -236,6 +236,31 @@ class FDFUpgrade(BaseUpgrade):
             return DummyCephHealthMonitor()
         return CephHealthMonitor(CephCluster())
 
+    def post_upgrade_verification(self):
+        """
+        Run post-upgrade verification steps.
+
+        Verifies required CSVs, then on standard FDF clusters also collects
+        post-upgrade images and verifies image/pod versions. Fusion Access
+        clusters skip Ceph-based image and pod verification.
+
+        """
+        self.verify_required_csvs()
+        if config.DEPLOYMENT.get("fusion_access"):
+            logger.info(
+                "Skipping Ceph-based post-upgrade image/pod verification "
+                "for Fusion Access cluster"
+            )
+            return
+
+        old_images = self.get_images_post_upgrade(
+            self.channel,
+            self.pre_upgrade_image_data,
+            self.fdf_upgrade_version,
+        )
+        parsed_versions = self.get_parsed_versions()
+        self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
+
     def run_upgrade(self):
         """
         Execute the complete FDF upgrade workflow.
@@ -250,8 +275,9 @@ class FDFUpgrade(BaseUpgrade):
         7. Health monitoring during upgrade
         8. Post-upgrade verification
 
-        Health monitoring behavior for Fusion Access vs standard FDF is
-        handled by get_health_monitor.
+        Health monitoring and post-upgrade verification behavior for Fusion
+        Access vs standard FDF is handled by get_health_monitor and
+        post_upgrade_verification.
 
         Raises:
             AssertionError: If target version is lower than current version
@@ -286,14 +312,8 @@ class FDFUpgrade(BaseUpgrade):
             self.monitor_fusion_service_instance()
             self.end_time = time.time()
             self.duration = self.end_time - self.start_time
-            old_images = self.get_images_post_upgrade(
-                self.channel,
-                self.pre_upgrade_image_data,
-                self.fdf_upgrade_version,
-            )
-        self.verify_required_csvs()
-        parsed_versions = self.get_parsed_versions()
-        self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
+
+        self.post_upgrade_verification()
 
         version = self.fdf_deployment.get_installed_version()
         logger.info(f"FDF upgraded to version {version} successfully")
