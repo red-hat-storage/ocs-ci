@@ -4530,6 +4530,38 @@ external_systems = {
     ),
 }
 
+configure_autoscaling = {
+    "capacity_scaling_menu_item": (
+        "//button[@role='menuitem' and normalize-space()='Automatic capacity scaling']",
+        By.XPATH,
+    ),
+    "autoscaling_modal": (
+        "//div[@role='dialog'][.//*[normalize-space()='Automatic capacity scaling']]",
+        By.XPATH,
+    ),
+    "autoscaling_checkbox": (
+        "//input[@type='checkbox'][ancestor::*[contains(., "
+        "'Enable automatic capacity scaling for your cluster')]]",
+        By.XPATH,
+    ),
+    "expansion_limit_dropdown_button": (
+        "//input[@placeholder='Select the maximum limit to which the cluster can expand.']",
+        By.XPATH,
+    ),
+    "expansion_limit_option": (
+        "//button[@role='option' and @id='select-typeahead-{}']",
+        By.XPATH,
+    ),
+    "submit_button": (
+        "//button[.//span[normalize-space()='Save changes']]",
+        By.XPATH,
+    ),
+    "cancel_button": (
+        "//button[.//span[normalize-space()='Cancel']]",
+        By.XPATH,
+    ),
+}
+
 configure_performance = {
     "core_storage_section": (
         "//small[@id='core-storage-desc']/parent::div",
@@ -4664,6 +4696,7 @@ locators = {
         "external_systems": external_systems,
         "data_foundation_overview": data_foundation_overview,
         "attach_storage": attach_storage,
+        "autoscaling": configure_autoscaling,
         "virtualmachine": virtualmachine,
         "fusion_access_storage_cluster": fusion_access_storage_cluster,
         "configure_performance": configure_performance,

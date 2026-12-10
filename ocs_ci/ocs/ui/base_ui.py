@@ -188,6 +188,9 @@ class BaseUI:
         self.attach_storage_loc = self.deep_get(
             locators_for_current_ocp_version(), "attach_storage"
         )
+        self.autoscaling_loc = self.deep_get(
+            locators_for_current_ocp_version(), "autoscaling"
+        )
         self.vm_loc = self.deep_get(
             locators_for_current_ocp_version(), "virtualmachine"
         )
@@ -546,21 +549,46 @@ class BaseUI:
                 is not found.
 
         """
-        toast_xpath = self.generic_locators["toast_alert"][0]
-        title_xpath = self.generic_locators["toast_alert_title"][0]
-        description_xpath = self.generic_locators["toast_alert_description"][0]
-        by = self.generic_locators["toast_alert"][1]
-        matching_toast = f"{toast_xpath}[{title_xpath}[contains(., '{expected_text}')]]"
-
         logger.info(f"Wait for toast containing '{expected_text}'")
+        # Toasts are short-lived (~8s) and the page often reloads underneath them
+        # after an action, which re-mounts the toast node. A multi-step Selenium
+        # read (match -> read title -> read description) can hit the element mid
+        # re-render and raise StaleElementReferenceException. Read the toast in a
+        # single, atomic execute_script instead: it returns textContent directly,
+        # so there is no element to go stale, and it is fast even during churn.
+        read_toast_js = """
+            const expected = arguments[0];
+            const groups = document.querySelectorAll(
+                "[data-test='toast-notifications'], "
+                + "[class*='c-alert-group'][class*='m-toast']"
+            );
+            for (const group of groups) {
+                const alerts = group.querySelectorAll(
+                    "[class*='c-alert']:not([class*='c-alert__'])"
+                );
+                for (const alert of alerts) {
+                    const titleEl = alert.querySelector("[class*='c-alert__title']");
+                    if (titleEl && titleEl.textContent.includes(expected)) {
+                        const descEl = alert.querySelector(
+                            "[class*='c-alert__description']"
+                        );
+                        return [
+                            titleEl.textContent.trim(),
+                            descEl ? descEl.textContent.trim() : "",
+                        ];
+                    }
+                }
+            }
+            return null;
+        """
+
+        def _read(driver):
+            return driver.execute_script(read_toast_js, expected_text)
+
         try:
-            # Read the toast here. The shared visible-wait falls back to a
-            # slow locator search, and Save leaves the page before it ends.
-            element = WebDriverWait(self.driver, timeout, poll_frequency=0.2).until(
-                ec.visibility_of_element_located((by, matching_toast))
-            )
-            title = element.find_element(by, title_xpath).text
-            description = element.find_element(by, description_xpath).text
+            title, description = WebDriverWait(
+                self.driver, timeout, poll_frequency=0.3
+            ).until(_read)
         except TimeoutException:
             screenshot_name = (
                 "toast_not_found_" + expected_text.replace(" ", "_").lower()
