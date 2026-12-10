@@ -168,6 +168,9 @@ class TestCnvApplicationMDR:
         time.sleep(wait_time)
 
         # Shutting down primary cluster nodes
+        set_current_primary_cluster_context(
+            self.wl_namespace, cnv_workloads[0].workload_type
+        )
         node_objs = get_node_objs()
         if primary_cluster_down:
             logger.info("Stopping primary cluster nodes")
