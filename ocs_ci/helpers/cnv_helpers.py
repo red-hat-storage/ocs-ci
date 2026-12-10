@@ -12,9 +12,10 @@ import string
 
 from ocs_ci.helpers.helpers import create_unique_resource_name, create_resource
 from ocs_ci.ocs import constants, cluster
-from ocs_ci.ocs.exceptions import CommandFailed
+from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.utility import templating
+from ocs_ci.utility.utils import TimeoutSampler
 from ocs_ci.helpers.helpers import (
     create_ocs_object_from_kind_and_name,
 )
@@ -598,6 +599,143 @@ def log_hotplug_debug_info(vm_name, namespace, volume_name=None):
             )
     except CommandFailed as ex:
         logger.warning(f"Failed to get the hotplug attachment pods: {ex}")
+
+
+def shorten_hotplug_pvc_name(pvc_name):
+    """
+    Trim a PVC name so that it is safe to use as a hotplug volume name.
+
+    Hotplug PVC names are kept short by convention in the CNV tests, see
+    constants.MAX_HOTPLUG_PVC_NAME_LEN.
+
+    Args:
+        pvc_name (str): The PVC name to trim
+
+    Returns:
+        str: Trimmed PVC name, without a trailing '-'
+
+    """
+    return pvc_name[: constants.MAX_HOTPLUG_PVC_NAME_LEN].rstrip("-")
+
+
+def wait_for_hotplug_stage(
+    func,
+    description,
+    vm_obj,
+    pvc_name,
+    expected_value=True,
+    timeout=300,
+    soft=False,
+):
+    """
+    Wait for a single stage of a hotplug/unplug operation to complete.
+
+    On timeout the state of the VM, of the VMI and of the hotplug attachment
+    pods is logged, so the stage which the operation got stuck in is visible
+    directly in the test log.
+
+    Args:
+        func (function): Function to sample, it has to return a bool
+        description (str): Description of the stage, used in the error message
+        vm_obj (VirtualMachine): The VM the operation is performed on
+        pvc_name (str): Name of the PVC the operation is performed on
+        expected_value (bool): The value the function is expected to return
+        timeout (int): Time in seconds to wait for the expected value
+        soft (bool): If True, a timeout is only reported, the operation is not
+            failed. Used for the intermediate stages, which are tracked to tell
+            where a hotplug got stuck, while the state of the guest stays the
+            single source of truth.
+
+    Returns:
+        bool: True if the stage completed within the timeout
+
+    Raises:
+        AssertionError: If the stage does not complete within the timeout and
+            soft is False
+
+    """
+    logger.info(f"Waiting for {description} (up to {timeout}s)")
+    sample = TimeoutSampler(timeout=timeout, sleep=5, func=func)
+    try:
+        sample.wait_for_func_value(value=expected_value)
+    except TimeoutExpiredError:
+        log_hotplug_debug_info(
+            vm_name=vm_obj.name, namespace=vm_obj.namespace, volume_name=pvc_name
+        )
+        message = f"Timed out after {timeout}s waiting for {description}"
+        if not soft:
+            raise AssertionError(message)
+        logger.warning(message)
+        return False
+    logger.info(f"Completed: {description}")
+    return True
+
+
+def verify_hotplug_stages(vm_obj, pvc_name, before_disks, persist):
+    """
+    Verify that a hotplugged PVC reached the guest of the VM.
+
+    The volume is followed through every stage of the hotplug, which makes a
+    failure point to the component which did not do its part:
+    VM spec (only with --persist) -> VMI spec -> VMI volume status -> guest.
+    Only the guest decides whether the hotplug succeeded, the intermediate
+    stages are tracked for the debuggability of a failure.
+
+    Args:
+        vm_obj (VirtualMachine): The VM the PVC is hotplugged to
+        pvc_name (str): Name of the hotplugged PVC
+        before_disks (str): Output of 'lsblk -o NAME,SIZE,MOUNTPOINT -P'
+            collected before the hotplug
+        persist (bool): True if the volume was hotplugged with --persist
+
+    Raises:
+        AssertionError: If the disk does not show up in the guest of the VM
+
+    """
+    if persist:
+        wait_for_hotplug_stage(
+            func=lambda: verifyvolume(
+                vm_obj.name, volume_name=pvc_name, namespace=vm_obj.namespace
+            ),
+            description=f"PVC '{pvc_name}' to show up in the spec of VM "
+            f"'{vm_obj.name}'",
+            vm_obj=vm_obj,
+            pvc_name=pvc_name,
+            timeout=120,
+            soft=True,
+        )
+
+    wait_for_hotplug_stage(
+        func=lambda: verify_volume_in_vmi(
+            vm_obj.name, volume_name=pvc_name, namespace=vm_obj.namespace
+        ),
+        description=f"PVC '{pvc_name}' to be propagated to the running VMI "
+        f"'{vm_obj.name}'",
+        vm_obj=vm_obj,
+        pvc_name=pvc_name,
+        timeout=120,
+        soft=True,
+    )
+
+    wait_for_hotplug_stage(
+        func=lambda: is_hotplug_volume_ready(
+            vm_obj.name, volume_name=pvc_name, namespace=vm_obj.namespace
+        ),
+        description=f"PVC '{pvc_name}' to reach the "
+        f"'{constants.HOTPLUG_VOLUME_READY_PHASE}' phase on VMI "
+        f"'{vm_obj.name}'",
+        vm_obj=vm_obj,
+        pvc_name=pvc_name,
+        soft=True,
+    )
+
+    wait_for_hotplug_stage(
+        func=lambda: verify_hotplug(vm_obj=vm_obj, disks_before_hotplug=before_disks),
+        description=f"the disk of PVC '{pvc_name}' to show up in the guest of "
+        f"VM '{vm_obj.name}'",
+        vm_obj=vm_obj,
+        pvc_name=pvc_name,
+    )
 
 
 def expand_pvc_and_verify(vm_obj, new_size):

@@ -807,6 +807,10 @@ VM_DATAVOLUME = "DataVolume"
 HOTPLUG_VOLUME_READY_PHASE = "Ready"
 # Label of the KubeVirt hotplug volume attachment pods
 HOTPLUG_DISK_LABEL = "kubevirt.io=hotplug-disk"
+# Length the PVC names used as hotplug volumes are trimmed to. Follows the
+# convention already used by test_vm_hotplug_unplug.py, where hotplug PVC names
+# are truncated to 35 characters.
+MAX_HOTPLUG_PVC_NAME_LEN = 35
 
 # CNV VM source images:
 CNV_FEDORA_SOURCE = "docker://quay.io/containerdisks/fedora:latest"
