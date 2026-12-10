@@ -15,6 +15,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     skipif_bm,
     skipif_managed_service,
     skipif_hci_provider_and_client,
+    skipif_ocs_version,
 )
 from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
 from ocs_ci.helpers import storage_auto_scaler as sas
@@ -49,6 +50,7 @@ class TestToastAutoscaling:
     @skipif_bm
     @skipif_managed_service
     @skipif_hci_provider_and_client
+    @skipif_ocs_version("<5.1")
     def test_autoscaling_toast(self, setup_ui_class, no_autoscaler):
         """
         Full lifecycle of Automatic Capacity Scaling via the UI:
