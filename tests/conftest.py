@@ -77,8 +77,10 @@ from ocs_ci.ocs.cnv.virtual_machine import VirtualMachine, VMCloner
 from ocs_ci.ocs.dr.dr_workload import (
     BusyBox,
     BusyBox_AppSet,
+    Complex_AppSet,
     CnvWorkload,
     BusyboxDiscoveredApps,
+    ComplexDiscoveredApps,
     CnvWorkloadDiscoveredApps,
 )
 from ocs_ci.ocs.exceptions import (
@@ -8184,6 +8186,7 @@ def create_workload_factory():
         switch_ctx=None,
         skip_mirroring_validation=False,
         custom_sc=False,
+        workloads=None,
     ):
         """
         Args:
@@ -8247,23 +8250,68 @@ def create_workload_factory():
         for index in range(num_of_appset):
             workload_key = "dr_workload_appset"
             is_mdr_specific = ocsci_config.ENV_DATA.get(workload_key, False)
-            if pvc_interface == constants.CEPHFILESYSTEM and custom_sc:
+            is_complex = False
+            complex_workload_names = [
+                "complex",
+                "postgres",
+                "postgres-wal",
+                "redis",
+                "rabbitmq",
+                "kafka",
+                "orders",
+                "shared-files",
+            ]
+            if workloads in complex_workload_names or (
+                isinstance(workloads, str)
+                and (workloads.startswith("complex") or workloads.startswith("cx-"))
+            ):
+                is_complex = True
+                workload_key = f"dr_workload_appset_complex_{interface}"
+            elif pvc_interface == constants.CEPHFILESYSTEM and custom_sc:
                 workload_key = "dr_workload_appset_with_custom_pool"
             else:
                 workload_key = "dr_workload_appset"
             if (
                 ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
             ) or (not is_mdr_specific):
-                workload_key += f"_{interface}"
-            workload_details = ocsci_config.ENV_DATA[workload_key][index]
-            workload = BusyBox_AppSet(
+                if not workload_key.endswith(f"_{interface}"):
+                    workload_key += f"_{interface}"
+
+            workload_details_list = ocsci_config.ENV_DATA[workload_key]
+            if is_complex and workloads not in ["complex", "complex_workloads"]:
+                target_workload = (
+                    workloads.replace("cx-", "")
+                    .replace("-rbd", "")
+                    .replace("-cephfs", "")
+                )
+                filtered = [
+                    w
+                    for w in workload_details_list
+                    if target_workload in w["name"]
+                    or target_workload in w["workload_dir"]
+                ]
+                if filtered:
+                    workload_details_list = filtered
+
+            workload_details = workload_details_list[index]
+            appset_cls = (
+                Complex_AppSet
+                if is_complex
+                or "complex" in workload_key
+                or "complex" in workload_details.get("name", "")
+                else BusyBox_AppSet
+            )
+            workload = appset_cls(
+                name=workload_details.get("name"),
                 workload_dir=workload_details["workload_dir"],
                 workload_pod_count=workload_details["pod_count"],
                 workload_pvc_count=workload_details["pvc_count"],
                 workload_placement_name=workload_details[
                     "dr_workload_app_placement_name"
                 ],
-                workload_pvc_selector=workload_details["dr_workload_app_pvc_selector"],
+                workload_pvc_selector=workload_details.get(
+                    "dr_workload_app_pvc_selector"
+                ),
                 appset_model=appset_model,
                 pvc_interface=pvc_interface,
                 workload_path=workload_details.get(
@@ -8316,6 +8364,7 @@ def create_workload_factory():
         switch_ctx=None,
         skip_mirroring_validation=False,
         custom_sc=False,
+        workloads=None,
     ):
         return _create_resources(
             num_of_subscription,
@@ -8325,6 +8374,7 @@ def create_workload_factory():
             switch_ctx,
             skip_mirroring_validation,
             custom_sc,
+            workloads=workloads,
         )
 
     return factory, _teardown
@@ -8828,7 +8878,49 @@ def discovered_apps_dr_workload(request):
             else:
                 workload_key = "dr_workload_discovered_apps_mongodb_rbd"
 
+        is_complex = False
+        complex_workload_names = [
+            "complex",
+            "postgres",
+            "postgres-wal",
+            "redis",
+            "rabbitmq",
+            "kafka",
+            "orders",
+            "shared-files",
+        ]
+        if workloads in complex_workload_names or (
+            isinstance(workloads, str)
+            and (workloads.startswith("complex") or workloads.startswith("cx-"))
+        ):
+            is_complex = True
+            if pvc_interface == constants.CEPHFILESYSTEM:
+                workload_key = "dr_workload_discovered_apps_complex_cephfs"
+            else:
+                workload_key = "dr_workload_discovered_apps_complex_rbd"
+
         workload_details_list = ocsci_config.ENV_DATA[workload_key]
+        if is_complex and workloads not in ["complex", "complex_workloads"]:
+            target_workload = (
+                workloads.replace("cx-", "").replace("-rbd", "").replace("-cephfs", "")
+            )
+            filtered = [
+                w
+                for w in workload_details_list
+                if target_workload in w["name"] or target_workload in w["workload_dir"]
+            ]
+            if filtered:
+                workload_details_list = filtered
+
+        workload_cls = (
+            ComplexDiscoveredApps
+            if (
+                is_complex
+                or workload_key.startswith("dr_workload_discovered_apps_complex_")
+            )
+            else BusyboxDiscoveredApps
+        )
+
         if pvc_interface == constants.CEPHBLOCKPOOL:
             pvc_type = constants.RBD_INTERFACE
         elif pvc_interface == constants.CEPHFILESYSTEM:
@@ -8841,7 +8933,8 @@ def discovered_apps_dr_workload(request):
                     + "-"
                     + pvc_type
                 )
-                workload = BusyboxDiscoveredApps(
+                workload = workload_cls(
+                    name=workload_details.get("name"),
                     workload_dir=workload_details["workload_dir"],
                     workload_pod_count=workload_details["pod_count"],
                     workload_pvc_count=workload_details["pvc_count"],
@@ -8866,6 +8959,7 @@ def discovered_apps_dr_workload(request):
                         "dr_workload_app_placement_name"
                     ],
                     discovered_apps_multi_ns=multi_ns,
+                    pvc_interface=pvc_interface,
                 )
 
                 if multi_ns:
@@ -8919,7 +9013,8 @@ def discovered_apps_dr_workload(request):
                     + "-"
                     + pvc_type
                 )
-                workload = BusyboxDiscoveredApps(
+                workload = workload_cls(
+                    name=workload_details.get("name"),
                     workload_dir=workload_details["workload_dir"],
                     workload_pod_count=workload_details["pod_count"],
                     workload_pvc_count=workload_details["pvc_count"],
