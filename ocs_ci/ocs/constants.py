@@ -803,6 +803,10 @@ VM_VOLUME_PVC = "PVC"
 VM_VOLUME_DV = "DV"
 VM_VOLUME_DVT = "DVT"
 VM_DATAVOLUME = "DataVolume"
+# Phase reported in vmi.status.volumeStatus once a hotplugged volume is usable
+HOTPLUG_VOLUME_READY_PHASE = "Ready"
+# Label of the KubeVirt hotplug volume attachment pods
+HOTPLUG_DISK_LABEL = "kubevirt.io=hotplug-disk"
 
 # CNV VM source images:
 CNV_FEDORA_SOURCE = "docker://quay.io/containerdisks/fedora:latest"

@@ -446,6 +446,160 @@ def verify_hotplug(vm_obj, disks_before_hotplug):
         return False
 
 
+def get_vmi_data(vm_name, namespace):
+    """
+    Get the VirtualMachineInstance (VMI) data of a VM.
+
+    Args:
+        vm_name (str): Name of the virtual machine (the VMI has the same name)
+        namespace (str): Namespace of the virtual machine
+
+    Returns:
+        dict: VMI data, empty dict if the VMI does not exist
+
+    """
+    try:
+        return OCP(kind=constants.VIRTUAL_MACHINE_INSTANCE, namespace=namespace).get(
+            resource_name=vm_name
+        )
+    except CommandFailed as ex:
+        logger.warning(f"Failed to get VMI {vm_name} in namespace {namespace}: {ex}")
+        return {}
+
+
+def verify_volume_in_vmi(vm_name, volume_name, namespace):
+    """
+    Verify that a volume (PVC) is present in the spec of the running VMI.
+
+    The VM spec (checked by verifyvolume) is only the desired state. A hotplug
+    request is effective only once it is propagated to the VMI, so this check is
+    the one which tells whether the volume reached the running VM.
+
+    Args:
+        vm_name (str): Name of the virtual machine
+        volume_name (str): Name of the volume (PVC) to verify
+        namespace (str): Virtual Machine Namespace
+
+    Returns:
+        bool: True if the volume (PVC) is found in the VMI spec, False otherwise
+
+    """
+    vmi_data = get_vmi_data(vm_name=vm_name, namespace=namespace)
+    for volume in vmi_data.get("spec", {}).get("volumes", []):
+        claim_name = volume.get("persistentVolumeClaim", {}).get("claimName")
+        if volume_name in (volume.get("name"), claim_name):
+            logger.info(f"Volume {volume_name} is present in the VMI {vm_name} spec")
+            return True
+    logger.info(f"Volume {volume_name} is not present in the VMI {vm_name} spec")
+    return False
+
+
+def get_vmi_volume_status(vm_name, volume_name, namespace):
+    """
+    Get the status of a specific volume from the VMI status.
+
+    Args:
+        vm_name (str): Name of the virtual machine
+        volume_name (str): Name of the volume (PVC)
+        namespace (str): Virtual Machine Namespace
+
+    Returns:
+        dict: The volumeStatus entry of the volume, empty dict if not found
+
+    """
+    vmi_data = get_vmi_data(vm_name=vm_name, namespace=namespace)
+    for volume_status in vmi_data.get("status", {}).get("volumeStatus", []):
+        claim_name = volume_status.get("persistentVolumeClaimInfo", {}).get("claimName")
+        if volume_name in (volume_status.get("name"), claim_name):
+            return volume_status
+    return {}
+
+
+def is_hotplug_volume_ready(vm_name, volume_name, namespace):
+    """
+    Check whether a hotplugged volume reached the 'Ready' phase on the VMI.
+
+    Args:
+        vm_name (str): Name of the virtual machine
+        volume_name (str): Name of the volume (PVC)
+        namespace (str): Virtual Machine Namespace
+
+    Returns:
+        bool: True if the volume phase is Ready, False otherwise
+
+    """
+    volume_status = get_vmi_volume_status(
+        vm_name=vm_name, volume_name=volume_name, namespace=namespace
+    )
+    phase = volume_status.get("phase")
+    logger.info(
+        f"Volume {volume_name} phase on VMI {vm_name}: {phase}, "
+        f"reason: {volume_status.get('reason')}, "
+        f"message: {volume_status.get('message')}"
+    )
+    return phase == constants.HOTPLUG_VOLUME_READY_PHASE
+
+
+def log_hotplug_debug_info(vm_name, namespace, volume_name=None):
+    """
+    Log the data needed to debug a failed hotplug/unplug operation.
+
+    Logs the volume related part of the VM spec and of the VMI spec/status
+    together with the state of the hotplug attachment pods, so a failure can be
+    root caused from the test logs without the must-gather.
+
+    Args:
+        vm_name (str): Name of the virtual machine
+        namespace (str): Virtual Machine Namespace
+        volume_name (str): Name of the volume (PVC) involved in the operation
+
+    """
+    logger.info(
+        f"Collecting hotplug debug info for VM {vm_name} in namespace {namespace}, "
+        f"volume: {volume_name}"
+    )
+    try:
+        vm_data = OCP(kind=constants.VIRTUAL_MACHINE, namespace=namespace).get(
+            resource_name=vm_name
+        )
+        logger.info(
+            f"VM {vm_name} spec volumes: "
+            f"{vm_data.get('spec', {}).get('template', {}).get('spec', {}).get('volumes')}"
+        )
+        logger.info(
+            f"VM {vm_name} status conditions: "
+            f"{vm_data.get('status', {}).get('conditions')}"
+        )
+        logger.info(
+            f"VM {vm_name} status volumeRequests: "
+            f"{vm_data.get('status', {}).get('volumeRequests')}"
+        )
+    except CommandFailed as ex:
+        logger.warning(f"Failed to get VM {vm_name}: {ex}")
+
+    vmi_data = get_vmi_data(vm_name=vm_name, namespace=namespace)
+    logger.info(
+        f"VMI {vm_name} spec volumes: {vmi_data.get('spec', {}).get('volumes')}"
+    )
+    logger.info(
+        f"VMI {vm_name} status volumeStatus: "
+        f"{vmi_data.get('status', {}).get('volumeStatus')}"
+    )
+
+    try:
+        pods_data = OCP(kind=constants.POD, namespace=namespace).get(
+            selector=constants.HOTPLUG_DISK_LABEL
+        )
+        for pod_data in pods_data.get("items", []):
+            logger.info(
+                f"Hotplug attachment pod {pod_data['metadata']['name']} phase: "
+                f"{pod_data.get('status', {}).get('phase')}, "
+                f"conditions: {pod_data.get('status', {}).get('conditions')}"
+            )
+    except CommandFailed as ex:
+        logger.warning(f"Failed to get the hotplug attachment pods: {ex}")
+
+
 def expand_pvc_and_verify(vm_obj, new_size):
     """
     Expands the PVC for a VM and verifies the new size of pvc from inside the VM.
