@@ -7,7 +7,6 @@ using the new multi-step creation wizard
 
 import logging
 import os
-import time
 
 import pexpect
 import pytest
@@ -1115,12 +1114,10 @@ class TestVirtualMachineLifecycle(ManageTest):
         )
         logger.info("-" * 80)
         self.base_ui.page_has_loaded()
-        logger.info("Waiting 30 s for cloned VM detail page to fully render...")
-        time.sleep(30)
-        self.base_ui.page_has_loaded()
         self.base_ui.take_screenshot("clone_test_clone_vm_detail")
 
-        # If Running within 4 min — proceed. If Stopped — start via Actions > Control > Start.
+        # Polls for the Running/Stopped status badge (up to 6 min)
+        # If Running — proceed. If Stopped — start via Actions > Control > Start.
         self.vm_ui.ensure_cloned_vm_running()
         self.base_ui.take_screenshot("clone_test_clone_vm_running")
         logger.info(f"Cloned VM '{clone_vm_name}' is now Running — PASS")
