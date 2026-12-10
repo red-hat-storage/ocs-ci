@@ -11127,6 +11127,13 @@ def setup_cnv(request):
         if not cnv_obj.post_install_verification():
             installed = True
             cnv_obj.deploy_cnv()
+        else:
+            # CNV is already installed on the cluster, so deploy_cnv() - the
+            # only place which downloads the virtctl binary - is skipped. The
+            # binary is still needed by the tests themselves (ssh into the VMs,
+            # hotplug of volumes, ...) and the bin dir is not guaranteed to
+            # survive between runs, so make sure virtctl is available.
+            get_virtctl_tool()
 
     finally:
 
