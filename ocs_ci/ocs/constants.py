@@ -202,6 +202,12 @@ DB_CLEANER_INTERVAL = CONFIG_JS_PREFIX + "DB_CLEANER_CYCLE"
 DB_CLEANER_MAX_TOTAL_DOCS = CONFIG_JS_PREFIX + "DB_CLEANER_MAX_TOTAL_DOCS"
 OBJECT_RECLAIMER_INTERVAL = CONFIG_JS_PREFIX + "OBJECT_RECLAIMER_EMPTY_DELAY"
 SCRUBBER_INTERVAL = CONFIG_JS_PREFIX + "SCRUBBER_RESTART_DELAY"
+NSFS_GLACIER_ENABLED = CONFIG_JS_PREFIX + "NSFS_GLACIER_ENABLED"
+ARCHIVE_TARGET_BUCKET_CHECK_ENABLED = (
+    CONFIG_JS_PREFIX + "ARCHIVE_TARGET_BUCKET_CHECK_ENABLED"
+)
+RESTORE_WORKER_EMPTY_DELAY = CONFIG_JS_PREFIX + "RESTORE_WORKER_EMPTY_DELAY"
+RESTORE_WORKER_INACTIVE_DELAY = CONFIG_JS_PREFIX + "RESTORE_WORKER_INACTIVE_DELAY"
 
 
 # Resources / Kinds
@@ -1191,6 +1197,8 @@ MCG_NAMESPACESTORE_YAML = os.path.join(TEMPLATE_MCG_DIR, "NamespaceStore.yaml")
 PV_BACKINGSTORE_YAML = os.path.join(TEMPLATE_MCG_DIR, "PVBackingStore.yaml")
 
 MCG_BUCKETCLASS_YAML = os.path.join(TEMPLATE_MCG_DIR, "BucketClass.yaml")
+
+NSFS_RESTORE_XATTR_SCRIPT = os.path.join(TEMPLATE_MCG_DIR, "nsfs_restore_xattr.py")
 
 AWS_BUCKET_LOG_TEMPLATE = os.path.join(TEMPLATE_MCG_DIR, "aws-bucket-log-template")
 
@@ -2299,6 +2307,16 @@ VM_DEFAULT_NETWORK = "VM Network"
 # terraform haproxy service
 TERRAFORM_HAPROXY_SERVICE = os.path.join(VSPHERE_DIR, "lb/haproxy.service")
 
+# haproxy image used by the openshift-installer for the vSphere UPI load
+# balancer unit (upi/vsphere/lb/haproxy.service). Used up to OCP 4.17, it is
+# part of the OCP release payload (mirrored together with other release
+# images via `oc adm release mirror`).
+HAPROXY_LB_IMAGE_LEGACY = "quay.io/openshift/origin-haproxy-router"
+# Used from OCP 4.18 onwards (backported across all active release branches
+# around 2026-11-17). It is a standalone image, not part of the OCP release
+# payload, so for disconnected deployments it has to be mirrored separately.
+HAPROXY_LB_IMAGE = "registry.access.redhat.com/hi/haproxy:latest"
+
 # vSphere IPI related constants
 NUM_OF_VIPS = 2
 
@@ -2758,6 +2776,10 @@ NOOBAA_DB_SERVICE_ACCOUNT = NB_SERVICE_ACCOUNT_BASE.format(
 RGW_SERVICE_INTERNAL_MODE = "rook-ceph-rgw-ocs-storagecluster-cephobjectstore"
 RGW_SERVICE_EXTERNAL_MODE = "rook-ceph-rgw-ocs-external-storagecluster-cephobjectstore"
 
+# S3 UI Provider Types (matches odf-console S3ProviderType enum)
+S3_PROVIDER_NOOBAA = "noobaa"
+S3_PROVIDER_RGW_INTERNAL = "rgwInternal"
+
 # Routes
 RGW_ROUTE_INTERNAL_MODE = "ocs-storagecluster-cephobjectstore"
 RGW_ROUTE_INTERNAL_MODE_SECURE = "ocs-storagecluster-cephobjectstore-secure"
@@ -3065,6 +3087,25 @@ IBM_STORAGE_SCALE_CLUSTER_NAME = "ibm-spectrum-scale"
 IBM_STORAGE_SCALE_CLUSTER_KIND = "Cluster.scale.spectrum.ibm.com"
 IBM_STORAGE_SCALE_REMOTECLUSTER_KIND = "RemoteCluster.scale.spectrum.ibm.com"
 IBM_STORAGE_SCALE_FILESYSTEM_KIND = "Filesystem.scale.spectrum.ibm.com"
+
+# VolumeGroupReplication (VGR) resources created by Ramen for every IBM Storage
+# Scale consistency group (Fusion Access Metro-DR)
+GLOBAL_VGR_PREFIX = "global-"
+# Replication states of a VGR (``spec.replicationState`` / ``status.state``)
+VGR_STATE_PRIMARY = "Primary"
+VGR_STATE_SECONDARY = "Secondary"
+VGR_VALID_STATES = (VGR_STATE_PRIMARY, VGR_STATE_SECONDARY)
+# VGR labels set by the IBM Storage Scale DR integration
+VGR_DR_STATE_LABEL = "scale.spectrum.ibm.com/dr-state"
+VGR_DR_PRIMARY_LABEL = "scale.spectrum.ibm.com/dr-primary"
+VGR_DR_PRIMARY_RELOCATED = "relocated"
+VGR_VALID_DR_STATES = (
+    "Unmounting",
+    "Unmounted",
+    "recovering",
+    "Active",
+    "passive",
+)
 # Pinned commit URL for the IBM Storage Scale MCO (Machine Config Operator)
 # manifest. The URL is not stable and is expected to change over time.
 IBM_STORAGE_SCALE_MCO_URL = (
@@ -3204,6 +3245,7 @@ RHV_DISK_INTERFACE_VIRTIO_SCSI = "VIRTIO_SCSI"
 PLACEMENT_BUCKETCLASS = "placement-bucketclass"
 AWS_S3_ENDPOINT = "https://s3.amazonaws.com"
 NAMESPACE_FILESYSTEM = "nsfs"
+ARCHIVE_PLATFORM = "archive"
 
 
 # Cosbench constants
@@ -4412,3 +4454,74 @@ MCG_PV_POOL_NUM_VOLUMES = {
     "dev-env": 1,
     "mini-env": 1,
 }
+
+# MCG core image hardening (RHSTOR-9530): the hardened mcg-core-rhel9 image, the
+# components expected to run it, and the tools/paths it removed vs. must keep.
+
+# Image-name substring used to find the pods/containers running the mcg-core image
+MCG_CORE_IMAGE_NAME_SUBSTRING = "mcg-core-rhel9"
+
+# Pod-name substrings of the components expected to run the mcg-core image
+MCG_CORE_IMAGE_EXPECTED_POD_COMPONENTS = [
+    "noobaa-core",
+    "noobaa-endpoint",
+    "noobaa-bg-workers",
+]
+
+# Vendored librdkafka tree; the hardening dropped its build leftovers (below) but
+# kept the tree itself, so its presence is a positive control for those checks
+MCG_CORE_IMAGE_LIBRDKAFKA_DIR = (
+    "/root/node_modules/noobaa-core/node_modules/node-rdkafka/deps/librdkafka"
+)
+
+# Non-essential tools the hardening removed
+MCG_CORE_HARDENING_FORBIDDEN_BINARIES = [
+    "npm",
+    "strace",
+    "wget",
+    "nc",
+    "oc",
+    "kubectl",
+    "tar",
+]
+
+# librdkafka build leftovers (C sources and examples) the hardening removed
+MCG_CORE_HARDENING_FORBIDDEN_ARTIFACT_DIRS = [
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/src",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/examples",
+]
+
+# Packaging archive left in /tmp after extraction, which the hardening removed
+MCG_CORE_HARDENING_NVA_TAR_GLOB = "/tmp/noobaa-NVA.tar*"
+
+# Essential tools that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_BINARIES = [
+    "bash",
+    "sh",
+    "node",
+    "cat",
+    "grep",
+    "awk",
+    "sed",
+    "date",
+    "mv",
+    "rm",
+    "cp",
+    "mkdir",
+    "chmod",
+    "touch",
+    "ls",
+    "find",
+    "kill",
+    "sleep",
+    "base64",
+    "openssl",
+]
+
+# Essential paths that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_PATHS = [
+    "/usr/sbin/rsyslogd",
+    "/usr/sbin/logrotate",
+    "/usr/local/bin/node",
+    "/root/node_modules/noobaa-core/build/Release",
+]
