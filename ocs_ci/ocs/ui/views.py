@@ -1204,6 +1204,26 @@ acm_page_nav_420 = {
     ),
 }
 
+acm_page_nav_422 = {
+    # PF6: button text lives in a child span, so match on the span text
+    "Infrastructure": (
+        "//button[normalize-space()='Infrastructure'"
+        " or .//span[normalize-space()='Infrastructure']]",
+        By.XPATH,
+    ),
+    # PF6: Data Services button text lives in a child span
+    "data-services": (
+        "//button[normalize-space()='Data Services'"
+        " or .//span[normalize-space()='Data Services']]",
+        By.XPATH,
+    ),
+    # PF6: cluster status is a button whose text is inside pf-v6-c-button__text span
+    "cluster_status_check": (
+        "//button[normalize-space()='{0}'" " or .//span[normalize-space()='{0}']]",
+        By.XPATH,
+    ),
+}
+
 acm_configuration = {
     "cluster-sets": (
         "//a[normalize-space()='Cluster sets'] | //button[.//span[normalize-space()='Cluster sets']]",
@@ -4327,6 +4347,100 @@ external_systems = {
         By.XPATH,
     ),
 }
+
+configure_performance = {
+    "core_storage_section": (
+        "//small[@id='core-storage-desc']/parent::div",
+        By.XPATH,
+    ),
+    "mcg_section": (
+        "//small[@id='mcg-performance-desc']/parent::div",
+        By.XPATH,
+    ),
+    "mcg_select_profile_button": (
+        "//button[contains(@class, 'c-menu-toggle') and contains(@aria-label, 'Object Gateway profile')]",
+        By.XPATH,
+    ),
+    "core_storage_select_profile_button": (
+        "//button[contains(@class, 'c-menu-toggle') and contains(@aria-label, 'performance mode from the list')]",
+        By.XPATH,
+    ),
+    "profile_menu_option": (
+        "//li[contains(@class, 'c-menu__list-item')]"
+        "//button[contains(translate(normalize-space(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', "
+        "'abcdefghijklmnopqrstuvwxyz'), '{}')]",
+        By.XPATH,
+    ),
+    "save_button": (
+        "//button[normalize-space()='Save']",
+        By.XPATH,
+    ),
+    "cancel_button": (
+        "//button[normalize-space()='Cancel']",
+        By.XPATH,
+    ),
+    "node_item": (
+        ".//div[contains(@class, 'node')]",
+        By.XPATH,
+    ),
+    "node_name": (
+        ".//*[contains(@class, 'node-name')]",
+        By.XPATH,
+    ),
+    "node_selection_option": (
+        ".//input[@type='checkbox']",
+        By.XPATH,
+    ),
+}
+
+# Agnostic DR — locators for the ACM "Create DRPolicy" wizard
+# (3rd-party / mock-storage path, no ODF storage cluster required)
+agnostic_dr_page = {
+    # Policies tab: open wizard
+    "create-drpolicy-btn": (
+        "//button[.//span[normalize-space()='Create DRPolicy']]",
+        By.XPATH,
+    ),
+    # Step 1: policy name + cluster selection
+    "drpolicy-name-input": ("#policy-name", By.CSS_SELECTOR),
+    "cluster-row-checkbox": (
+        "//tr[td[normalize-space()='{}']]//td[1]/label/input",
+        By.XPATH,
+    ),
+    "scheduling-interval-input": (
+        "input[aria-label='Input'][type='number']",
+        By.CSS_SELECTOR,
+    ),
+    # S3 profile — cluster 1 (c1-* fields)
+    "c1-bucket-name": ("#c1-bucketName", By.CSS_SELECTOR),
+    "c1-endpoint": ("#c1-endpoint", By.CSS_SELECTOR),
+    "c1-access-key-id": ("#c1-accessKeyId", By.CSS_SELECTOR),
+    "c1-secret-key": ("#c1-secretKey", By.CSS_SELECTOR),
+    "c1-region": ("#c1-region", By.CSS_SELECTOR),
+    "c1-s3-profile-name": ("#c1-s3ProfileName", By.CSS_SELECTOR),
+    # S3 profile — cluster 2 (c2-* fields)
+    "c2-bucket-name": ("#c2-bucketName", By.CSS_SELECTOR),
+    "c2-endpoint": ("#c2-endpoint", By.CSS_SELECTOR),
+    "c2-access-key-id": ("#c2-accessKeyId", By.CSS_SELECTOR),
+    "c2-secret-key": ("#c2-secretKey", By.CSS_SELECTOR),
+    "c2-region": ("#c2-region", By.CSS_SELECTOR),
+    "c2-s3-profile-name": ("#c2-s3ProfileName", By.CSS_SELECTOR),
+    # Submit wizard
+    "drpolicy-create-btn": (
+        "//button[.//span[normalize-space()='Create']]",
+        By.XPATH,
+    ),
+}
+
+storage_cluster_locators = {
+    "configure_performance_button": (
+        "//button[normalize-space()='Configure performance profiles']",
+        By.XPATH,
+    ),
+    "kebab_storage_cluster": ("//button[@data-test='kebab-button']", By.XPATH),
+}
+
+
 locators = {
     "4.22": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},
@@ -4374,7 +4488,9 @@ locators = {
             **acm_configuration_4_20,
             **acm_configuration_4_21,
             **acm_configuration_4_22,
+            **acm_page_nav_422,
         },
+        "agnostic_dr_page": agnostic_dr_page,
         "validation": {
             **validation,
             **validation_4_8,
