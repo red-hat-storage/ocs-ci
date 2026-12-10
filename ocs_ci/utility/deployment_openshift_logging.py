@@ -21,6 +21,7 @@ from ocs_ci.utility.utils import (
     exec_cmd,
     TimeoutSampler,
 )
+from ocs_ci.ocs.resources.objectbucket import wait_for_obc_phase
 from ocs_ci.ocs.resources.packagemanifest import PackageManifest
 from ocs_ci.ocs.resources.csv import CSV, get_csvs_start_with_prefix
 from ocs_ci.helpers.helpers import (
@@ -200,31 +201,6 @@ def get_lokistack_subscription():
     else:
         logger.info("Creation of subscription for lokistack failed")
     return bool(lo_sub)
-
-
-def get_obc():
-    """
-    Checking for successful creation of OBC for providing s3 object storage for lokistack.
-
-    Returns:
-        bool:  The return value. True for success  if obc created, False otherwise.
-
-    """
-
-    obc_obj = ocp.OCP(
-        kind=constants.OBC, namespace=constants.OPENSHIFT_LOGGING_NAMESPACE
-    )
-
-    obc_info = obc_obj.get(out_yaml_format=True)
-    obc = obc_obj.check_resource_existence(
-        resource_name=constants.OBJECT_BUCKET_CLAIM,
-        should_exist=True,
-        timeout=200,
-    )
-    logger.info("OBC is created successfully")
-    if obc:
-        logger.info(obc_info)
-    return bool(obc)
 
 
 def get_secret_to_lokistack():
@@ -623,7 +599,12 @@ def install_logging(skip_resource_exists=False):
     obc_yaml["spec"]["storageClassName"] = get_storage_class_for_logging()
     helpers.create_resource(**obc_yaml)
 
-    ocp_logging_obj.get_obc()
+    wait_for_obc_phase(
+        obc_name=constants.OBJECT_BUCKET_CLAIM,
+        namespace=constants.OPENSHIFT_LOGGING_NAMESPACE,
+        phase=constants.STATUS_BOUND,
+        timeout=300,
+    )
 
     # Wait for ConfigMap to be created by OBC provisioner and for
     # BUCKET_NAME / BUCKET_HOST to be populated by the provisioner.
@@ -640,7 +621,8 @@ def install_logging(skip_resource_exists=False):
             f"{constants.OPENSHIFT_LOGGING_NAMESPACE} within the timeout"
         )
 
-    cm_dict = None
+    # TimeoutSampler raises TimeoutExpiredError if BUCKET_NAME / BUCKET_HOST
+    # are not populated within the timeout, so cm_dict is always set after the loop.
     for cm in TimeoutSampler(
         timeout=180,
         sleep=10,
@@ -651,11 +633,6 @@ def install_logging(skip_resource_exists=False):
         if data.get("BUCKET_NAME") and data.get("BUCKET_HOST"):
             cm_dict = cm
             break
-    if cm_dict is None:
-        raise ConfigMapDataNotAvailable(
-            f"ConfigMap {constants.OBJECT_BUCKET_CLAIM} exists but "
-            "BUCKET_NAME and BUCKET_HOST were not populated within the timeout"
-        )
 
     access_key_cmd = (
         f"oc get -n {constants.OPENSHIFT_LOGGING_NAMESPACE}"
