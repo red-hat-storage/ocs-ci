@@ -4249,7 +4249,6 @@ virtualmachine = {
         "//*[@role='dialog']",
         By.XPATH,
     ),
-    # --- Snapshot / Restore locators ---
     "actions_take_snapshot_option": (
         "//li//button[normalize-space(.)='Take snapshot']",
         By.XPATH,
@@ -4283,7 +4282,6 @@ virtualmachine = {
         "//button[@data-test='save-button']" "[ancestor::*[@role='dialog']]",
         By.XPATH,
     ),
-    # --- Add Volume (boot source) locators ---
     "boot_source_add_volume_button": (
         "//button[normalize-space(.)='Add volume']",
         By.XPATH,
@@ -4344,7 +4342,6 @@ virtualmachine = {
         "//span[normalize-space(text())='Clone in progress']",
         By.XPATH,
     ),
-    # --- LUN group teardown locators ---
     "storage_menu": (
         "//button[normalize-space(text())='Storage']",
         By.XPATH,
