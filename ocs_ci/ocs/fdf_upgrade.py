@@ -11,7 +11,6 @@ from ocs_ci.deployment.fusion_data_foundation import (
     FusionServiceInstance,
     run_patch_cmd,
 )
-from ocs_ci.deployment.helpers.odf_deployment_helpers import get_required_csvs
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants, defaults
 from ocs_ci.ocs.cluster import (
@@ -26,11 +25,9 @@ from ocs_ci.ocs.exceptions import (
     CSVNotFound,
     TimeoutExpiredError,
 )
-from ocs_ci.ocs.resources.csv import CSV, get_csvs_start_with_prefix
+from ocs_ci.ocs.resources.csv import get_csvs_start_with_prefix
 from ocs_ci.ocs.resources.packagemanifest import (
-    PackageManifest,
     get_packagemanifest_by_catalog_source,
-    get_selector_for_ocs_operator,
 )
 from ocs_ci.ocs.upgrade import BaseUpgrade
 from ocs_ci.utility.retry import retry
@@ -263,52 +260,6 @@ class FDFUpgrade(BaseUpgrade):
         )
         parsed_versions = self.get_parsed_versions()
         self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
-
-    def verify_fusion_access_csvs(self):
-        """
-        Verify required CSVs for Fusion Access clusters after upgrade.
-
-        Excludes Ceph-related operators (e.g. cephcsi-operator) because
-        Fusion Access clusters have no CephCluster.
-
-        """
-        skip_operators = {
-            defaults.CEPHCSI_OPERATOR,
-        }
-        ocs_operator_names = [
-            name for name in get_required_csvs() if name not in skip_operators
-        ]
-        logger.info(
-            "Fusion Access cluster — verifying required CSVs without "
-            f"Ceph operators: {ocs_operator_names}"
-        )
-        channel = config.DEPLOYMENT.get("ocs_csv_channel")
-        operator_selector = get_selector_for_ocs_operator()
-        subscription_plan_approval = config.DEPLOYMENT.get("subscription_plan_approval")
-
-        for ocs_operator_name in ocs_operator_names:
-            package_manifest = PackageManifest(
-                resource_name=ocs_operator_name,
-                selector=operator_selector,
-                subscription_plan_approval=subscription_plan_approval,
-            )
-            package_manifest.wait_for_resource(timeout=300)
-            csv_name = package_manifest.get_current_csv(channel=channel)
-            csv = CSV(resource_name=csv_name, namespace=self.namespace)
-            csv.wait_for_phase("Succeeded", timeout=720)
-
-    def verify_required_csvs(self):
-        """
-        Verify required CSVs after upgrade.
-
-        Dispatches to Fusion Access-specific verification when
-        ``DEPLOYMENT.fusion_access`` is set; otherwise uses the base
-        implementation for standard FDF deployments.
-
-        """
-        if config.DEPLOYMENT.get("fusion_access"):
-            return self.verify_fusion_access_csvs()
-        return super().verify_required_csvs()
 
     def run_upgrade(self):
         """
