@@ -2602,18 +2602,16 @@ def get_nvmeof_gateway_cr(namespace=None):
     return gateway_crs[0] if gateway_crs else None
 
 
-def get_storage_cluster_condition(condition_type, namespace=None):
+def get_storage_cluster_conditions(namespace=None):
     """
-    Get a condition of the StorageCluster by its type.
+    Get all conditions of the StorageCluster.
 
     Args:
-        condition_type (str): Type of the condition, for example
-            "ReconcileComplete"
         namespace (str): Namespace of the StorageCluster
 
     Returns:
-        dict: The condition of the given type, None if the StorageCluster does
-            not report it
+        list: Conditions of the StorageCluster, each a dict with the keys
+            type, status, reason and message
 
     Raises:
         ResourceNotFoundError: If the StorageCluster the conditions are read
@@ -2626,7 +2624,7 @@ def get_storage_cluster_condition(condition_type, namespace=None):
     if not storage_clusters:
         raise ResourceNotFoundError(
             f"No {constants.STORAGECLUSTER} found in namespace {namespace}, "
-            f"the {condition_type} condition cannot be read"
+            "the conditions cannot be read"
         )
     # A namespace can hold more than one StorageCluster, the conditions of the
     # one under test are the ones the caller asks for
@@ -2649,6 +2647,34 @@ def get_storage_cluster_condition(condition_type, namespace=None):
     else:
         storage_cluster = storage_clusters[0]
     conditions = storage_cluster.get("status", {}).get("conditions", [])
+    for condition in conditions:
+        log.debug(
+            f"{constants.STORAGECLUSTER} condition {condition.get('type')}: "
+            f"status={condition.get('status')}, reason={condition.get('reason')}, "
+            f"message={condition.get('message')}"
+        )
+    return conditions
+
+
+def get_storage_cluster_condition(condition_type, namespace=None):
+    """
+    Get a condition of the StorageCluster by its type.
+
+    Args:
+        condition_type (str): Type of the condition, for example
+            "ReconcileComplete"
+        namespace (str): Namespace of the StorageCluster
+
+    Returns:
+        dict: The condition of the given type, None if the StorageCluster does
+            not report it
+
+    Raises:
+        ResourceNotFoundError: If the StorageCluster the conditions are read
+            from is not deployed in the namespace
+
+    """
+    conditions = get_storage_cluster_conditions(namespace=namespace)
     return next(
         (
             condition
