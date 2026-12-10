@@ -75,13 +75,7 @@ class StrictQuotaBuckets:
     own bucket and everything is removed again on teardown.
     """
 
-    def __init__(self, mcg_obj):
-        """
-        Args:
-            mcg_obj (MCG): The object the NooBaa CLI commands run through
-
-        """
-        self.mcg_obj = mcg_obj
+    def __init__(self):
         self.namespace = config.ENV_DATA["cluster_namespace"]
         self.obc_names = []
         self.bucketclass_names = []
@@ -224,11 +218,11 @@ class StrictQuotaBuckets:
 
 
 @pytest.fixture
-def strict_quota_buckets(mcg_obj):
+def strict_quota_buckets():
     """
     Function scoped factory for strict quota buckets and bucket classes.
     """
-    factory = StrictQuotaBuckets(mcg_obj)
+    factory = StrictQuotaBuckets()
     yield factory
     factory.cleanup()
 
@@ -242,6 +236,9 @@ def single_endpoint_only(nb_ensure_endpoint_count):
     an upload that another has already counted as over the limit. The count is
     held down rather than only checked, because a cluster that runs more than
     one endpoint would otherwise skip these tests on every run.
+
+    MCGTest inherits a fixture that restores two endpoints, so this one depends
+    on it to make it run first and leave the count at one.
     """
     original = (
         get_storagecluster_ocp()
