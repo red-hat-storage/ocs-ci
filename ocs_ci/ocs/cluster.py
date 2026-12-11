@@ -3534,9 +3534,7 @@ def check_clusters():
 
     # Fusion Access clusters have no CephCluster / StorageCluster
     # release-4.22 uses fusion_access_deployment; master uses fusion_access
-    if config.DEPLOYMENT.get("fusion_access_deployment") or config.DEPLOYMENT.get(
-        "fusion_access"
-    ):
+    if config.DEPLOYMENT.get("fusion_access"):
         _set_cephcluster_flag_from_config()
         logger.info(
             "Fusion Access cluster detected — skipping CephCluster check, "
