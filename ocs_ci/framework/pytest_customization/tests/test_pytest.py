@@ -352,6 +352,30 @@ def test_polarion_validation_checks_each_variant(
     )
 
 
+def test_polarion_validation_skips_tests_with_skip_polarion_id_check_marker(
+    testdir, monkeypatch
+):
+    """A test marked with skip_polarion_id_check must not require polarion_id."""
+    testdir.makeini(
+        "[pytest]\nmarkers =\n    blue_squad\n    polarion_id\n    skip_polarion_id_check\n"
+    )
+    filename = "test_skip_polarion.py"
+    test_file = Path(str(testdir.tmpdir.mkdir("tests"))) / filename
+    test_file.write_text(
+        "import pytest\npytestmark = [pytest.mark.blue_squad]\n"
+        "@pytest.mark.skip_polarion_id_check\n"
+        "def test_changed(): pass\n"
+    )
+    items = testdir.getitems(test_file)
+    monkeypatch.setattr(test_conftest.constants, "TOP_DIR", str(testdir.tmpdir))
+    monkeypatch.setattr(
+        test_conftest,
+        "get_changed_test_nodeids",
+        lambda items, base_branch: {f"tests/{filename}::test_changed"},
+    )
+    test_conftest.verify_test_decorators_requirements(items)
+
+
 def test_changed_test_nodeids_handles_empty_collection():
     assert test_conftest.get_changed_test_nodeids([], "master") == set()
 
