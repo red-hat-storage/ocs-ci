@@ -57,6 +57,7 @@ from ocs_ci.utility.version import (
 from ocs_ci.framework.pytest_customization.marks import (
     purple_squad,
     multicluster_roles,
+    skip_polarion_id_check,
 )
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,7 @@ class TestUpgradeOCP(ManageTest):
                 f" {version_before_upgrade}, new config file will not be loaded"
             )
 
+    @skip_polarion_id_check
     def test_upgrade_ocp(
         self, zone_rank, role_rank, config_index, reduce_and_resume_cluster_load
     ):
