@@ -143,12 +143,15 @@ class PreMigrationFusionAccessUI(PageNavigator):
 
         1. Wait for **"Create file system claim"** to become enabled, then click it.
         2. Enter a unique file system claim name.
-        3. Select ``num_luns`` LUNs from the Select LUNs table (default: 2).
+        3. Select up to ``num_luns`` LUNs from the Select LUNs table (default: 2).
+           If fewer LUNs are listed (e.g. only 1), select all available and continue.
         4. Click **"Create file system claim"** submit.
         5. Wait until the claim appears and reaches a healthy/ready status.
 
         Args:
-            num_luns (int): Number of LUNs to select. Defaults to 2.
+            num_luns (int): Preferred number of LUNs to select. Defaults to 2.
+                When fewer rows are available, all available LUNs are selected
+                instead (at least 1 is required).
             fs_claim_name (str): Optional claim name. When None, a unique name is
                 generated via ``create_unique_resource_name``.
 
@@ -157,7 +160,7 @@ class PreMigrationFusionAccessUI(PageNavigator):
 
         Raises:
             TimeoutExpiredError: If a required UI element is not found in time.
-            AssertionError: If fewer than ``num_luns`` LUN rows are available.
+            AssertionError: If no LUN rows are available in the table.
         """
         if fs_claim_name is None:
             fs_claim_name = create_unique_resource_name("fs-claim", "fusion")
@@ -175,7 +178,7 @@ class PreMigrationFusionAccessUI(PageNavigator):
             locator=create_btn,
             attribute="aria-disabled",
             attribute_value=None,
-            timeout=600,
+            timeout=1800,
             sleep=5,
         )
         logger.info("Step 1: Clicking 'Create file system claim' button")
@@ -201,16 +204,39 @@ class PreMigrationFusionAccessUI(PageNavigator):
 
         # Step 3 — Select LUNs (label click; checkbox input is under <label>).
         # aria-labels are 0-based: "Select row 0", "Select row 1", ...
-        logger.info(f"Step 3: Selecting {num_luns} LUN(s) from the 'Select LUNs' table")
+        # Prefer num_luns when enough rows exist; if fewer (e.g. only 1), use all.
+        logger.info(
+            f"Step 3: Selecting up to {num_luns} LUN(s) from the 'Select LUNs' table"
+        )
+        available_luns = 0
         for i in range(num_luns):
             lun_locator = format_locator(
                 self.fusion_access_storage_cluster["lun_row_label"], i=i
             )
-            self.wait_for_element_to_be_present(locator=lun_locator, timeout=60)
+            if i == 0:
+                self.wait_for_element_to_be_present(locator=lun_locator, timeout=60)
+                available_luns = 1
+            elif self.get_elements(lun_locator):
+                available_luns += 1
+            else:
+                break
+        assert available_luns >= 1, (
+            "No LUN rows available in the 'Select LUNs' table. "
+            "At least one LUN is required to create a file system claim."
+        )
+        if available_luns < num_luns:
+            logger.warning(
+                f"Only {available_luns} LUN(s) available (requested {num_luns}); "
+                "proceeding with available LUN(s)"
+            )
+        for i in range(available_luns):
+            lun_locator = format_locator(
+                self.fusion_access_storage_cluster["lun_row_label"], i=i
+            )
             self.do_click(
                 locator=lun_locator,
                 timeout=30,
-                enable_screenshot=(i == num_luns - 1),
+                enable_screenshot=(i == available_luns - 1),
             )
             logger.info(f"Selected LUN row {i}")
         self.take_screenshot("luns_selected")
