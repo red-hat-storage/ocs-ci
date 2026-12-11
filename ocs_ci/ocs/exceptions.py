@@ -360,6 +360,10 @@ class ExternalClusterPoolCreationFailed(Exception):
     pass
 
 
+class ExternalClusterAdminKeyringFetchFailed(Exception):
+    pass
+
+
 class CredReqSecretNotFound(Exception):
     pass
 
