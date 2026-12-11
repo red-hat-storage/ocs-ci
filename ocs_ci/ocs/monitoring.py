@@ -514,17 +514,21 @@ def get_cr_status_phase_series(
 
 def get_metric_help_texts(
     prometheus: ocs_ci.utility.prometheus.PrometheusAPI, metric_names: list[str]
-) -> dict[str, str]:
+) -> dict[str, list[str]]:
     """
-    Get the HELP text of the given metrics from Prometheus.
+    Get the HELP texts of the given metrics from Prometheus.
+
+    Prometheus lists each different HELP text of a metric once. A metric has
+    more than one text when its sources do not agree, for example two exporter
+    pods.
 
     Args:
         prometheus (PrometheusAPI): Prometheus client
         metric_names (list): Names of the metrics
 
     Returns:
-        dict: Metric name and its HELP text. The text is None if Prometheus
-            has no metadata for the metric.
+        dict: Metric name and the list of its HELP texts. The list is empty if
+            Prometheus has no metadata for the metric.
 
     Raises:
         UnexpectedBehaviour: If the request fails or the response is not in the
@@ -537,10 +541,10 @@ def get_metric_help_texts(
     )
     help_texts = {}
     for name in metric_names:
-        entries = metadata.get(name)
+        entries = metadata.get(name) or []
         if not entries:
             logger.debug(f"No metadata found for metric {name}")
-        help_texts[name] = entries[0]["help"] if entries else None
+        help_texts[name] = [entry["help"] for entry in entries]
     return help_texts
 
 

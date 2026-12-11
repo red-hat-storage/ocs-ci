@@ -304,10 +304,17 @@ def test_status_phase_metrics(cr_status_phase_prometheus):
 
         # Prometheus may have no HELP text for a metric that has no series. The
         # text is checked when the kind is deployed or when Prometheus has it.
-        help_text = metric_help_texts[item.metric]
-        if deployed_resources or help_text is not None:
+        # Every text is checked, because a metric has more than one when its
+        # sources do not agree.
+        help_texts = metric_help_texts[item.metric]
+        if help_texts:
+            for help_text in help_texts:
+                validation_errors.extend(
+                    monitoring.validate_metric_phase_mapping(item, help_text)
+                )
+        elif deployed_resources:
             validation_errors.extend(
-                monitoring.validate_metric_phase_mapping(item, help_text)
+                monitoring.validate_metric_phase_mapping(item, None)
             )
         else:
             logger.info(
