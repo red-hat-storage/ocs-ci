@@ -908,6 +908,9 @@ yellow_squad = pytest.mark.yellow_squad
 # Ignore test during squad decorator check in pytest collection
 ignore_owner = pytest.mark.ignore_owner
 
+# Ignore test during polarion_id decorator check in pytest collection
+skip_polarion_id_check = pytest.mark.skip_polarion_id_check
+
 # Marks to identify tests that only serve as utility for ocs-ci
 ocs_ci_utility = pytest.mark.ocs_ci_utility
 

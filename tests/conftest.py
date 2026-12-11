@@ -461,6 +461,7 @@ def verify_test_decorators_requirements(items):
             if (
                 f"{filename}::{name.split('[', 1)[0]}" in changed_tests
                 and "polarion_id" not in item_markers
+                and "skip_polarion_id_check" not in item_markers
             ):
                 items_without_polarion_marker.append(item.nodeid)
 
