@@ -82,9 +82,14 @@ def test_managed_resources_are_healthy():
     healthy. A resource that must be deployed fails the test when it is missing.
     An optional resource is only checked when it is deployed.
 
+    On an MCG-only deployment only NooBaa must be deployed. When CephFS is
+    disabled, the CephFilesystem and its SubVolumeGroup are optional.
+
     """
     namespace = config.ENV_DATA["cluster_namespace"]
     mcg_only = config.ENV_DATA.get("mcg_only_deployment")
+    cephfs_disabled = config.COMPONENTS.get("disable_cephfs", False)
+    cephfs_kinds = ("CephFilesystem", "CephFilesystemSubVolumeGroup")
     # Resources that have no status phase metric: kind, field with the state
     # and the states that are healthy
     resources_without_metric = (
@@ -101,15 +106,21 @@ def test_managed_resources_are_healthy():
     cr_status_phases = monitoring.get_cr_status_phases(namespace)
     # Each row is: kind, state of every resource of the kind, healthy states and
     # whether the kind must be deployed
-    kinds_to_check = [
-        (
-            item.kind,
-            cr_status_phases.get(item.kind),
-            (constants.STATUS_READY,),
-            item.day1 and not mcg_only,
+    kinds_to_check = []
+    for item in metrics.CR_STATUS_PHASES:
+        required = item.day1
+        if mcg_only:
+            required = item.kind == constants.NOOBAA_KIND
+        elif cephfs_disabled and item.kind in cephfs_kinds:
+            required = False
+        kinds_to_check.append(
+            (
+                item.kind,
+                cr_status_phases.get(item.kind),
+                (constants.STATUS_READY,),
+                required,
+            )
         )
-        for item in metrics.CR_STATUS_PHASES
-    ]
     for kind, field, healthy_values in resources_without_metric:
         states = monitoring.get_resource_field_by_name(kind, field, namespace)
         kinds_to_check.append((kind, states, healthy_values, False))
@@ -450,6 +461,22 @@ def test_alert_runbooks_are_reachable(cr_status_phase_prometheus):
                 )
             )
             continue
+        # Only open the URL that the alert is expected to have
+        expected_url = f"{constants.CR_STATUS_PHASE_RUNBOOK_BASE_URL}/{item.alert}.md"
+        if url != expected_url:
+            logger.assertion(
+                f"{item.alert} runbook_url: expected={expected_url}, "
+                f"actual={url}, passed=False, so the URL is not opened"
+            )
+            validation_errors.append(
+                monitoring.format_validation_error(
+                    "Prometheus rules API",
+                    f"{item.alert} runbook_url",
+                    expected_url,
+                    url,
+                )
+            )
+            continue
         logger.info(f"Opening the runbook of {item.alert}")
         try:
             monitoring.verify_runbook_url_is_reachable(url)
@@ -480,11 +507,15 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
     """
     namespace = config.ENV_DATA["cluster_namespace"]
 
-    def series_keys():
+    def series_keys(series=None):
         # Describe every series by its metric, resource labels, namespace and
         # value. The pod and instance labels are left out on purpose, because
         # they change when the pod is restarted. The list is sorted by text
         # because a missing label is None, which cannot be sorted with strings.
+        if series is None:
+            series = monitoring.get_cr_status_phase_series(
+                cr_status_phase_prometheus, namespace
+            )
         return sorted(
             (
                 (
@@ -496,12 +527,29 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
                     or entry["labels"].get("namespace"),
                     entry["value"],
                 )
-                for entry in monitoring.get_cr_status_phase_series(
-                    cr_status_phase_prometheus, namespace
-                )
+                for entry in series
             ),
             key=str,
         )
+
+    def series_keys_from_new_pods():
+        # Right after the restart, Prometheus can still return the series of
+        # the old pods. A series with the pod label of an old pod does not count.
+        series = monitoring.get_cr_status_phase_series(
+            cr_status_phase_prometheus, namespace
+        )
+        old_series = [
+            entry
+            for entry in series
+            if entry["labels"].get("pod") in pod_names_before_restart
+            and entry["labels"].get("pod") not in pod_names_after_restart
+        ]
+        if old_series:
+            logger.debug(
+                f"{len(old_series)} series are not from the new exporter pods yet"
+            )
+            return None
+        return series_keys(series)
 
     logger.test_step("Read the exporter pods and the status phase metrics")
     exporter_pods = pod.get_pods_having_label(constants.OCS_METRICS_EXPORTER, namespace)
@@ -564,24 +612,41 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
     # scrapes
     restart_timeout = 600
     restart_sleep = 30
+    sampler = TimeoutSampler(
+        timeout=restart_timeout, sleep=restart_sleep, func=series_keys_from_new_pods
+    )
     try:
-        TimeoutSampler(
-            timeout=restart_timeout, sleep=restart_sleep, func=series_keys
-        ).wait_for_func_value(metrics_before_restart)
+        sampler.wait_for_func_value(metrics_before_restart)
     except TimeoutExpiredError:
-        metrics_after_restart = series_keys()
-        missing, unexpected = monitoring.get_series_differences(
-            metrics_before_restart, metrics_after_restart
-        )
+        # Use what the sampler last saw. A new query here could fail by itself
+        # or return a different result than the one that timed out.
+        metrics_after_restart = sampler.last_result
+        if sampler.last_exception is not None:
+            reason = (
+                f"the last query to Prometheus failed with "
+                f"{type(sampler.last_exception).__name__}"
+            )
+        elif metrics_after_restart is None:
+            reason = (
+                f"Prometheus still returned series of the old exporter pods "
+                f"{pod_names_before_restart} instead of {pod_names_after_restart}"
+            )
+        else:
+            missing, unexpected = monitoring.get_series_differences(
+                metrics_before_restart, metrics_after_restart
+            )
+            reason = (
+                f"{len(metrics_after_restart)} series instead of "
+                f"{len(metrics_before_restart)}. Missing: {missing}. "
+                f"Unexpected: {unexpected}"
+            )
         logger.assertion(
             f"Metrics after the restart: expected={len(metrics_before_restart)} "
-            f"series, actual={len(metrics_after_restart)} series, "
-            f"missing={missing}, unexpected={unexpected}, passed=False"
+            f"series from {pod_names_after_restart}, actual: {reason}, passed=False"
         )
         pytest.fail(
             f"The status phase series after the exporter restart are not the same "
-            f"as the {len(metrics_before_restart)} before it. Missing: {missing}. "
-            f"Unexpected: {unexpected}"
+            f"as before it: {reason}"
         )
     logger.assertion(
         f"Metrics after the restart: expected={len(metrics_before_restart)} series, "
@@ -602,6 +667,26 @@ def test_no_alerts_while_resources_are_healthy(cr_status_phase_prometheus):
 
     """
     observation_seconds = 15 * 60
+    expected_alerts = sorted(item.alert for item in metrics.CR_STATUS_PHASES)
+
+    logger.test_step("Verify Prometheus has loaded the status phase alert rules")
+    rules_in_prometheus = monitoring.get_alert_rules_from_prometheus(
+        cr_status_phase_prometheus
+    )
+    unhealthy_rules = {
+        name: rule["health"]
+        for name, rule in rules_in_prometheus.items()
+        if rule["health"] != "ok"
+    }
+    logger.assertion(
+        f"Alert rules loaded by Prometheus: expected={expected_alerts}, "
+        f"actual={sorted(rules_in_prometheus)}, not healthy={unhealthy_rules}"
+    )
+    assert (
+        sorted(rules_in_prometheus) == expected_alerts
+    ), f"Prometheus loaded {sorted(rules_in_prometheus)}, expected {expected_alerts}"
+    assert not unhealthy_rules, f"Alert rules are not healthy: {unhealthy_rules}"
+
     logger.test_step(
         f"Watch the CR status phase alerts for {observation_seconds} seconds"
     )

@@ -533,7 +533,7 @@ def get_metric_help_texts(
     """
     # The API returns every metric at once, so it is read only once
     metadata = _read_prometheus_data(
-        prometheus.get("metadata"), "Prometheus metadata API"
+        prometheus.get("metadata"), "Prometheus metadata API", expected_type=dict
     )
     help_texts = {}
     for name in metric_names:
@@ -1079,7 +1079,10 @@ def validate_metric_resource_identity(
 
 
 def _read_prometheus_data(
-    response: requests.Response, source: str, key: str = None
+    response: requests.Response,
+    source: str,
+    key: str = None,
+    expected_type: type = None,
 ) -> object:
     """
     Read the "data" part of a Prometheus API response.
@@ -1088,13 +1091,15 @@ def _read_prometheus_data(
         response (requests.Response): Response of the Prometheus API
         source (str): Where the response comes from, used in the error message
         key (str): Key inside "data" to return. None returns all of "data".
+        expected_type (type): Type the returned value must have, for example
+            list. None means the type is not checked.
 
     Returns:
         object: The data, or the value of the key inside it
 
     Raises:
-        UnexpectedBehaviour: If the request failed or the response is not in the
-            expected format
+        UnexpectedBehaviour: If the request failed, or the response is not in
+            the expected format or has a value of the wrong type
 
     """
     if not response.ok:
@@ -1102,14 +1107,21 @@ def _read_prometheus_data(
             f"[{source}] the request failed with HTTP {response.status_code}: "
             f"{response.text}"
         )
+    where = f"data.{key}" if key else "data"
     try:
         data = response.json()["data"]
-        return data if key is None else data[key]
+        value = data if key is None else data[key]
     except (ValueError, KeyError, TypeError) as exc:
         raise UnexpectedBehaviour(
             f"[{source}] the response does not have the expected structure "
-            f"(data{'.' + key if key else ''}): {exc!r}"
+            f"({where}): {exc!r}"
         ) from exc
+    if expected_type is not None and not isinstance(value, expected_type):
+        raise UnexpectedBehaviour(
+            f"[{source}] {where} should be a {expected_type.__name__}, "
+            f"found {type(value).__name__}: {value!r}"
+        )
+    return value
 
 
 def _index_status_phase_group_rules(
@@ -1162,7 +1174,7 @@ def get_alert_rules_from_prometheus(
     source = "Prometheus rules API"
     response = prometheus.get("rules", payload={"type": "alert"})
     rules = _index_status_phase_group_rules(
-        _read_prometheus_data(response, source, "groups"), "name", source
+        _read_prometheus_data(response, source, "groups", list), "name", source
     )
     logger.info(
         f"Prometheus loaded {len(rules)} rules in group "
@@ -1196,7 +1208,9 @@ def get_active_cr_status_phase_alerts(
     response = prometheus.get("alerts")
     alerts = [
         alert
-        for alert in _read_prometheus_data(response, "Prometheus alerts API", "alerts")
+        for alert in _read_prometheus_data(
+            response, "Prometheus alerts API", "alerts", list
+        )
         if alert["labels"].get("alertname") in alert_names
         and (
             alert["labels"].get("exported_namespace")
@@ -1250,8 +1264,9 @@ def get_resource_alerts(
 
 def get_cr_status_phase_alert_history(
     prometheus: ocs_ci.utility.prometheus.PrometheusAPI,
-    window: int,
+    window: float,
     namespace: str = None,
+    end_time: float = None,
 ) -> list[dict]:
     """
     Get the CR status phase alerts that were pending or firing at any time in
@@ -1260,9 +1275,12 @@ def get_cr_status_phase_alert_history(
 
     Args:
         prometheus (PrometheusAPI): Prometheus client
-        window (int): Number of seconds to look back
+        window (float): Number of seconds to look back from end_time
         namespace (str): Namespace of the resources. Default is the cluster
             namespace.
+        end_time (float): Unix time at which the look back ends. Default is
+            the time of the query. Set it when the query runs later than the
+            period that is checked.
 
     Returns:
         list: Labels of the alerts, one per alert and state
@@ -1270,8 +1288,12 @@ def get_cr_status_phase_alert_history(
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
     alert_names = "|".join(sorted(item.alert for item in metrics.CR_STATUS_PHASES))
+    # The window is given in milliseconds and rounded up, so the start of the
+    # period is not cut off
+    window_ms = int(window * 1000) + 1
     result = prometheus.query(
-        f'count_over_time(ALERTS{{alertname=~"{alert_names}"}}[{int(window)}s])',
+        f'count_over_time(ALERTS{{alertname=~"{alert_names}"}}[{window_ms}ms])',
+        timestamp=end_time,
         log_debug=True,
     )
     history = [
@@ -1280,7 +1302,7 @@ def get_cr_status_phase_alert_history(
         if (item["metric"].get("exported_namespace") or item["metric"].get("namespace"))
         in (None, namespace)
     ]
-    logger.debug(f"CR status phase alerts in the last {int(window)}s: {history}")
+    logger.debug(f"CR status phase alerts in the last {window:.0f}s: {history}")
     return history
 
 
@@ -1453,12 +1475,17 @@ def verify_no_cr_status_phase_alerts(
             break
         time.sleep(interval)
 
-    watched_seconds = int(time.time() - start_time)
-    alert_history = get_cr_status_phase_alert_history(prometheus, watched_seconds)
+    # The history is read for exactly the period that was watched, even if the
+    # query reaches Prometheus a few seconds later
+    watch_end_time = time.time()
+    watched_seconds = watch_end_time - start_time
+    alert_history = get_cr_status_phase_alert_history(
+        prometheus, watched_seconds, end_time=watch_end_time
+    )
     history_alert_names = [labels["alertname"] for labels in alert_history]
     logger.assertion(
         f"CR status phase alerts in the Prometheus history of the last "
-        f"{watched_seconds}s: expected=[], actual={history_alert_names}, "
+        f"{watched_seconds:.0f}s: expected=[], actual={history_alert_names}, "
         f"passed={not alert_history}"
     )
     if alert_history:
@@ -1467,7 +1494,7 @@ def verify_no_cr_status_phase_alerts(
             f"observation: {history_alert_names}"
         )
     logger.info(
-        f"No CR status phase alert was pending or firing for {watched_seconds} "
+        f"No CR status phase alert was pending or firing for {watched_seconds:.0f} "
         f"seconds: {number_of_checks} checks, one every {interval} seconds, and "
         f"the alert history"
     )
