@@ -9,6 +9,8 @@ import os
 import re
 import tempfile
 from datetime import datetime
+from subprocess import TimeoutExpired
+
 from ocs_ci.utility.retry import retry
 
 
@@ -27,6 +29,32 @@ from ocs_ci.utility.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Transient registry/network failures which can happen while pulling or
+# extracting an image from the registry (quay.io outages, throttling, dropped
+# connections, ...). Those are safe to retry, unlike real errors such as
+# "manifest unknown" or "unauthorized", on which we want to fail fast.
+# Note: "EOF" also covers the "unexpected EOF" error message.
+TRANSIENT_REGISTRY_ERRORS = (
+    "EOF",
+    "unable to extract layer",
+    "net/http: request canceled",
+    "net/http: TLS handshake timeout",
+    "Client.Timeout exceeded",
+    "i/o timeout",
+    "connection reset by peer",
+    "connection refused",
+    "no such host",
+    "timed out after",
+    "500 Internal Server Error",
+    "502 Bad Gateway",
+    "503 Service Unavailable",
+    "504 Gateway Time-out",
+    "toomanyrequests",
+    "unknown blob",
+)
+# Timeout (in seconds) for a single `oc image extract` attempt
+IMAGE_EXTRACT_TIMEOUT = 900
 
 
 def create_external_secret(ocs_version=None, apply=False):
@@ -172,7 +200,6 @@ def create_openshift_install_log_file(cluster_path, console_url):
     logger.info("Created '.openshift_install.log' file")
 
 
-@retry((CommandFailed,), tries=3, delay=10, backoff=2)
 def get_and_apply_idms_from_catalog(image, apply=True, insecure=False):
     """
     Get IDMS from catalog image (if exists) and apply it on the cluster (if
@@ -217,16 +244,16 @@ def get_and_apply_idms_from_catalog(image, apply=True, insecure=False):
     )
     if insecure:
         cmd = f"{cmd} --insecure"
+    # retry the extraction on transient registry/network failures, fail fast
+    # on anything else (wrong image, unauthorized, ...)
     retry(
-        CommandFailed,
-        tries=10,
-        delay=60,
-        backoff=1,
-        text_in_exception=(
-            "unexpected EOF",
-            "unable to extract layer",
-        ),
-    )(exec_cmd)(cmd)
+        (CommandFailed, TimeoutExpired),
+        tries=8,
+        delay=30,
+        backoff=2,
+        max_delay=300,
+        text_in_exception=TRANSIENT_REGISTRY_ERRORS,
+    )(exec_cmd)(cmd, timeout=IMAGE_EXTRACT_TIMEOUT)
     if not os.path.exists(idms_file_dest_location):
         return ""
 
@@ -245,7 +272,11 @@ def get_and_apply_idms_from_catalog(image, apply=True, insecure=False):
                 _idms.get("spec", {}).get("imageDigestMirrors", [])
             )
         else:
-            exec_cmd(f"oc apply -f {idms_file_dest_location}")
+            # retry only the apply itself, so that a transient API server
+            # hiccup doesn't force a new image extract and MCP wait
+            retry(CommandFailed, tries=3, delay=10, backoff=2)(exec_cmd)(
+                f"oc apply -f {idms_file_dest_location}"
+            )
             managed_ibmcloud = (
                 config.ENV_DATA["platform"] == constants.IBMCLOUD_PLATFORM
                 and config.ENV_DATA["deployment_type"] == "managed"
