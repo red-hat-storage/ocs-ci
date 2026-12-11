@@ -4362,7 +4362,8 @@ class MultiClusterDROperatorsDeploy(object):
 
         1. Check phase: if OCP >= 4.22: 'Ready' (both RDR and MDR)
                         if OCP < 4.22:  RDR → 'ExchangedSecret', MDR → 'S3ProfileSynced'
-        2. Check token-exchange-agent pod in 'Running' phase
+        2. For RDR with phase 'Ready': check status message 'Setup is completed'
+        3. Check token-exchange-agent pod in 'Running' phase
 
         Raises:
             ResourceWrongStatusException: If pod is not in expected state
@@ -4394,6 +4395,32 @@ class MultiClusterDROperatorsDeploy(object):
         except ResourceWrongStatusException:
             logger.exception("Mirror peer couldn't attain expected phase")
             raise
+
+        if (
+            config.MULTICLUSTER["multicluster_mode"] == "regional-dr"
+            and expected_phase == "Ready"
+        ):
+            expected_message = "Setup is completed"
+            logger.info(f"Waiting for MirrorPeer status message '{expected_message}'")
+            message = ""
+            try:
+                for message in TimeoutSampler(
+                    timeout=300,
+                    sleep=10,
+                    func=lambda: mirror_peer.get().get("status", {}).get("message", ""),
+                ):
+                    if message == expected_message:
+                        break
+                    logger.debug(
+                        f"Current MirrorPeer status message: '{message}', "
+                        f"waiting for '{expected_message}'"
+                    )
+            except TimeoutExpiredError:
+                raise ResourceWrongStatusException(
+                    f"Timeout waiting for MirrorPeer status message. "
+                    f"Current message: '{message}', expected: '{expected_message}'"
+                )
+            logger.info(f"MirrorPeer status message: {message}")
 
         # Check for token-exchange-agent pod and its status has to be running
         # on all participating clusters except HUB
