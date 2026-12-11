@@ -1000,7 +1000,6 @@ fusion_access_storage_cluster = {
         "//button[normalize-space()='Create storage cluster']",
         By.XPATH,
     ),
-    # Landing-page CTA (type=button). Verified on asagare-migrate console.
     "create_file_system_claim_btn": (
         "//button[@type='button' and normalize-space()='Create file system claim']",
         By.XPATH,
