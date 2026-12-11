@@ -474,19 +474,19 @@ def validate_no_prometheus_rule_failures(threading_lock=None):
     return all(test_results.values())
 
 
-def get_cr_status_phase_series(prometheus, namespace=None):
+def get_cr_status_phase_series(
+    prometheus: ocs_ci.utility.prometheus.PrometheusAPI, namespace: str = None
+) -> list[dict]:
     """
-    Get the per-resource status phase series exposed by the OCS metrics
-    exporter for the resources of a namespace.
+    Get the status phase metrics reported by the OCS metrics exporter.
 
     Args:
-        prometheus (PrometheusAPI): A PrometheusAPI object
-        namespace (str): Namespace of the resources. A series which names no
-            namespace at all is kept, so that the checks on the labels see it.
+        prometheus (PrometheusAPI): Prometheus client
+        namespace (str): Namespace of the resources. Default is the cluster
+            namespace.
 
     Returns:
-        list: Series as dicts with the keys metric (str), labels (dict) and
-            value (int)
+        list: One dict per series, with the keys "metric", "labels" and "value"
 
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
@@ -495,6 +495,8 @@ def get_cr_status_phase_series(prometheus, namespace=None):
         f'job="{constants.OCS_METRICS_EXPORTER_JOB}"}}',
         log_debug=True,
     )
+    # A series with no namespace label is kept, so the label checks can report it.
+    # Prometheus sets exported_namespace when the exporter reports its own namespace.
     series = [
         {
             "metric": item["metric"]["__name__"],
@@ -502,30 +504,37 @@ def get_cr_status_phase_series(prometheus, namespace=None):
             "value": int(float(item["value"][1])),
         }
         for item in result
-        if is_in_namespace(item["metric"], namespace)
+        if (item["metric"].get("exported_namespace") or item["metric"].get("namespace"))
+        in (None, namespace)
     ]
     logger.info(f"Found {len(series)} status phase series in namespace {namespace}")
     logger.debug(f"Status phase series: {series}")
     return series
 
 
-def get_metric_descriptions(prometheus, metric_names):
+def get_metric_help_texts(
+    prometheus: ocs_ci.utility.prometheus.PrometheusAPI, metric_names: list[str]
+) -> dict[str, str]:
     """
-    Get the HELP text of metrics from the Prometheus metadata API, asking for
-    the given metrics only.
+    Get the HELP text of the given metrics from Prometheus.
 
     Args:
-        prometheus (PrometheusAPI): A PrometheusAPI object
+        prometheus (PrometheusAPI): Prometheus client
         metric_names (list): Names of the metrics
 
     Returns:
-        dict: Metric name mapped to its HELP text, None for a metric which
-            Prometheus holds no metadata for
+        dict: Metric name and its HELP text. The text is None if Prometheus
+            has no metadata for the metric.
+
+    Raises:
+        UnexpectedBehaviour: If the request fails or the response is not in the
+            expected format
 
     """
-    # The metadata endpoint returns every metric at once, so it is read once
-    # rather than once per metric
-    metadata = prometheus.get("metadata").json()["data"]
+    # The API returns every metric at once, so it is read only once
+    metadata = _read_prometheus_data(
+        prometheus.get("metadata"), "Prometheus metadata API"
+    )
     help_texts = {}
     for name in metric_names:
         entries = metadata.get(name)
@@ -535,18 +544,18 @@ def get_metric_descriptions(prometheus, metric_names):
     return help_texts
 
 
-def parse_metric_help_phase_mapping(help_text):
+def parse_metric_help_phase_mapping(help_text: str) -> dict[int, str]:
     """
-    Read the value to phase mapping from the HELP text of a status phase
-    metric, which looks like
-    "CephBlockPool Status Phase. 0=Connecting, 1=Connected, 2=Failure, 3=Ready".
+    Read the value-to-phase mapping from the HELP text of a status phase metric.
+
+    Example of a HELP text:
+    "CephBlockPool Status Phase. 0=Connecting, 1=Connected, 2=Failure, 3=Ready"
 
     Args:
-        help_text (str): HELP text of the metric, may be None
+        help_text (str): HELP text of the metric. It can be None.
 
     Returns:
-        dict: Metric value mapped to the phase the HELP text names for it,
-            empty if the text holds no mapping
+        dict: Metric value and its phase. Empty if the text has no mapping.
 
     """
     return {
@@ -555,59 +564,67 @@ def parse_metric_help_phase_mapping(help_text):
     }
 
 
-def validate_metric_phase_mapping(item, help_text):
+def validate_metric_phase_mapping(
+    item: metrics.CrStatusPhase, help_text: str
+) -> list[str]:
     """
-    Compare the HELP text of a status phase metric with the values the alert
-    and the resource table rely on.
+    Check that the HELP text of a metric names the failure phase and the
+    healthy phase that the alert and the resource table expect.
 
     Args:
         item (CrStatusPhase): Row of the resource table
-        help_text (str): HELP text of the metric, None if Prometheus holds no
-            metadata for it
+        help_text (str): HELP text of the metric. None if Prometheus has none.
 
     Returns:
-        list: Problem descriptions, empty if the HELP text names the failure
-            value and the healthy value as expected
+        list: Error messages. Empty if the HELP text is correct.
 
     """
-    phases = parse_metric_help_phase_mapping(help_text)
-    source = "Prometheus metadata API"
-    problems = []
-    for value, expected in (
+    phase_by_value = parse_metric_help_phase_mapping(help_text)
+    logger.info(f"{item.metric} HELP text: {help_text!r}, mapping: {phase_by_value}")
+    validation_errors = []
+    for value, expected_phase in (
         (constants.CR_STATUS_PHASE_FAILURE_VALUE, item.help_phase),
         (item.healthy_value, constants.STATUS_READY),
     ):
-        if phases.get(value) != expected:
-            problems.append(
-                build_validation_error_message(
-                    source,
+        actual_phase = phase_by_value.get(value)
+        passed = actual_phase == expected_phase
+        logger.assertion(
+            f"{item.metric} HELP text for value {value}: "
+            f"expected={expected_phase}, actual={actual_phase}, passed={passed}"
+        )
+        if not passed:
+            validation_errors.append(
+                format_validation_error(
+                    "Prometheus metadata API",
                     f"{item.metric} HELP text for value {value}",
-                    expected,
-                    f"{phases.get(value)} (HELP: {help_text})",
+                    expected_phase,
+                    f"{actual_phase} (HELP: {help_text})",
                 )
             )
-    return problems
+    return validation_errors
 
 
-def get_resource_states(kind, field, namespace=None, section="status"):
+def get_resource_field_by_name(
+    kind: str, field: str, namespace: str = None, section: str = "status"
+) -> dict:
     """
-    Get the state every deployed resource of the kind reports.
+    Get one field of every deployed resource of a kind.
 
     Args:
-        kind (str): Kind of the resource
-        field (str): Field of the section holding the state, for example phase
-        namespace (str): Namespace of the resources
-        section (str): Section of the resource holding the field, status or
-            spec
+        kind (str): Kind of the resource, for example CephCluster
+        field (str): Field to read, for example phase
+        namespace (str): Namespace of the resources. Default is the cluster
+            namespace.
+        section (str): Section of the resource that holds the field, "status"
+            or "spec"
 
     Returns:
-        dict: Resource name mapped to the value of the field, empty if no
-            resource of the kind is deployed or the cluster does not know the
-            kind at all
+        dict: Resource name and the value of its field. Empty if no resource
+            of the kind is deployed or the cluster does not know the kind.
 
     Raises:
-        CommandFailed: If the resources cannot be read for any other reason,
-            for example the API server is not reachable
+        CommandFailed: If the resources cannot be read for another reason, for
+            example when the API server is not reachable
 
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
@@ -618,30 +635,30 @@ def get_resource_states(kind, field, namespace=None, section="status"):
             raise
         logger.debug(f"The cluster does not know the kind {kind}: {exc}")
         return {}
-    states = {
+    values = {
         resource["metadata"]["name"]: resource.get(section, {}).get(field)
         for resource in (resources or {}).get("items", [])
     }
-    logger.debug(f"{kind} {section}.{field} in {namespace}: {states}")
-    return states
+    logger.debug(f"{kind} {section}.{field} in {namespace}: {values}")
+    return values
 
 
-def find_unhealthy_resources(kind, states, healthy_values, required):
+def get_unhealthy_resources(
+    kind: str, states: dict, healthy_values: tuple, required: bool
+) -> dict:
     """
-    Find the resources of a kind which are not in a healthy state.
+    Get the resources of a kind that are not healthy.
 
     Args:
         kind (str): Kind of the resources
-        states (dict): Resource name mapped to its state, as returned by
-            get_resource_states
-        healthy_values (tuple): States which count as healthy for the kind
-        required (bool): True if the kind has to be deployed, for example a
-            Day-1 kind on a deployment which is not MCG-only
+        states (dict): Resource name and its state, from get_resource_field_by_name
+        healthy_values (tuple): States that count as healthy for this kind
+        required (bool): True if this kind must be deployed
 
     Returns:
-        dict: What is wrong, by "kind" for a required kind which is not
-            deployed and by "kind/name" for a resource in an unhealthy state.
-            Empty if everything is healthy or the kind is optional and absent.
+        dict: "kind" if a required kind is not deployed, and "kind/name" for each
+            resource in an unhealthy state. Empty if everything is healthy, or
+            the kind is optional and not deployed.
 
     """
     if not states:
@@ -653,98 +670,67 @@ def find_unhealthy_resources(kind, states, healthy_values, required):
     }
 
 
-def build_alert_rules_by_name(rules, key, source):
+def index_alert_rules_by_name(rules: list[dict], key: str, source: str) -> dict:
     """
-    Index alerting rules by their alert name.
+    Put alert rules in a dict, with the alert name as the key.
 
     Args:
-        rules (list): Rules as dicts
-        key (str): Key of the rule holding the alert name, alert in a
-            PrometheusRule and name in the Prometheus rules API
-        source (str): Where the rules come from, for the error message
+        rules (list): Alert rules
+        key (str): Key that holds the alert name in a rule. It is "alert" in a
+            PrometheusRule and "name" in the Prometheus rules API.
+        source (str): Where the rules come from, used in the error message
 
     Returns:
-        dict: Alert name mapped to the rule
+        dict: Alert name and its rule
 
     Raises:
-        UnexpectedBehaviour: If two rules have the same alert name, which a
-            dict would hide by keeping the last one
+        UnexpectedBehaviour: If two rules have the same alert name
 
     """
-    indexed = {}
+    rules_by_name = {}
     for rule in rules:
         name = rule[key]
-        if name in indexed:
+        if name in rules_by_name:
             raise UnexpectedBehaviour(
                 f"[{source}] alert {name} is defined more than once in group "
                 f"{constants.CR_STATUS_PHASE_ALERTS_GROUP}"
             )
-        indexed[name] = rule
-    return indexed
+        rules_by_name[name] = rule
+    return rules_by_name
 
 
-def build_validation_error_message(source, subject, expected, actual):
+def format_validation_error(
+    source: str, subject: str, expected: object, actual: object
+) -> str:
     """
-    Format a failed check so that the log shows where the actual value was
-    read from and how it differs from the expected one.
+    Make the error message of a failed check.
 
     Args:
-        source (str): Where the actual value comes from, for example
-            PrometheusRule, Prometheus rules API or exporter series
+        source (str): Where the actual value was read, for example
+            "PrometheusRule" or "exporter series"
         subject (str): What was checked
         expected (object): Expected value
         actual (object): Actual value
 
     Returns:
-        str: The problem description
+        str: The error message
 
     """
     return f"[{source}] {subject}: expected={expected}, actual={actual}"
 
 
-def get_resource_namespace_from_labels(labels):
+def get_series_differences(before: list, after: list) -> tuple[list, list]:
     """
-    Get the namespace of the resource a status phase series describes.
-
-    Args:
-        labels (dict): Labels of the series
-
-    Returns:
-        str: Value of the exported_namespace label, which Prometheus sets when
-            the exporter reports a namespace of its own, otherwise of the
-            namespace label. None if the series has neither.
-
-    """
-    return labels.get("exported_namespace") or labels.get("namespace")
-
-
-def is_in_namespace(labels, namespace):
-    """
-    Args:
-        labels (dict): Labels of a series or an alert
-        namespace (str): Namespace of the resources under test
-
-    Returns:
-        bool: False if the labels name another namespace. True if they name
-            this one or none, so that a missing label is reported by the checks
-            on the labels rather than hidden by the filter.
-
-    """
-    return get_resource_namespace_from_labels(labels) in (None, namespace)
-
-
-def find_missing_and_unexpected_series(before, after):
-    """
-    Compare two sets of series, as returned by a function listing them in a
-    comparable form, regardless of their order.
+    Compare two lists of series. The order does not matter, but a series that
+    appears twice must appear twice in both lists.
 
     Args:
         before (list): Series before
         after (list): Series after
 
     Returns:
-        tuple: The series missing from after and the series only after has,
-            both sorted
+        tuple: The series missing from "after", and the series that only "after"
+            has. Both lists are sorted.
 
     """
     missing = Counter(before) - Counter(after)
@@ -755,26 +741,33 @@ def find_missing_and_unexpected_series(before, after):
     )
 
 
-def find_storage_cluster_problems(phase, conditions, expected_conditions):
+def validate_storage_cluster_status(
+    phase: str, conditions: list[dict], expected_conditions: dict[str, str]
+) -> list[str]:
     """
-    Compare the phase and the conditions of the StorageCluster with the healthy
-    ones.
+    Check the phase and the conditions of the StorageCluster.
 
     Args:
-        phase (str): Phase of the StorageCluster, None if it could not be read
-        conditions (list): Conditions as dicts with the keys type, status,
-            reason and message
-        expected_conditions (dict): Condition type mapped to its healthy status
+        phase (str): Phase of the StorageCluster. None if it could not be read.
+        conditions (list): Conditions, each a dict with "type", "status",
+            "reason" and "message"
+        expected_conditions (dict): Condition type and the status it should have
 
     Returns:
-        list: Problem descriptions, empty if the StorageCluster is healthy
+        list: Error messages. Empty if the StorageCluster is healthy.
 
     """
     source = "StorageCluster status"
-    problems = []
-    if phase != constants.STATUS_READY:
-        problems.append(
-            build_validation_error_message(
+    validation_errors = []
+
+    phase_passed = phase == constants.STATUS_READY
+    logger.assertion(
+        f"StorageCluster phase: expected={constants.STATUS_READY}, "
+        f"actual={phase}, passed={phase_passed}"
+    )
+    if not phase_passed:
+        validation_errors.append(
+            format_validation_error(
                 source,
                 "phase",
                 constants.STATUS_READY,
@@ -785,217 +778,417 @@ def find_storage_cluster_problems(phase, conditions, expected_conditions):
                 ),
             )
         )
-    by_type = {condition.get("type"): condition for condition in conditions}
-    for condition_type, status in expected_conditions.items():
-        condition = by_type.get(condition_type)
+
+    condition_by_type = {condition.get("type"): condition for condition in conditions}
+    for condition_type, expected_status in expected_conditions.items():
+        condition = condition_by_type.get(condition_type)
         if condition is None:
-            actual = "condition not reported"
-        elif condition.get("status") != status:
-            actual = (
-                f"{condition.get('status')} (reason={condition.get('reason')}, "
+            actual_status = "condition not reported"
+            details = actual_status
+        else:
+            actual_status = condition.get("status")
+            details = (
+                f"{actual_status} (reason={condition.get('reason')}, "
                 f"message={condition.get('message')})"
             )
-        else:
-            continue
-        problems.append(
-            build_validation_error_message(
-                source, f"condition {condition_type}", status, actual
-            )
+        passed = actual_status == expected_status
+        logger.assertion(
+            f"StorageCluster condition {condition_type}: "
+            f"expected={expected_status}, actual={actual_status}, passed={passed}"
         )
-    return problems
+        if not passed:
+            validation_errors.append(
+                format_validation_error(
+                    source, f"condition {condition_type}", expected_status, details
+                )
+            )
+    return validation_errors
 
 
-def find_alert_rule_problems(item, cr_rule, loaded_rule, expression):
+def validate_alert_rule_configuration(
+    item: metrics.CrStatusPhase, cr_rule: dict, loaded_rule: dict, expression: str
+) -> list[str]:
     """
-    Compare an alert rule, as defined in the PrometheusRule and as loaded by
-    Prometheus, with the specification.
+    Check one alert rule against the specification: expression, pending time,
+    severity, annotations, runbook URL and health.
 
     Args:
         item (CrStatusPhase): Row of the resource table
         cr_rule (dict): The rule in the PrometheusRule
         loaded_rule (dict): The rule in the Prometheus rules API
-        expression (str): PromQL expression the rule is expected to have
+        expression (str): PromQL expression the rule should have
 
     Returns:
-        list: Problem descriptions, empty if the rule is as specified
+        list: Error messages. Empty if the rule is correct.
+
+    """
+    return (
+        _validate_rule_expression_and_duration(
+            item.alert, cr_rule, loaded_rule, expression
+        )
+        + _validate_rule_severity_and_annotations(item, loaded_rule)
+        + _validate_rule_health(item.alert, loaded_rule)
+    )
+
+
+def _validate_rule_expression_and_duration(
+    alert: str, cr_rule: dict, loaded_rule: dict, expression: str
+) -> list[str]:
+    """
+    Check the expression of a rule, in the PrometheusRule and in Prometheus,
+    and the time the alert stays pending.
+
+    Args:
+        alert (str): Name of the alert
+        cr_rule (dict): The rule in the PrometheusRule
+        loaded_rule (dict): The rule in the Prometheus rules API
+        expression (str): PromQL expression the rule should have
+
+    Returns:
+        list: Error messages. Empty if both are correct.
+
+    """
+    validation_errors = []
+    for source, rule_expression in (
+        ("PrometheusRule", cr_rule["expr"]),
+        ("Prometheus rules API", loaded_rule["query"]),
+    ):
+        actual = " ".join(rule_expression.split())
+        passed = actual == expression
+        logger.assertion(
+            f"{alert} expression in {source}: "
+            f"expected={expression}, actual={actual}, passed={passed}"
+        )
+        if not passed:
+            validation_errors.append(
+                format_validation_error(
+                    source, f"{alert} expression", expression, actual
+                )
+            )
+
+    # The duration in seconds is compared, because the "for" text of the
+    # PrometheusRule can be written in different ways: 10m and 600s are the same
+    expected_seconds = constants.CR_STATUS_PHASE_ALERT_FOR_SECONDS
+    actual_seconds = loaded_rule["duration"]
+    passed = actual_seconds == expected_seconds
+    logger.assertion(
+        f"{alert} duration in seconds: "
+        f"expected={expected_seconds}, actual={actual_seconds}, passed={passed}"
+    )
+    if not passed:
+        validation_errors.append(
+            format_validation_error(
+                "Prometheus rules API",
+                f"{alert} duration in seconds",
+                expected_seconds,
+                actual_seconds,
+            )
+        )
+    return validation_errors
+
+
+def _validate_rule_severity_and_annotations(
+    item: metrics.CrStatusPhase, loaded_rule: dict
+) -> list[str]:
+    """
+    Check the severity label and the annotations of a rule loaded by Prometheus.
+
+    Args:
+        item (CrStatusPhase): Row of the resource table
+        loaded_rule (dict): The rule in the Prometheus rules API
+
+    Returns:
+        list: Error messages. Empty if the labels and annotations are correct.
 
     """
     alert = item.alert
-    api = "Prometheus rules API"
-    pending_seconds = constants.CR_STATUS_PHASE_ALERT_FOR_SECONDS
-    problems = []
-    for source, actual in (
-        ("PrometheusRule", cr_rule["expr"]),
-        (api, loaded_rule["query"]),
-    ):
-        if " ".join(actual.split()) != expression:
-            problems.append(
-                build_validation_error_message(
-                    source, f"{alert} expression", expression, " ".join(actual.split())
-                )
-            )
-    # The duration is compared rather than the "for" text of the PrometheusRule,
-    # because 10m and 600s are the same duration
-    if loaded_rule["duration"] != pending_seconds:
-        problems.append(
-            build_validation_error_message(
-                api,
-                f"{alert} duration in seconds",
-                pending_seconds,
-                loaded_rule["duration"],
+    source = "Prometheus rules API"
+    validation_errors = []
+
+    actual_severity = loaded_rule["labels"].get("severity")
+    passed = actual_severity == item.severity
+    logger.assertion(
+        f"{alert} severity label: "
+        f"expected={item.severity}, actual={actual_severity}, passed={passed}"
+    )
+    if not passed:
+        validation_errors.append(
+            format_validation_error(
+                source, f"{alert} severity label", item.severity, actual_severity
             )
         )
-    severity = loaded_rule["labels"].get("severity")
-    if severity != item.severity:
-        problems.append(
-            build_validation_error_message(
-                api, f"{alert} severity label", item.severity, severity
-            )
-        )
+
     annotations = loaded_rule["annotations"]
-    missing = [
+    missing_annotations = [
         key
         for key in ("description", "message", "runbook_url", "severity_level")
         if not annotations.get(key)
     ]
-    if missing:
-        problems.append(
-            build_validation_error_message(
-                api,
+    logger.assertion(
+        f"{alert} annotations: expected=description, message, runbook_url and "
+        f"severity_level set, actual=missing {missing_annotations}, "
+        f"passed={not missing_annotations}"
+    )
+    if missing_annotations:
+        validation_errors.append(
+            format_validation_error(
+                source,
                 f"{alert} annotations",
                 "description, message, runbook_url and severity_level set",
-                f"missing {missing}",
+                f"missing {missing_annotations}",
             )
         )
-    if (
-        "severity_level" not in missing
-        and annotations["severity_level"] != item.severity
-    ):
-        problems.append(
-            build_validation_error_message(
-                api,
-                f"{alert} severity_level annotation",
-                item.severity,
-                annotations["severity_level"],
+
+    # A missing severity_level is already reported above
+    if "severity_level" not in missing_annotations:
+        actual_level = annotations["severity_level"]
+        passed = actual_level == item.severity
+        logger.assertion(
+            f"{alert} severity_level annotation: "
+            f"expected={item.severity}, actual={actual_level}, passed={passed}"
+        )
+        if not passed:
+            validation_errors.append(
+                format_validation_error(
+                    source,
+                    f"{alert} severity_level annotation",
+                    item.severity,
+                    actual_level,
+                )
+            )
+
+    expected_runbook = f"{constants.CR_STATUS_PHASE_RUNBOOK_BASE_URL}/{alert}.md"
+    actual_runbook = annotations.get("runbook_url")
+    passed = actual_runbook == expected_runbook
+    logger.assertion(
+        f"{alert} runbook_url: "
+        f"expected={expected_runbook}, actual={actual_runbook}, passed={passed}"
+    )
+    if not passed:
+        validation_errors.append(
+            format_validation_error(
+                source, f"{alert} runbook_url", expected_runbook, actual_runbook
             )
         )
-    runbook = f"{constants.CR_STATUS_PHASE_RUNBOOK_BASE_URL}/{alert}.md"
-    if annotations.get("runbook_url") != runbook:
-        problems.append(
-            build_validation_error_message(
-                api, f"{alert} runbook_url", runbook, annotations.get("runbook_url")
-            )
-        )
-    if loaded_rule["health"] != "ok" or loaded_rule.get("lastError"):
-        problems.append(
-            build_validation_error_message(
-                api,
-                f"{alert} health and lastError",
-                "ok and no error",
-                f"{loaded_rule['health']} and {loaded_rule.get('lastError')}",
-            )
-        )
-    return problems
+    return validation_errors
 
 
-def find_series_identity_problems(item, series, resource_names, expected_parents=None):
+def _validate_rule_health(alert: str, loaded_rule: dict) -> list[str]:
     """
-    Compare the labels which identify the resources in the series of one
-    status phase metric with the resources deployed on the cluster.
+    Check that Prometheus evaluates a rule without an error.
 
-    Most series name the resource in the name label. The series of a resource
-    owned by another one carry the name of the parent in the name label and
-    the name of the resource in item.identity_label.
+    Args:
+        alert (str): Name of the alert
+        loaded_rule (dict): The rule in the Prometheus rules API
+
+    Returns:
+        list: Error messages. Empty if the rule is healthy.
+
+    """
+    health = loaded_rule["health"]
+    last_error = loaded_rule.get("lastError")
+    passed = health == "ok" and not last_error
+    logger.assertion(
+        f"{alert} health: expected=ok and no error, "
+        f"actual={health} and {last_error}, passed={passed}"
+    )
+    if passed:
+        return []
+    return [
+        format_validation_error(
+            "Prometheus rules API",
+            f"{alert} health and lastError",
+            "ok and no error",
+            f"{health} and {last_error}",
+        )
+    ]
+
+
+def validate_metric_resource_identity(
+    item: metrics.CrStatusPhase,
+    series: list[dict],
+    resource_names: list[str],
+    expected_parents: dict[str, str] = None,
+) -> list[str]:
+    """
+    Check that the series of one metric name exactly the resources deployed on
+    the cluster.
+
+    Most series name the resource in the "name" label. A resource owned by
+    another one has the name of its parent in the "name" label, and its own name
+    in the label item.identity_label.
 
     Args:
         item (CrStatusPhase): Row of the resource table
-        series (list): Series of the metric, as returned by
-            get_cr_status_phase_series
+        series (list): Series of the metric, from get_cr_status_phase_series
         resource_names (list): Names of the deployed resources of the kind
-        expected_parents (dict): Name of an owned resource mapped to the name
-            of its parent, as its spec states it. Not needed for kinds which
-            are not owned by another resource.
+        expected_parents (dict): Name of an owned resource and the name of its
+            parent, as the spec of the resource says. Only needed for owned
+            resources.
 
     Returns:
-        list: Problem descriptions, empty if the series match the resources
+        list: Error messages. Empty if the series match the resources.
 
     """
     label = item.identity_label or "name"
     source = "exporter series"
-    reported = sorted((entry["labels"].get(label) for entry in series), key=str)
-    expected = sorted(resource_names)
-    problems = []
-    if reported != expected:
-        problems.append(
-            build_validation_error_message(
+    reported_names = sorted((entry["labels"].get(label) for entry in series), key=str)
+    expected_names = sorted(resource_names)
+    validation_errors = []
+
+    passed = reported_names == expected_names
+    logger.assertion(
+        f"{item.metric} label {label}: "
+        f"expected={expected_names}, actual={reported_names}, passed={passed}"
+    )
+    if not passed:
+        validation_errors.append(
+            format_validation_error(
                 source,
                 f"{item.metric} label {label}",
-                expected,
-                f"{reported}, missing {sorted(set(expected) - set(reported))}, "
-                f"unexpected {sorted(set(reported) - set(expected), key=str)}",
+                expected_names,
+                f"{reported_names}, "
+                f"missing {sorted(set(expected_names) - set(reported_names))}, "
+                f"unexpected {sorted(set(reported_names) - set(expected_names), key=str)}",
             )
         )
+
     if not item.identity_label:
-        return problems
+        return validation_errors
     for entry in series:
-        labels = entry["labels"]
-        identity = labels.get(label)
-        parent = labels.get("name")
-        if (
-            identity in (expected_parents or {})
-            and parent != expected_parents[identity]
-        ):
-            problems.append(
-                build_validation_error_message(
+        resource_name = entry["labels"].get(label)
+        parent_name = entry["labels"].get("name")
+        if resource_name not in (expected_parents or {}):
+            continue
+        expected_parent = expected_parents[resource_name]
+        passed = parent_name == expected_parent
+        logger.assertion(
+            f"{item.metric} parent of {resource_name}: "
+            f"expected={expected_parent}, actual={parent_name}, passed={passed}"
+        )
+        if not passed:
+            validation_errors.append(
+                format_validation_error(
                     source,
-                    f"{item.metric} parent of {identity}",
-                    expected_parents[identity],
-                    parent,
+                    f"{item.metric} parent of {resource_name}",
+                    expected_parent,
+                    parent_name,
                 )
             )
-    return problems
+    return validation_errors
 
 
-def get_cr_status_phase_rules(prometheus):
+def _read_prometheus_data(
+    response: requests.Response, source: str, key: str = None
+) -> object:
     """
-    Get the alerting rules of the CR status phase group from Prometheus.
+    Read the "data" part of a Prometheus API response.
 
     Args:
-        prometheus (PrometheusAPI): A PrometheusAPI object
+        response (requests.Response): Response of the Prometheus API
+        source (str): Where the response comes from, used in the error message
+        key (str): Key inside "data" to return. None returns all of "data".
 
     Returns:
-        dict: Alert name mapped to the rule as returned by the Prometheus rules
-            API (health, state, duration, lastError, labels, annotations,
-            query), empty if the group is not loaded
+        object: The data, or the value of the key inside it
+
+    Raises:
+        UnexpectedBehaviour: If the request failed or the response is not in the
+            expected format
 
     """
+    if not response.ok:
+        raise UnexpectedBehaviour(
+            f"[{source}] the request failed with HTTP {response.status_code}: "
+            f"{response.text}"
+        )
+    try:
+        data = response.json()["data"]
+        return data if key is None else data[key]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise UnexpectedBehaviour(
+            f"[{source}] the response does not have the expected structure "
+            f"(data{'.' + key if key else ''}): {exc!r}"
+        ) from exc
+
+
+def _index_status_phase_group_rules(
+    groups: list[dict], rule_name_key: str, source: str
+) -> dict:
+    """
+    Put the rules of the CR status phase group in a dict, with the alert name as
+    the key. If several groups have this name, all their rules are used, so an
+    alert defined twice is reported instead of silently replaced.
+
+    Args:
+        groups (list): Rule groups, each a dict with "name" and "rules"
+        rule_name_key (str): Key that holds the alert name in a rule
+        source (str): Where the groups come from, used in the error message
+
+    Returns:
+        dict: Alert name and its rule. Empty if the group is not found.
+
+    Raises:
+        UnexpectedBehaviour: If an alert is defined more than once
+
+    """
+    rules = [
+        rule
+        for group in groups
+        if group["name"] == constants.CR_STATUS_PHASE_ALERTS_GROUP
+        for rule in group["rules"]
+    ]
+    return index_alert_rules_by_name(rules, rule_name_key, source)
+
+
+def get_alert_rules_from_prometheus(
+    prometheus: ocs_ci.utility.prometheus.PrometheusAPI,
+) -> dict:
+    """
+    Get the CR status phase alert rules that Prometheus has loaded.
+
+    Args:
+        prometheus (PrometheusAPI): Prometheus client
+
+    Returns:
+        dict: Alert name and its rule, as the Prometheus rules API returns it.
+            Empty if the group is not loaded.
+
+    Raises:
+        UnexpectedBehaviour: If the request fails, the response is not in the
+            expected format or an alert is defined more than once
+
+    """
+    source = "Prometheus rules API"
     response = prometheus.get("rules", payload={"type": "alert"})
-    groups = response.json()["data"]["groups"]
-    rules = {}
-    for group in groups:
-        if group["name"] == constants.CR_STATUS_PHASE_ALERTS_GROUP:
-            rules.update(
-                build_alert_rules_by_name(
-                    group["rules"], "name", "Prometheus rules API"
-                )
-            )
+    rules = _index_status_phase_group_rules(
+        _read_prometheus_data(response, source, "groups"), "name", source
+    )
     logger.info(
-        f"Found {len(rules)} rules in group {constants.CR_STATUS_PHASE_ALERTS_GROUP}"
+        f"Prometheus loaded {len(rules)} rules in group "
+        f"{constants.CR_STATUS_PHASE_ALERTS_GROUP}: {sorted(rules)}"
     )
     logger.debug(f"CR status phase rules: {rules}")
     return rules
 
 
-def get_cr_status_phase_alerts(prometheus, namespace=None):
+def get_active_cr_status_phase_alerts(
+    prometheus: ocs_ci.utility.prometheus.PrometheusAPI, namespace: str = None
+) -> list[dict]:
     """
-    Get the CR status phase alerts which are pending or firing.
+    Get the CR status phase alerts that are pending or firing.
 
     Args:
-        prometheus (PrometheusAPI): A PrometheusAPI object
-        namespace (str): Namespace of the resources the alerts are about
+        prometheus (PrometheusAPI): Prometheus client
+        namespace (str): Namespace of the resources. Default is the cluster
+            namespace.
 
     Returns:
-        list: Alerts as returned by the Prometheus alerts API
+        list: Alerts, as the Prometheus alerts API returns them
+
+    Raises:
+        UnexpectedBehaviour: If the request fails or the response is not in the
+            expected format
 
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
@@ -1003,30 +1196,41 @@ def get_cr_status_phase_alerts(prometheus, namespace=None):
     response = prometheus.get("alerts")
     alerts = [
         alert
-        for alert in response.json()["data"]["alerts"]
+        for alert in _read_prometheus_data(response, "Prometheus alerts API", "alerts")
         if alert["labels"].get("alertname") in alert_names
-        and is_in_namespace(alert["labels"], namespace)
+        and (
+            alert["labels"].get("exported_namespace")
+            or alert["labels"].get("namespace")
+        )
+        in (None, namespace)
     ]
     logger.debug(f"Found {len(alerts)} pending or firing CR status phase alerts")
     logger.debug(f"CR status phase alerts: {alerts}")
     return alerts
 
 
-def get_resource_alerts(prometheus, alert_name, name, state, namespace=None):
+def get_resource_alerts(
+    prometheus: ocs_ci.utility.prometheus.PrometheusAPI,
+    alert_name: str,
+    name: str,
+    state: str,
+    namespace: str = None,
+) -> list[dict]:
     """
-    Get the alerts of one resource. Alerts of other resources which share the
-    alert name are left out, so that a failure elsewhere does not count.
+    Get the alerts of one resource. Alerts of other resources with the same
+    alert name are left out.
 
     Args:
-        prometheus (PrometheusAPI): A PrometheusAPI object
+        prometheus (PrometheusAPI): Prometheus client
         alert_name (str): Name of the alert
-        name (str): Value of the name label identifying the resource, None for
-            every resource
-        state (str): pending or firing, None for both
-        namespace (str): Namespace of the resource
+        name (str): Value of the "name" label of the resource. None means all
+            resources.
+        state (str): "pending" or "firing". None means both.
+        namespace (str): Namespace of the resource. Default is the cluster
+            namespace.
 
     Returns:
-        list: Alerts as returned by the Prometheus alerts API
+        list: Alerts, as the Prometheus alerts API returns them
 
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
@@ -1035,21 +1239,30 @@ def get_resource_alerts(prometheus, alert_name, name, state, namespace=None):
     return [
         alert
         for alert in alerts
-        if is_in_namespace(alert["labels"], namespace)
+        if (
+            alert["labels"].get("exported_namespace")
+            or alert["labels"].get("namespace")
+        )
+        in (None, namespace)
         and (state is None or alert.get("state") == state)
     ]
 
 
-def get_cr_status_phase_alert_history(prometheus, window, namespace=None):
+def get_cr_status_phase_alert_history(
+    prometheus: ocs_ci.utility.prometheus.PrometheusAPI,
+    window: int,
+    namespace: str = None,
+) -> list[dict]:
     """
-    Get the CR status phase alerts which were pending or firing at any time in
-    the last seconds, which a check of the current alerts can miss when an
-    alert comes and goes between two checks.
+    Get the CR status phase alerts that were pending or firing at any time in
+    the last seconds. This finds an alert that came and went between two checks
+    of the current alerts.
 
     Args:
-        prometheus (PrometheusAPI): A PrometheusAPI object
+        prometheus (PrometheusAPI): Prometheus client
         window (int): Number of seconds to look back
-        namespace (str): Namespace of the resources the alerts are about
+        namespace (str): Namespace of the resources. Default is the cluster
+            namespace.
 
     Returns:
         list: Labels of the alerts, one per alert and state
@@ -1062,29 +1275,33 @@ def get_cr_status_phase_alert_history(prometheus, window, namespace=None):
         log_debug=True,
     )
     history = [
-        item["metric"] for item in result if is_in_namespace(item["metric"], namespace)
+        item["metric"]
+        for item in result
+        if (item["metric"].get("exported_namespace") or item["metric"].get("namespace"))
+        in (None, namespace)
     ]
     logger.debug(f"CR status phase alerts in the last {int(window)}s: {history}")
     return history
 
 
-def get_cr_status_phases(namespace=None):
+def get_cr_status_phases(namespace: str = None) -> dict[str, dict]:
     """
-    Get the CR phase of the deployed resources of every kind that has a status
-    phase metric. Kinds which are not deployed are left out.
+    Get the phase of the deployed resources, for every kind that has a status
+    phase metric. Kinds that are not deployed are left out.
 
     Args:
-        namespace (str): Namespace of the resources
+        namespace (str): Namespace of the resources. Default is the cluster
+            namespace.
 
     Returns:
-        dict: Kind mapped to a dict of resource name and its status.phase,
-            None for a resource which reports no phase
+        dict: Kind and a dict of resource name and its phase. The phase is None
+            for a resource that reports no phase.
 
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
     phases = {}
     for item in metrics.CR_STATUS_PHASES:
-        kind_phases = get_resource_states(item.kind, "phase", namespace)
+        kind_phases = get_resource_field_by_name(item.kind, "phase", namespace)
         if kind_phases:
             phases[item.kind] = kind_phases
     logger.info(f"Deployed kinds with a status phase metric: {list(phases)}")
@@ -1092,30 +1309,36 @@ def get_cr_status_phases(namespace=None):
     return phases
 
 
-def verify_ocs_metrics_exporter(namespace=None):
+def verify_ocs_metrics_exporter(namespace: str = None) -> None:
     """
-    Verify that the OCS metrics exporter pods are running and that the
-    ServiceMonitor scrapes its main port.
+    Check that the OCS metrics exporter pods are running and that the
+    ServiceMonitor scrapes the main port of the exporter.
 
     Args:
-        namespace (str): Namespace of the exporter
+        namespace (str): Namespace of the exporter. Default is the cluster
+            namespace.
 
     Raises:
-        UnexpectedBehaviour: If there is no running exporter pod or the
-            ServiceMonitor does not scrape the main port
+        UnexpectedBehaviour: If no exporter pod is running, or the ServiceMonitor
+            does not scrape the main port
 
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
     pods = get_pods_having_label(constants.OCS_METRICS_EXPORTER, namespace)
+    pod_phases = {pod["metadata"]["name"]: pod["status"]["phase"] for pod in pods}
     not_running = [
-        pod["metadata"]["name"]
-        for pod in pods
-        if pod["status"]["phase"] != constants.STATUS_RUNNING
+        name for name, phase in pod_phases.items() if phase != constants.STATUS_RUNNING
     ]
-    if not pods or not_running:
+    pods_passed = bool(pods) and not not_running
+    logger.assertion(
+        f"OCS metrics exporter pods: expected=at least 1, all "
+        f"{constants.STATUS_RUNNING}, actual={pod_phases}, passed={pods_passed}"
+    )
+    if not pods_passed:
         raise UnexpectedBehaviour(
             f"OCS metrics exporter pods found: {len(pods)}, not running: {not_running}"
         )
+
     service_monitor = OCP(
         kind=constants.SERVICE_MONITORS,
         namespace=namespace,
@@ -1125,26 +1348,29 @@ def verify_ocs_metrics_exporter(namespace=None):
         endpoint.get("port")
         for endpoint in service_monitor["spec"].get("endpoints", [])
     ]
-    logger.debug(f"ServiceMonitor ports: {ports}")
-    if constants.OCS_METRICS_EXPORTER_HTTPS_MAIN_PORT_NAME not in ports:
+    port_name = constants.OCS_METRICS_EXPORTER_HTTPS_MAIN_PORT_NAME
+    logger.assertion(
+        f"ServiceMonitor {constants.OCS_METRICS_EXPORTER_CONTAINER} ports: "
+        f"expected to include {port_name}, actual={ports}, passed={port_name in ports}"
+    )
+    if port_name not in ports:
         raise UnexpectedBehaviour(
             f"ServiceMonitor {constants.OCS_METRICS_EXPORTER_CONTAINER} does not "
-            f"scrape port {constants.OCS_METRICS_EXPORTER_HTTPS_MAIN_PORT_NAME}, "
-            f"ports: {ports}"
+            f"scrape port {port_name}, ports: {ports}"
         )
-    logger.info(f"OCS metrics exporter pods running: {len(pods)}")
 
 
-def get_cr_status_phase_rules_from_cr(namespace=None):
+def get_alert_rules_from_prometheusrule_cr(namespace: str = None) -> dict:
     """
-    Get the rules of the CR status phase group from the PrometheusRule CR.
+    Get the CR status phase alert rules from the PrometheusRule resource.
 
     Args:
-        namespace (str): Namespace of the PrometheusRule
+        namespace (str): Namespace of the PrometheusRule. Default is the cluster
+            namespace.
 
     Returns:
-        dict: Alert name mapped to the rule definition, empty if the group is
-            not defined in the PrometheusRule
+        dict: Alert name and its rule. Empty if the PrometheusRule does not have
+            the group.
 
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
@@ -1153,92 +1379,119 @@ def get_cr_status_phase_rules_from_cr(namespace=None):
         namespace=namespace,
         resource_name=constants.OCS_PROMETHEUS_RULES_NAME,
     ).get()
-    rules = {}
-    for group in prometheus_rule["spec"]["groups"]:
-        if group["name"] == constants.CR_STATUS_PHASE_ALERTS_GROUP:
-            rules.update(
-                build_alert_rules_by_name(group["rules"], "alert", "PrometheusRule")
-            )
+    rules = _index_status_phase_group_rules(
+        prometheus_rule["spec"]["groups"], "alert", "PrometheusRule"
+    )
     logger.info(
-        f"Found {len(rules)} rules in the {constants.OCS_PROMETHEUS_RULES_NAME}"
+        f"The PrometheusRule {constants.OCS_PROMETHEUS_RULES_NAME} has "
+        f"{len(rules)} rules in group {constants.CR_STATUS_PHASE_ALERTS_GROUP}: "
+        f"{sorted(rules)}"
     )
     logger.debug(f"PrometheusRule rules: {rules}")
     return rules
 
 
 @retry(ServiceUnavailable, tries=5, delay=10, backoff=1)
-def check_runbook_url(url):
+def verify_runbook_url_is_reachable(url: str) -> None:
     """
-    Check that a runbook URL is reachable.
+    Check that a runbook URL answers with HTTP 200.
 
     Args:
         url (str): Runbook URL
 
     Raises:
-        ServiceUnavailable: If the host keeps answering with a server error
-        UnexpectedBehaviour: If the URL does not answer with HTTP 200
+        ServiceUnavailable: If the server answers with an error (HTTP 500 or
+            above). The check is repeated before it fails.
+        UnexpectedBehaviour: If the URL answers with another status than 200
 
     """
     response = requests.get(url, timeout=60)
-    logger.debug(f"Runbook {url} answered HTTP {response.status_code}")
+    logger.assertion(
+        f"Runbook {url}: expected=HTTP 200, actual=HTTP {response.status_code}, "
+        f"passed={response.status_code == 200}"
+    )
     if response.status_code >= 500:
         raise ServiceUnavailable(f"Runbook {url} answered HTTP {response.status_code}")
     if response.status_code != 200:
         raise UnexpectedBehaviour(f"Runbook {url} answered HTTP {response.status_code}")
 
 
-def verify_no_cr_status_phase_alerts(prometheus, duration, interval=60):
+def verify_no_cr_status_phase_alerts(
+    prometheus: ocs_ci.utility.prometheus.PrometheusAPI,
+    duration: int,
+    interval: int = 60,
+) -> None:
     """
-    Verify that none of the CR status phase alerts is pending or firing for the
-    given time.
+    Check that no CR status phase alert is pending or firing for some time.
+
+    The alerts are checked every "interval" seconds. At the end, the alert
+    history of the whole time is checked too, to find an alert that came and
+    went between two checks.
 
     Args:
-        prometheus (PrometheusAPI): A PrometheusAPI object
-        duration (int): Number of seconds to observe
+        prometheus (PrometheusAPI): Prometheus client
+        duration (int): Number of seconds to watch
         interval (int): Number of seconds between two checks
 
     Raises:
-        UnexpectedBehaviour: If any CR status phase alert is pending or firing
+        UnexpectedBehaviour: If a CR status phase alert is pending or firing
 
     """
     start_time = time.time()
     end_time = start_time + duration
+    number_of_checks = 0
     while True:
-        alerts = get_cr_status_phase_alerts(prometheus)
-        if alerts:
+        active_alerts = get_active_cr_status_phase_alerts(prometheus)
+        number_of_checks += 1
+        active_alert_names = [alert["labels"]["alertname"] for alert in active_alerts]
+        logger.debug(f"Check {number_of_checks}: active alerts {active_alert_names}")
+        if active_alerts:
             raise UnexpectedBehaviour(
-                f"CR status phase alerts are active: "
-                f"{[alert['labels']['alertname'] for alert in alerts]}"
+                f"CR status phase alerts are active: {active_alert_names}"
             )
         if time.time() >= end_time:
             break
         time.sleep(interval)
-    # An alert which came and went between two checks is not seen above
-    history = get_cr_status_phase_alert_history(prometheus, time.time() - start_time)
-    if history:
+
+    watched_seconds = int(time.time() - start_time)
+    alert_history = get_cr_status_phase_alert_history(prometheus, watched_seconds)
+    history_alert_names = [labels["alertname"] for labels in alert_history]
+    logger.assertion(
+        f"CR status phase alerts in the Prometheus history of the last "
+        f"{watched_seconds}s: expected=[], actual={history_alert_names}, "
+        f"passed={not alert_history}"
+    )
+    if alert_history:
         raise UnexpectedBehaviour(
             f"CR status phase alerts were pending or firing during the "
-            f"observation: {[labels['alertname'] for labels in history]}"
+            f"observation: {history_alert_names}"
         )
-    logger.info(f"No CR status phase alerts were active for {duration} seconds")
+    logger.info(
+        f"No CR status phase alert was pending or firing for {watched_seconds} "
+        f"seconds: {number_of_checks} checks, one every {interval} seconds, and "
+        f"the alert history"
+    )
 
 
-def set_cr_status_phase(kind, name, phase, namespace=None):
+def set_cr_status_phase(
+    kind: str, name: str, phase: str, namespace: str = None
+) -> None:
     """
-    Set the status phase of a resource through its status subresource.
+    Set the status phase of a resource.
 
-    The operator owning the resource rewrites the phase on its next reconcile,
-    and the write itself is an update event which wakes that operator up, so
-    the operator has to be scaled down first for the phase to hold.
+    The operator that owns the resource writes the phase again when it
+    reconciles, and this write wakes the operator up. So scale the operator down
+    first, or the phase will not stay.
 
     Args:
         kind (str): Kind of the resource, for example CephCluster
         name (str): Name of the resource
         phase (str): Phase to write, for example Failure
-        namespace (str): Namespace of the resource
+        namespace (str): Namespace of the resource. Default is the cluster
+            namespace.
 
     Raises:
-        CommandFailed: If the resource does not exist or the patch is rejected
+        CommandFailed: If the resource does not exist or the change is rejected
 
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]

@@ -1,4 +1,5 @@
 import logging
+from collections import defaultdict
 
 import pytest
 from requests.exceptions import RequestException
@@ -33,28 +34,41 @@ logger = logging.getLogger(__name__)
 
 def expected_alert_expression(item):
     """
+    Get the PromQL expression that the alert of a resource should have.
+
+    Every alert except the CephCluster one is silenced while the CephCluster
+    of the same namespace is in failure.
+
     Args:
         item (CrStatusPhase): Row of the resource table
 
     Returns:
-        str: PromQL expression of the alert. All alerts except the CephCluster
-            one are suppressed for the namespace whose CephCluster failed.
+        str: The expression
 
     """
     job = constants.OCS_METRICS_EXPORTER_JOB
     failure = constants.CR_STATUS_PHASE_FAILURE_VALUE
     expression = f'{item.metric}{{job="{job}"}} == {failure}'
-    if item.kind != constants.CEPH_CLUSTER:
-        cephcluster_metric = next(
+    if item.kind == constants.CEPH_CLUSTER:
+        return expression
+
+    cephcluster_metric = next(
+        (
             row.metric
             for row in metrics.CR_STATUS_PHASES
             if row.kind == constants.CEPH_CLUSTER
+        ),
+        None,
+    )
+    if cephcluster_metric is None:
+        pytest.fail(
+            f"metrics.CR_STATUS_PHASES has no {constants.CEPH_CLUSTER} row, so "
+            f"the expression of {item.alert} cannot be built"
         )
-        expression += (
-            f' unless on (namespace) {cephcluster_metric}{{job="{job}"}} '
-            f"== {failure}"
-        )
-    return expression
+    return (
+        f'{expression} unless on (namespace) {cephcluster_metric}{{job="{job}"}} '
+        f"== {failure}"
+    )
 
 
 @blue_squad
@@ -64,15 +78,15 @@ def expected_alert_expression(item):
 @runs_on_provider
 def test_managed_resources_are_healthy():
     """
-    Test that every resource the StorageCluster manages is deployed and
-    healthy.
+    Test that the resources managed by the StorageCluster are deployed and
+    healthy. A resource that must be deployed fails the test when it is missing.
+    An optional resource is only checked when it is deployed.
 
     """
     namespace = config.ENV_DATA["cluster_namespace"]
-    cr_status_phases = monitoring.get_cr_status_phases(namespace)
     mcg_only = config.ENV_DATA.get("mcg_only_deployment")
-    # Resources the StorageCluster manages which have no status phase metric,
-    # as the kind, the status field holding the state and the healthy states
+    # Resources that have no status phase metric: kind, field with the state
+    # and the states that are healthy
     resources_without_metric = (
         (
             constants.CEPHOBJECTSTORE,
@@ -84,36 +98,51 @@ def test_managed_resources_are_healthy():
     )
 
     logger.test_step("Read the state of the resources managed by the StorageCluster")
-    not_deployed = []
-    not_healthy = {}
-    for item in metrics.CR_STATUS_PHASES:
-        phases = cr_status_phases.get(item.kind)
-        if not phases:
-            not_deployed.append(item.kind)
-        not_healthy.update(
-            monitoring.find_unhealthy_resources(
-                item.kind,
-                phases,
-                (constants.STATUS_READY,),
-                required=item.day1 and not mcg_only,
-            )
+    cr_status_phases = monitoring.get_cr_status_phases(namespace)
+    # Each row is: kind, state of every resource of the kind, healthy states and
+    # whether the kind must be deployed
+    kinds_to_check = [
+        (
+            item.kind,
+            cr_status_phases.get(item.kind),
+            (constants.STATUS_READY,),
+            item.day1 and not mcg_only,
         )
+        for item in metrics.CR_STATUS_PHASES
+    ]
     for kind, field, healthy_values in resources_without_metric:
-        states = monitoring.get_resource_states(kind, field, namespace)
-        if not states:
-            not_deployed.append(kind)
-        not_healthy.update(
-            monitoring.find_unhealthy_resources(
-                kind, states, healthy_values, required=False
-            )
-        )
+        states = monitoring.get_resource_field_by_name(kind, field, namespace)
+        kinds_to_check.append((kind, states, healthy_values, False))
 
     logger.test_step("Verify the resources are healthy")
+    missing_resources = []
+    unhealthy_resources = {}
+    for kind, states, healthy_values, required in kinds_to_check:
+        unhealthy = monitoring.get_unhealthy_resources(
+            kind, states, healthy_values, required
+        )
+        unhealthy_resources.update(unhealthy)
+        if states:
+            logger.assertion(
+                f"{kind} state: expected one of {healthy_values}, "
+                f"actual={states}, passed={not unhealthy}"
+            )
+            continue
+        missing_resources.append(kind)
+        if required:
+            logger.assertion(
+                f"{kind}: expected=deployed (required), actual=not deployed, "
+                f"passed=False"
+            )
+        else:
+            logger.info(f"{kind} is optional and not deployed, so it is not checked")
+    logger.info(f"Kinds that are not deployed on this cluster: {missing_resources}")
     logger.assertion(
-        f"Resources not healthy: expected={{}}, actual={not_healthy}. "
-        f"Kinds not deployed on this cluster: {sorted(not_deployed)}"
+        f"Unhealthy resources: expected={{}}, actual={unhealthy_resources}"
     )
-    assert not not_healthy, f"Managed resources are not healthy: {not_healthy}"
+    assert (
+        not unhealthy_resources
+    ), f"Managed resources are not healthy: {unhealthy_resources}"
 
 
 @blue_squad
@@ -123,11 +152,10 @@ def test_managed_resources_are_healthy():
 @runs_on_provider
 def test_storage_cluster_is_healthy():
     """
-    Test that the StorageCluster is Ready and reports the healthy conditions.
+    Test that the StorageCluster is Ready and has the healthy conditions.
 
-    Together with the managed resource test this also covers row 3, which
-    asks that the StorageCluster and the resources it manages agree while
-    everything is healthy.
+    Together with test_managed_resources_are_healthy, this checks that the
+    StorageCluster and the resources it manages agree while all are healthy.
 
     """
     namespace = config.ENV_DATA["cluster_namespace"]
@@ -135,6 +163,10 @@ def test_storage_cluster_is_healthy():
     logger.test_step("Read the StorageCluster phase and conditions")
     phase = get_storage_cluster_phase(namespace)
     conditions = get_storage_cluster_conditions(namespace)
+    logger.info(
+        f"StorageCluster phase: {phase}, conditions: "
+        f"{[(condition.get('type'), condition.get('status')) for condition in conditions]}"
+    )
 
     logger.test_step("Verify the StorageCluster phase and conditions")
     expected_conditions = {
@@ -144,11 +176,15 @@ def test_storage_cluster_is_healthy():
         constants.STATUS_PROGRESSING: "False",
         "Degraded": "False",
     }
-    problems = monitoring.find_storage_cluster_problems(
+    validation_errors = monitoring.validate_storage_cluster_status(
         phase, conditions, expected_conditions
     )
-    logger.assertion(f"expected=no StorageCluster problems, actual={problems}")
-    assert not problems, f"The StorageCluster is not healthy: {problems}"
+    logger.assertion(
+        f"StorageCluster validation errors: expected=[], actual={validation_errors}"
+    )
+    assert (
+        not validation_errors
+    ), f"The StorageCluster is not healthy: {validation_errors}"
 
 
 @blue_squad
@@ -158,9 +194,12 @@ def test_storage_cluster_is_healthy():
 @runs_on_provider
 def test_status_phase_metrics(cr_status_phase_prometheus):
     """
-    Test that the exporter reports every deployed resource in the status phase
-    metrics, with the right labels, the healthy value and the HELP text the
-    alerts rely on, and nothing else.
+    Test the status phase metrics of the OCS metrics exporter. For every metric
+    it checks that:
+    - there is one series for each deployed resource, and no other series
+    - the series have the right job, namespace and value
+    - the series name the right resources
+    - the HELP text gives the phases that the alerts rely on
 
     """
     namespace = config.ENV_DATA["cluster_namespace"]
@@ -173,84 +212,101 @@ def test_status_phase_metrics(cr_status_phase_prometheus):
     all_series = monitoring.get_cr_status_phase_series(
         cr_status_phase_prometheus, namespace
     )
-    all_help = monitoring.get_metric_descriptions(
+    metric_help_texts = monitoring.get_metric_help_texts(
         cr_status_phase_prometheus, [item.metric for item in metrics.CR_STATUS_PHASES]
     )
-    logger.info(
-        f"Read {len(all_series)} series and the HELP text of {len(all_help)} metrics"
-    )
+    series_by_metric = defaultdict(list)
+    for entry in all_series:
+        series_by_metric[entry["metric"]].append(entry)
 
     logger.test_step("Verify the status phase metrics")
-    problems = []
+    validation_errors = []
     for item in metrics.CR_STATUS_PHASES:
-        phases = cr_status_phases.get(item.kind, {})
-        series = [entry for entry in all_series if entry["metric"] == item.metric]
-        if not phases:
-            if series:
-                problems.append(
-                    monitoring.build_validation_error_message(
-                        "exporter series",
-                        f"{item.metric} series for {item.kind} which is not deployed",
-                        0,
-                        len(series),
-                    )
-                )
-            continue
-        if len(series) != len(phases):
-            problems.append(
-                monitoring.build_validation_error_message(
+        deployed_resources = cr_status_phases.get(item.kind, {})
+        series = series_by_metric[item.metric]
+
+        expected_count = (
+            f"{len(deployed_resources)} ({item.kind} {sorted(deployed_resources)})"
+        )
+        count_passed = len(series) == len(deployed_resources)
+        logger.assertion(
+            f"{item.metric} series count: expected={expected_count}, "
+            f"actual={len(series)}, passed={count_passed}"
+        )
+        if not count_passed:
+            validation_errors.append(
+                monitoring.format_validation_error(
                     "exporter series",
                     f"{item.metric} series count",
-                    f"{len(phases)} ({item.kind} {sorted(phases)})",
+                    expected_count,
                     len(series),
                 )
             )
-        for entry in series:
-            labels = entry["labels"]
-            if labels.get("job") != constants.OCS_METRICS_EXPORTER_JOB:
-                problems.append(
-                    monitoring.build_validation_error_message(
-                        "exporter series",
-                        f"{item.metric} job label",
-                        constants.OCS_METRICS_EXPORTER_JOB,
-                        labels.get("job"),
-                    )
+
+        if deployed_resources:
+            for entry in series:
+                labels = entry["labels"]
+                resource_name = labels.get(item.identity_label or "name")
+                # Prometheus sets exported_namespace when the exporter reports
+                # a namespace of its own, otherwise the namespace label is used
+                series_namespace = labels.get("exported_namespace") or labels.get(
+                    "namespace"
                 )
-            if monitoring.get_resource_namespace_from_labels(labels) != namespace:
-                problems.append(
-                    monitoring.build_validation_error_message(
+                series_errors = [
+                    monitoring.format_validation_error(
                         "exporter series",
-                        f"{item.metric} namespace of {labels.get('name')}",
-                        namespace,
-                        monitoring.get_resource_namespace_from_labels(labels),
+                        f"{item.metric} {check} of {resource_name}",
+                        expected,
+                        actual,
                     )
-                )
-            if entry["value"] != item.healthy_value:
-                problems.append(
-                    monitoring.build_validation_error_message(
-                        "exporter series",
-                        f"{item.metric} value of {labels.get('name')}",
-                        item.healthy_value,
-                        entry["value"],
+                    for check, expected, actual in (
+                        ("job", constants.OCS_METRICS_EXPORTER_JOB, labels.get("job")),
+                        ("namespace", namespace, series_namespace),
+                        ("value", item.healthy_value, entry["value"]),
                     )
+                    if actual != expected
+                ]
+                logger.assertion(
+                    f"{item.metric} series of {resource_name}: "
+                    f"job={labels.get('job')}, namespace={series_namespace}, "
+                    f"value={entry['value']}, expected job="
+                    f"{constants.OCS_METRICS_EXPORTER_JOB}, namespace={namespace}, "
+                    f"value={item.healthy_value}, passed={not series_errors}"
                 )
-        expected_parents = (
-            monitoring.get_resource_states(
-                item.kind, item.parent_spec_field, namespace, section="spec"
+                validation_errors.extend(series_errors)
+
+            expected_parents = (
+                monitoring.get_resource_field_by_name(
+                    item.kind, item.parent_spec_field, namespace, section="spec"
+                )
+                if item.parent_spec_field
+                else None
             )
-            if item.parent_spec_field
-            else None
-        )
-        problems.extend(
-            monitoring.find_series_identity_problems(
-                item, series, list(phases), expected_parents=expected_parents
+            validation_errors.extend(
+                monitoring.validate_metric_resource_identity(
+                    item,
+                    series,
+                    list(deployed_resources),
+                    expected_parents=expected_parents,
+                )
             )
-        )
-        problems.extend(
-            monitoring.validate_metric_phase_mapping(item, all_help[item.metric])
-        )
-    logger.assertion(f"expected=no metric problems, actual={problems}")
-    assert not problems, f"Status phase metrics are wrong: {problems}"
+
+        # Prometheus may have no HELP text for a metric that has no series. The
+        # text is checked when the kind is deployed or when Prometheus has it.
+        help_text = metric_help_texts[item.metric]
+        if deployed_resources or help_text is not None:
+            validation_errors.extend(
+                monitoring.validate_metric_phase_mapping(item, help_text)
+            )
+        else:
+            logger.info(
+                f"{item.metric}: {item.kind} is not deployed and Prometheus has "
+                f"no HELP text for it, so the HELP text is not checked"
+            )
+    logger.assertion(
+        f"Metric validation errors: expected=[], actual={validation_errors}"
+    )
+    assert not validation_errors, f"Status phase metrics are wrong: {validation_errors}"
 
 
 @blue_squad
@@ -260,51 +316,62 @@ def test_status_phase_metrics(cr_status_phase_prometheus):
 @runs_on_provider
 def test_alert_rules(cr_status_phase_prometheus):
     """
-    Test that the PrometheusRule holds exactly the status phase alerts, that
-    Prometheus loaded them as specified and that none of them is active.
+    Test that the PrometheusRule has exactly the status phase alerts, that
+    Prometheus loaded them as specified, and that none of them is active.
 
     """
     namespace = config.ENV_DATA["cluster_namespace"]
 
     logger.test_step("Read the alert rules from the PrometheusRule and Prometheus")
-    rules_in_cr = monitoring.get_cr_status_phase_rules_from_cr(namespace)
-    rules_in_prometheus = monitoring.get_cr_status_phase_rules(
+    rules_in_cr = monitoring.get_alert_rules_from_prometheusrule_cr(namespace)
+    rules_in_prometheus = monitoring.get_alert_rules_from_prometheus(
         cr_status_phase_prometheus
     )
 
-    logger.test_step("Verify the PrometheusRule and Prometheus hold the same alerts")
+    logger.test_step("Verify the PrometheusRule and Prometheus have the same alerts")
     expected_alerts = sorted(item.alert for item in metrics.CR_STATUS_PHASES)
     logger.assertion(
         f"Alerts: expected={expected_alerts}, PrometheusRule={sorted(rules_in_cr)}, "
-        f"loaded={sorted(rules_in_prometheus)}"
+        f"loaded by Prometheus={sorted(rules_in_prometheus)}"
     )
     assert (
         sorted(rules_in_cr) == expected_alerts
-    ), f"The PrometheusRule holds {sorted(rules_in_cr)}, expected {expected_alerts}"
+    ), f"The PrometheusRule has {sorted(rules_in_cr)}, expected {expected_alerts}"
     assert (
         sorted(rules_in_prometheus) == expected_alerts
     ), f"Prometheus loaded {sorted(rules_in_prometheus)}, expected {expected_alerts}"
 
     logger.test_step("Verify every alert rule is as specified")
-    problems = []
+    validation_errors = []
     for item in metrics.CR_STATUS_PHASES:
-        problems.extend(
-            monitoring.find_alert_rule_problems(
+        validation_errors.extend(
+            monitoring.validate_alert_rule_configuration(
                 item,
                 rules_in_cr[item.alert],
                 rules_in_prometheus[item.alert],
                 expected_alert_expression(item),
             )
         )
-    logger.assertion(f"expected=no alert rule problems, actual={problems}")
-    assert not problems, f"The alert rules are wrong: {problems}"
+    logger.assertion(
+        f"Alert rule validation errors: expected=[], actual={validation_errors}"
+    )
+    assert not validation_errors, f"The alert rules are wrong: {validation_errors}"
 
     logger.test_step("Verify no status phase alert is active")
-    active = monitoring.get_cr_status_phase_alerts(
+    active_alerts = monitoring.get_active_cr_status_phase_alerts(
         cr_status_phase_prometheus, namespace
     )
-    logger.assertion(f"Active status phase alerts: expected=[], actual={active}")
-    assert not active, f"Status phase alerts are active on a healthy cluster: {active}"
+    active_alert_details = [
+        (alert["labels"]["alertname"], alert["labels"].get("name"), alert["state"])
+        for alert in active_alerts
+    ]
+    logger.assertion(
+        f"Pending or firing alerts (name, resource, state): expected=[], "
+        f"actual={active_alert_details}"
+    )
+    assert (
+        not active_alerts
+    ), f"Status phase alerts are active on a healthy cluster: {active_alert_details}"
 
 
 @blue_squad
@@ -317,11 +384,12 @@ def test_alert_rules(cr_status_phase_prometheus):
 @pytest.mark.parametrize("item", metrics.CR_STATUS_PHASES, ids=lambda item: item.alert)
 def test_alerting_rule_details_page(setup_ui, item):
     """
-    Test that the alerting rule of a status phase alert is listed in the
-    console and that its details page links the runbook of the alert.
+    Test that the console lists the alerting rule of a status phase alert, and
+    that its details page links to the runbook of the alert.
+
     """
-    # Imported here so that a broken UI package fails this test only, rather
-    # than the collection of every test in the module
+    # Imported here so that a broken UI package fails only this test, not the
+    # collection of the whole module
     from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
 
     expected_runbook = f"{constants.CR_STATUS_PHASE_RUNBOOK_BASE_URL}/{item.alert}.md"
@@ -335,7 +403,8 @@ def test_alerting_rule_details_page(setup_ui, item):
     alert_details_page.navigate_backward()
 
     logger.assertion(
-        f"{item.alert} runbook link: expected={expected_runbook}, actual={runbook_link}"
+        f"{item.alert} runbook link: expected={expected_runbook}, "
+        f"actual={runbook_link}, passed={runbook_link == expected_runbook}"
     )
     assert runbook_link == expected_runbook, (
         f"The details page of {item.alert} shows the runbook link {runbook_link}, "
@@ -351,24 +420,29 @@ def test_alerting_rule_details_page(setup_ui, item):
 @runs_on_provider
 def test_alert_runbooks_are_reachable(cr_status_phase_prometheus):
     """
-    Test that the runbook each status phase alert points at can be read.
+    Test that the runbook of every status phase alert can be opened. The
+    runbooks are on github.com, so this needs a cluster that is connected to the
+    internet. test_alert_rules checks only the URL text.
 
-    The runbooks live on github.com, so this needs a connected cluster and it
-    is kept out of the alert rule test, which only checks the URL itself.
     """
     logger.test_step("Read the alert rules from Prometheus")
-    rules_in_prometheus = monitoring.get_cr_status_phase_rules(
+    rules_in_prometheus = monitoring.get_alert_rules_from_prometheus(
         cr_status_phase_prometheus
     )
 
-    logger.test_step("Read the runbook of every status phase alert")
-    problems = []
+    logger.test_step("Open the runbook of every status phase alert")
+    validation_errors = []
     for item in metrics.CR_STATUS_PHASES:
         rule = rules_in_prometheus.get(item.alert)
         url = rule["annotations"].get("runbook_url") if rule else None
         if not url:
-            problems.append(
-                monitoring.build_validation_error_message(
+            logger.assertion(
+                f"{item.alert} runbook_url: expected=a runbook URL, "
+                f"actual={'no rule loaded' if rule is None else 'no annotation'}, "
+                f"passed=False"
+            )
+            validation_errors.append(
+                monitoring.format_validation_error(
                     "Prometheus rules API",
                     f"{item.alert} runbook_url",
                     "a runbook URL",
@@ -376,17 +450,20 @@ def test_alert_runbooks_are_reachable(cr_status_phase_prometheus):
                 )
             )
             continue
+        logger.info(f"Opening the runbook of {item.alert}")
         try:
-            monitoring.check_runbook_url(url)
+            monitoring.verify_runbook_url_is_reachable(url)
         except (UnexpectedBehaviour, ServiceUnavailable, RequestException) as exc:
-            problems.append(
-                monitoring.build_validation_error_message(
+            validation_errors.append(
+                monitoring.format_validation_error(
                     "runbook URL", f"{item.alert} {url}", "HTTP 200", exc
                 )
             )
-    logger.info(f"Checked {len(metrics.CR_STATUS_PHASES)} runbooks")
-    logger.assertion(f"expected=no unreachable runbooks, actual={problems}")
-    assert not problems, f"Runbooks cannot be read: {problems}"
+    logger.assertion(
+        f"Runbook validation errors (of {len(metrics.CR_STATUS_PHASES)} runbooks): "
+        f"expected=[], actual={validation_errors}"
+    )
+    assert not validation_errors, f"Runbooks cannot be opened: {validation_errors}"
 
 
 @blue_squad
@@ -396,14 +473,18 @@ def test_alert_runbooks_are_reachable(cr_status_phase_prometheus):
 @runs_on_provider
 def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
     """
-    Test that restarting the metrics exporter pods brings back the same
-    status phase metrics, with no resource lost, duplicated or changed.
+    Test that after the OCS metrics exporter pods are restarted, the status
+    phase metrics are the same as before: no series lost, added or repeated,
+    and no value or resource name changed.
+
     """
     namespace = config.ENV_DATA["cluster_namespace"]
 
     def series_keys():
-        # A label a series does not have is None, which cannot be ordered
-        # against a string, so the series are ordered by their text
+        # Describe every series by its metric, resource labels, namespace and
+        # value. The pod and instance labels are left out on purpose, because
+        # they change when the pod is restarted. The list is sorted by text
+        # because a missing label is None, which cannot be sorted with strings.
         return sorted(
             (
                 (
@@ -411,7 +492,8 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
                     entry["labels"].get("name"),
                     entry["labels"].get("rados_namespace"),
                     entry["labels"].get("subvolume_group"),
-                    monitoring.get_resource_namespace_from_labels(entry["labels"]),
+                    entry["labels"].get("exported_namespace")
+                    or entry["labels"].get("namespace"),
                     entry["value"],
                 )
                 for entry in monitoring.get_cr_status_phase_series(
@@ -421,67 +503,90 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
             key=str,
         )
 
-    before = series_keys()
-    logger.info(f"{len(before)} status phase series before the restart")
+    logger.test_step("Read the exporter pods and the status phase metrics")
+    exporter_pods = pod.get_pods_having_label(constants.OCS_METRICS_EXPORTER, namespace)
+    pod_names_before_restart = [
+        exporter["metadata"]["name"] for exporter in exporter_pods
+    ]
+    logger.assertion(
+        f"Exporter pods before the restart: expected=at least 1, "
+        f"actual={pod_names_before_restart}"
+    )
+    assert pod_names_before_restart, (
+        f"No exporter pod with the label {constants.OCS_METRICS_EXPORTER} was "
+        f"found in {namespace}, so there is nothing to restart"
+    )
+    metrics_before_restart = series_keys()
     logger.assertion(
         f"Status phase series before the restart in {namespace}: "
-        f"expected=at least 1, actual={len(before)}"
+        f"expected=at least 1, actual={len(metrics_before_restart)}"
     )
-    assert before, (
-        f"The exporter exposes no status phase series in {namespace} before the "
-        "restart, so the restart cannot be verified. The exporter, its "
+    logger.info(f"Metrics before the restart: {metrics_before_restart}")
+    assert metrics_before_restart, (
+        f"The exporter has no status phase series in {namespace} before the "
+        "restart, so the restart cannot be checked. The exporter, its "
         "ServiceMonitor or the Prometheus scrape is broken"
     )
 
     logger.test_step("Restart the OCS metrics exporter pods")
-    exporter_pods = pod.get_pods_having_label(constants.OCS_METRICS_EXPORTER, namespace)
-    deleted_names = [exporter["metadata"]["name"] for exporter in exporter_pods]
     pod.delete_pods(
-        [pod.get_pod_obj(name, namespace) for name in deleted_names], wait=True
-    )
-    logger.assertion(
-        f"Exporter pods after the restart: expected={len(deleted_names)}, "
-        f"deleted={deleted_names}"
+        [pod.get_pod_obj(name, namespace) for name in pod_names_before_restart],
+        wait=True,
     )
     assert pod.wait_for_pods_by_label_count(
-        constants.OCS_METRICS_EXPORTER, len(deleted_names), namespace
-    ), f"The exporter pods {deleted_names} were deleted but no replacement was created"
-    # The count above is reached as soon as the replacement pods exist, so wait
-    # for them to run before the exporter is verified
-    new_names = [
+        constants.OCS_METRICS_EXPORTER, len(pod_names_before_restart), namespace
+    ), (
+        f"The exporter pods {pod_names_before_restart} were deleted but no "
+        f"replacement was created"
+    )
+    # The count above is reached as soon as the new pods exist, so wait for
+    # them to run before the exporter is checked
+    pod_names_after_restart = [
         exporter["metadata"]["name"]
         for exporter in pod.get_pods_having_label(
             constants.OCS_METRICS_EXPORTER, namespace
         )
     ]
-    logger.assertion(
-        f"Exporter pods Running: expected={new_names}, replaced={deleted_names}"
+    pods_running = pod.wait_for_pods_to_be_running(
+        namespace, pod_names=pod_names_after_restart, raise_pod_not_found_error=True
     )
-    assert pod.wait_for_pods_to_be_running(
-        namespace, pod_names=new_names, raise_pod_not_found_error=True
-    ), f"The replacement exporter pods {new_names} did not reach Running"
+    logger.assertion(
+        f"Exporter pods before the restart: {pod_names_before_restart}, after the "
+        f"restart: {pod_names_after_restart}, all running={pods_running}"
+    )
+    assert (
+        pods_running
+    ), f"The new exporter pods {pod_names_after_restart} did not reach Running"
     monitoring.verify_ocs_metrics_exporter(namespace)
 
-    logger.test_step("Verify the series match the ones before the restart")
-    # The exporter rebuilds its metrics on start, so give it a scrape or two
+    logger.test_step("Verify the metrics are the same as before the restart")
+    # The exporter builds its metrics again when it starts, so wait for a few
+    # scrapes
     restart_timeout = 600
     restart_sleep = 30
     try:
         TimeoutSampler(
             timeout=restart_timeout, sleep=restart_sleep, func=series_keys
-        ).wait_for_func_value(before)
+        ).wait_for_func_value(metrics_before_restart)
     except TimeoutExpiredError:
-        missing, unexpected = monitoring.find_missing_and_unexpected_series(
-            before, series_keys()
+        metrics_after_restart = series_keys()
+        missing, unexpected = monitoring.get_series_differences(
+            metrics_before_restart, metrics_after_restart
+        )
+        logger.assertion(
+            f"Metrics after the restart: expected={len(metrics_before_restart)} "
+            f"series, actual={len(metrics_after_restart)} series, "
+            f"missing={missing}, unexpected={unexpected}, passed=False"
         )
         pytest.fail(
-            f"The status phase series after the exporter restart differ from "
-            f"the {len(before)} before it. Missing: {missing}. "
+            f"The status phase series after the exporter restart are not the same "
+            f"as the {len(metrics_before_restart)} before it. Missing: {missing}. "
             f"Unexpected: {unexpected}"
         )
     logger.assertion(
-        f"Series after the restart: expected={len(before)} same series, "
-        f"actual={len(before)} same series"
+        f"Metrics after the restart: expected={len(metrics_before_restart)} series, "
+        f"actual={len(metrics_before_restart)} series, same as before, "
+        f"missing=[], unexpected=[], passed=True"
     )
 
 
@@ -492,15 +597,14 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
 @runs_on_provider
 def test_no_alerts_while_resources_are_healthy(cr_status_phase_prometheus):
     """
-    Test that none of the status phase alerts is pending or firing while the
-    resources stay healthy, for the whole observation time.
+    Test that no status phase alert is pending or firing while the resources
+    stay healthy, for the whole observation time.
 
     """
     observation_seconds = 15 * 60
     logger.test_step(
-        f"Observe the CR status phase alerts for {observation_seconds} seconds"
+        f"Watch the CR status phase alerts for {observation_seconds} seconds"
     )
     monitoring.verify_no_cr_status_phase_alerts(
         cr_status_phase_prometheus, observation_seconds
     )
-    logger.assertion("No CR status phase alert was pending or firing")
