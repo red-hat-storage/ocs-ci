@@ -410,8 +410,9 @@ class VSPHEREBASE(Deployment):
             "ec_default_pools"
         ) and config.ENV_DATA.get("mark_masters_schedulable", True)
 
-        # Importing here to avoid circular dependency (baremetal imports lso_helpers)
-        from ocs_ci.deployment.baremetal import disks_available_to_cleanup
+        from ocs_ci.deployment.helpers.baremetal_disk_helpers import (
+            disks_available_to_cleanup,
+        )
 
         target_nodes = get_nodes(node_type=constants.WORKER_MACHINE)
         if include_masters:
