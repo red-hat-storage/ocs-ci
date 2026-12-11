@@ -14,3 +14,4 @@ spec:
       name: ocs-storagecluster
   manageS3: true
   type: async
+  storageVendor: odf

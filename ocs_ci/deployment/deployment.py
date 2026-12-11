@@ -4096,6 +4096,8 @@ class MultiClusterDROperatorsDeploy(object):
         )
         # Update all the participating clusters in mirror_peer_yaml
         dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
+        # Managed cluster names of the hosted (provider/client) DR clusters
+        hosted_dr_clusters = set()
         if dr_cluster_relations:
             current_dr_clusters_list = []
             for item in dr_cluster_relations[0]:
@@ -4105,9 +4107,11 @@ class MultiClusterDROperatorsDeploy(object):
                 except Exception:
                     hosted = False
                 if hosted:
-                    current_dr_clusters_list.append(
+                    hosted_cluster_name = (
                         f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-{item}"
                     )
+                    current_dr_clusters_list.append(hosted_cluster_name)
+                    hosted_dr_clusters.add(hosted_cluster_name)
                 else:
                     current_dr_clusters_list.append(item)
         else:
@@ -4177,7 +4181,174 @@ class MultiClusterDROperatorsDeploy(object):
             )
         else:
             exec_cmd(f"oc create -f {mirror_peer_yaml.name}")
+
+        # S3Configuration CR is required along with the MirrorPeer for RDR on ODF 5.1+
+        s3_configuration_required = (
+            config.MULTICLUSTER["multicluster_mode"] == "regional-dr"
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_5_1
+        )
+        if s3_configuration_required:
+            for managed_cluster in current_dr_clusters_list:
+                self.create_s3_configuration(
+                    managed_cluster, hosted=managed_cluster in hosted_dr_clusters
+                )
+
         self.validate_mirror_peer(mirror_peer_data["metadata"]["name"])
+
+        if s3_configuration_required:
+            for managed_cluster in current_dr_clusters_list:
+                self.validate_s3_configuration(f"s3-{managed_cluster}")
+
+    def get_provider_cluster_name(self, managed_cluster_name, timeout=600):
+        """
+        Get the provider managed cluster name of a hosted client cluster from the
+        odf-client-info ConfigMap on the hub.
+
+        Args:
+            managed_cluster_name (str): Managed cluster name of the hosted cluster
+            timeout (int): Time in seconds to wait for the entry to appear
+
+        Returns:
+            str: Provider managed cluster name
+
+        Raises:
+            TimeoutExpiredError: If the entry is not found within the timeout
+
+        """
+        # The client entry may be keyed with or without the DR discovery prefix
+        prefix = f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-"
+        candidates = {managed_cluster_name}
+        if managed_cluster_name.startswith(prefix):
+            candidates.add(managed_cluster_name[len(prefix) :])
+
+        client_info = ocp.OCP(
+            kind=constants.CONFIGMAP,
+            resource_name=constants.ODF_CLIENT_INFO_CONFIGMAP,
+            namespace=constants.OPENSHIFT_OPERATORS,
+        )
+
+        def _find_provider():
+            try:
+                data = client_info.get().get("data", {})
+            except CommandFailed:
+                return None
+            for value in data.values():
+                info = json.loads(value)
+                if info.get("clientManagedClusterName") in candidates:
+                    return info.get("providerInfo", {}).get(
+                        "providerManagedClusterName"
+                    )
+            return None
+
+        for provider_name in TimeoutSampler(
+            timeout=timeout, sleep=10, func=_find_provider
+        ):
+            if provider_name:
+                logger.info(
+                    f"Provider cluster for '{managed_cluster_name}' "
+                    f"is '{provider_name}'"
+                )
+                return provider_name
+
+    def create_s3_configuration(self, managed_cluster_name, hosted=False):
+        """
+        Create S3Configuration CR for a managed cluster (RDR).
+        Creation is skipped when an S3Configuration with the same name exists.
+
+        Args:
+            managed_cluster_name (str): Managed cluster name
+            hosted (bool): True if the cluster is a hosted client cluster, in which
+                case spec.internalS3.providerCluster is the provider cluster name
+                taken from the odf-client-info ConfigMap
+
+        """
+        s3_config_name = f"s3-{managed_cluster_name}"
+        s3_config_obj = ocp.OCP(
+            kind=constants.S3_CONFIGURATION,
+            resource_name=s3_config_name,
+            namespace=constants.DR_DEFAULT_NAMESPACE,
+        )
+        if s3_config_obj.is_exist():
+            logger.info(
+                f"S3Configuration '{s3_config_name}' already exists "
+                "— skipping creation"
+            )
+        else:
+            if hosted:
+                provider_cluster = self.get_provider_cluster_name(managed_cluster_name)
+                # ENV_DATA provider_cluster_name of the hosted cluster config must
+                # match the provider name reported in odf-client-info
+                prefix = f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-"
+                cluster_name = managed_cluster_name
+                if cluster_name.startswith(prefix):
+                    cluster_name = cluster_name[len(prefix) :]
+                expected_provider = config.clusters[
+                    config.get_cluster_index_by_name(cluster_name)
+                ].ENV_DATA.get("provider_cluster_name")
+                if expected_provider:
+                    assert expected_provider == provider_cluster, (
+                        f"provider_cluster_name '{expected_provider}' in ENV_DATA of "
+                        f"'{cluster_name}' does not match providerManagedClusterName "
+                        f"'{provider_cluster}' from "
+                        f"{constants.ODF_CLIENT_INFO_CONFIGMAP}"
+                    )
+                else:
+                    logger.warning(
+                        f"provider_cluster_name is not set in ENV_DATA of "
+                        f"'{cluster_name}', skipping comparison with "
+                        f"'{provider_cluster}'"
+                    )
+            else:
+                provider_cluster = managed_cluster_name
+            s3_config_data = templating.load_yaml(constants.S3_CONFIGURATION_YAML)
+            s3_config_data["metadata"]["name"] = s3_config_name
+            s3_config_data["spec"]["internalS3"]["providerCluster"] = provider_cluster
+            s3_config_data["spec"]["managedClusters"] = [managed_cluster_name]
+            s3_config_yaml = tempfile.NamedTemporaryFile(
+                mode="w+", prefix="s3_configuration", delete=False
+            )
+            templating.dump_data_to_temp_yaml(s3_config_data, s3_config_yaml.name)
+            logger.info(f"Creating S3Configuration '{s3_config_name}'")
+            exec_cmd(f"oc create -f {s3_config_yaml.name}")
+
+    def validate_s3_configuration(self, resource_name):
+        """
+        Validate S3Configuration is in 'Ready' phase and the status message is
+        'S3 configured successfully'.
+
+        Args:
+            resource_name (str): Name of the S3Configuration
+
+        Raises:
+            ResourceWrongStatusException: If phase or message is not as expected
+
+        """
+        expected_message = "S3 configured successfully"
+        s3_config = ocp.OCP(
+            kind=constants.S3_CONFIGURATION,
+            namespace=constants.DR_DEFAULT_NAMESPACE,
+            resource_name=resource_name,
+        )
+        s3_config._has_phase = True
+        s3_config.wait_for_phase(phase="Ready", timeout=600)
+        try:
+            for message in TimeoutSampler(
+                timeout=300,
+                sleep=10,
+                func=lambda: s3_config.get().get("status", {}).get("message", ""),
+            ):
+                if message == expected_message:
+                    break
+                logger.debug(
+                    f"S3Configuration '{resource_name}' message: '{message}', "
+                    f"waiting for '{expected_message}'"
+                )
+        except TimeoutExpiredError:
+            raise ResourceWrongStatusException(
+                f"S3Configuration '{resource_name}' status message is not "
+                f"'{expected_message}'"
+            )
+        logger.info(f"S3Configuration '{resource_name}' is Ready: {expected_message}")
 
     def validate_mirror_peer(self, resource_name):
         """
