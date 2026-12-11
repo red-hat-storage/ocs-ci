@@ -133,6 +133,7 @@ def test_managed_resources_are_healthy():
             kind, states, healthy_values, required
         )
         unhealthy_resources.update(unhealthy)
+        logger.debug(f"Resource check - kind={kind}, states={states}, healthy_values={healthy_values}, required={required}")
         if states:
             logger.assertion(
                 f"{kind} state: expected one of {healthy_values}, "
@@ -187,6 +188,7 @@ def test_storage_cluster_is_healthy():
         constants.STATUS_PROGRESSING: "False",
         "Degraded": "False",
     }
+    logger.debug(f"StorageCluster validation - phase={phase}, expected_conditions={expected_conditions}")
     validation_errors = monitoring.validate_storage_cluster_status(
         phase, conditions, expected_conditions
     )
@@ -240,6 +242,7 @@ def test_status_phase_metrics(cr_status_phase_prometheus):
             f"{len(deployed_resources)} ({item.kind} {sorted(deployed_resources)})"
         )
         count_passed = len(series) == len(deployed_resources)
+        logger.debug(f"Metric {item.metric}: expected_count={expected_count}, actual_count={len(series)}")
         logger.assertion(
             f"{item.metric} series count: expected={expected_count}, "
             f"actual={len(series)}, passed={count_passed}"
@@ -277,6 +280,7 @@ def test_status_phase_metrics(cr_status_phase_prometheus):
                     )
                     if actual != expected
                 ]
+                logger.debug(f"Series validation - metric={item.metric}, resource={resource_name}, value={entry['value']}, errors={len(series_errors)}")
                 logger.assertion(
                     f"{item.metric} series of {resource_name}: "
                     f"job={labels.get('job')}, namespace={series_namespace}, "
@@ -362,6 +366,7 @@ def test_alert_rules(cr_status_phase_prometheus):
     logger.test_step("Verify every alert rule is as specified")
     validation_errors = []
     for item in metrics.CR_STATUS_PHASES:
+        logger.debug(f"Validating alert rule configuration for {item.alert}")
         validation_errors.extend(
             monitoring.validate_alert_rule_configuration(
                 item,
@@ -383,6 +388,7 @@ def test_alert_rules(cr_status_phase_prometheus):
         (alert["labels"]["alertname"], alert["labels"].get("name"), alert["state"])
         for alert in active_alerts
     ]
+    logger.debug(f"Active alerts query returned {len(active_alerts)} alerts")
     logger.assertion(
         f"Pending or firing alerts (name, resource, state): expected=[], "
         f"actual={active_alert_details}"
@@ -411,6 +417,7 @@ def test_alerting_rule_details_page(setup_ui, item):
     from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
 
     expected_runbook = f"{constants.CR_STATUS_PHASE_RUNBOOK_BASE_URL}/{item.alert}.md"
+    logger.debug(f"Testing alert {item.alert} runbook: expected={expected_runbook}")
 
     logger.test_step(f"Open the alerting rule details page of {item.alert}")
     alerting_rules_page = PageNavigator().navigate_alerting_page().nav_alerting_rules()
@@ -418,6 +425,7 @@ def test_alerting_rule_details_page(setup_ui, item):
 
     logger.test_step(f"Read the runbook link of {item.alert}")
     runbook_link = alert_details_page.get_runbook_link()
+    logger.debug(f"Retrieved runbook link: {runbook_link}")
     alert_details_page.navigate_backward()
 
     logger.assertion(
@@ -453,6 +461,7 @@ def test_alert_runbooks_are_reachable(cr_status_phase_prometheus):
     for item in metrics.CR_STATUS_PHASES:
         rule = rules_in_prometheus.get(item.alert)
         url = rule["annotations"].get("runbook_url") if rule else None
+        logger.debug(f"Checking runbook URL for {item.alert}: url={url}")
         if not url:
             logger.assertion(
                 f"{item.alert} runbook_url: expected=a runbook URL, "
@@ -486,8 +495,11 @@ def test_alert_runbooks_are_reachable(cr_status_phase_prometheus):
             continue
         logger.info(f"Opening the runbook of {item.alert}")
         try:
+            logger.debug(f"Attempting to reach runbook URL: {url}")
             monitoring.verify_runbook_url_is_reachable(url)
+            logger.debug(f"Successfully reached runbook URL for {item.alert}")
         except (UnexpectedBehaviour, ServiceUnavailable, RequestException) as exc:
+            logger.debug(f"Failed to reach runbook for {item.alert}: {type(exc).__name__}")
             validation_errors.append(
                 monitoring.format_validation_error(
                     "runbook URL", f"{item.alert} {url}", "HTTP 200", exc
@@ -563,6 +575,7 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
     pod_names_before_restart = [
         exporter["metadata"]["name"] for exporter in exporter_pods
     ]
+    logger.debug(f"Exporter pods before restart: {pod_names_before_restart}")
     logger.assertion(
         f"Exporter pods before the restart: expected=at least 1, "
         f"actual={pod_names_before_restart}"
@@ -576,6 +589,7 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
         f"Status phase series before the restart in {namespace}: "
         f"expected=at least 1, actual={len(metrics_before_restart)}"
     )
+    logger.debug(f"Number of metrics before restart: {len(metrics_before_restart)}")
     logger.info(f"Metrics before the restart: {metrics_before_restart}")
     assert metrics_before_restart, (
         f"The exporter has no status phase series in {namespace} before the "
@@ -584,6 +598,7 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
     )
 
     logger.test_step("Restart the OCS metrics exporter pods")
+    logger.debug(f"Deleting exporter pods: {pod_names_before_restart}")
     pod.delete_pods(
         [pod.get_pod_obj(name, namespace) for name in pod_names_before_restart],
         wait=True,
@@ -602,6 +617,7 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
             constants.OCS_METRICS_EXPORTER, namespace
         )
     ]
+    logger.debug(f"New exporter pods after restart: {pod_names_after_restart}")
     pods_running = pod.wait_for_pods_to_be_running(
         namespace, pod_names=pod_names_after_restart, raise_pod_not_found_error=True
     )
@@ -619,11 +635,13 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
     # scrapes
     restart_timeout = 600
     restart_sleep = 30
+    logger.debug(f"Waiting for metrics to match: timeout={restart_timeout}s, sleep={restart_sleep}s")
     sampler = TimeoutSampler(
         timeout=restart_timeout, sleep=restart_sleep, func=series_keys_from_new_pods
     )
     try:
         sampler.wait_for_func_value(metrics_before_restart)
+        logger.debug("Metrics matched before timeout")
     except TimeoutExpiredError:
         # Use what the sampler last saw. A new query here could fail by itself
         # or return a different result than the one that timed out.
@@ -633,11 +651,13 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
                 f"the last query to Prometheus failed with "
                 f"{type(sampler.last_exception).__name__}"
             )
+            logger.debug(f"Last exception during restart wait: {sampler.last_exception}")
         elif metrics_after_restart is None:
             reason = (
                 f"Prometheus still returned series of the old exporter pods "
                 f"{pod_names_before_restart} instead of {pod_names_after_restart}"
             )
+            logger.debug("Still receiving metrics from old pods")
         else:
             missing, unexpected = monitoring.get_series_differences(
                 metrics_before_restart, metrics_after_restart
@@ -647,6 +667,7 @@ def test_metrics_after_exporter_restart(cr_status_phase_prometheus):
                 f"{len(metrics_before_restart)}. Missing: {missing}. "
                 f"Unexpected: {unexpected}"
             )
+            logger.debug(f"Series mismatch - missing={missing}, unexpected={unexpected}")
         logger.assertion(
             f"Metrics after the restart: expected={len(metrics_before_restart)} "
             f"series from {pod_names_after_restart}, actual: {reason}, passed=False"
@@ -685,6 +706,7 @@ def test_no_alerts_while_resources_are_healthy(cr_status_phase_prometheus):
         for name, rule in rules_in_prometheus.items()
         if rule["health"] != "ok"
     }
+    logger.debug(f"Alert rules loaded: {len(rules_in_prometheus)}, unhealthy: {len(unhealthy_rules)}")
     logger.assertion(
         f"Alert rules loaded by Prometheus: expected={expected_alerts}, "
         f"actual={sorted(rules_in_prometheus)}, not healthy={unhealthy_rules}"
