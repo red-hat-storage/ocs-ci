@@ -7,6 +7,7 @@ import logging
 
 from ocs_ci.ocs import defaults
 from ocs_ci.ocs.resources.pod import get_ceph_tools_pod, get_osd_pods, get_osd_pod_id
+from ocs_ci.ocs.utils import is_dr_scenario
 from ocs_ci.utility import version
 from ocs_ci.ocs.constants import (
     MCLOCK_HIGH_CLIENT_OPS,
@@ -37,8 +38,11 @@ def get_required_csvs():
             defaults.ROOK_CEPH_OPERATOR,
             defaults.ODF_PROMETHEUS_OPERATOR,
             defaults.ODF_CLIENT_OPERATOR,
-            defaults.RECIPE_OPERATOR,
         ]
+        # From ODF 5.1 the recipe CSV is only installed on DR setups, so skip
+        # requiring it on non-DR clusters from that version onward.
+        if ocs_version < version.VERSION_5_1 or is_dr_scenario():
+            operators_4_16_additions.append(defaults.RECIPE_OPERATOR)
         ocs_operator_names.extend(operators_4_16_additions)
     if ocs_version >= version.VERSION_4_17:
         operators_4_17_additions = [defaults.CEPHCSI_OPERATOR]
