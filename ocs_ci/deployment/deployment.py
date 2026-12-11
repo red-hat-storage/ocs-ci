@@ -4263,6 +4263,35 @@ class MultiClusterDROperatorsDeploy(object):
 
         """
         s3_config_name = f"s3-{managed_cluster_name}"
+        # Resolve and compare the provider before the existence check so that a
+        # mismatch is also reported on reruns when the resource already exists
+        if hosted:
+            provider_cluster = self.get_provider_cluster_name(managed_cluster_name)
+            # ENV_DATA provider_cluster_name of the hosted cluster config must
+            # match the provider name reported in odf-client-info
+            prefix = f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-"
+            cluster_name = managed_cluster_name
+            if cluster_name.startswith(prefix):
+                cluster_name = cluster_name[len(prefix) :]
+            expected_provider = config.clusters[
+                config.get_cluster_index_by_name(cluster_name)
+            ].ENV_DATA.get("provider_cluster_name")
+            if expected_provider:
+                assert expected_provider == provider_cluster, (
+                    f"provider_cluster_name '{expected_provider}' in ENV_DATA of "
+                    f"'{cluster_name}' does not match providerManagedClusterName "
+                    f"'{provider_cluster}' from "
+                    f"{constants.ODF_CLIENT_INFO_CONFIGMAP}"
+                )
+            else:
+                logger.warning(
+                    f"provider_cluster_name is not set in ENV_DATA of "
+                    f"'{cluster_name}', skipping comparison with "
+                    f"'{provider_cluster}'"
+                )
+        else:
+            provider_cluster = managed_cluster_name
+
         s3_config_obj = ocp.OCP(
             kind=constants.S3_CONFIGURATION,
             resource_name=s3_config_name,
@@ -4274,32 +4303,6 @@ class MultiClusterDROperatorsDeploy(object):
                 "— skipping creation"
             )
         else:
-            if hosted:
-                provider_cluster = self.get_provider_cluster_name(managed_cluster_name)
-                # ENV_DATA provider_cluster_name of the hosted cluster config must
-                # match the provider name reported in odf-client-info
-                prefix = f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-"
-                cluster_name = managed_cluster_name
-                if cluster_name.startswith(prefix):
-                    cluster_name = cluster_name[len(prefix) :]
-                expected_provider = config.clusters[
-                    config.get_cluster_index_by_name(cluster_name)
-                ].ENV_DATA.get("provider_cluster_name")
-                if expected_provider:
-                    assert expected_provider == provider_cluster, (
-                        f"provider_cluster_name '{expected_provider}' in ENV_DATA of "
-                        f"'{cluster_name}' does not match providerManagedClusterName "
-                        f"'{provider_cluster}' from "
-                        f"{constants.ODF_CLIENT_INFO_CONFIGMAP}"
-                    )
-                else:
-                    logger.warning(
-                        f"provider_cluster_name is not set in ENV_DATA of "
-                        f"'{cluster_name}', skipping comparison with "
-                        f"'{provider_cluster}'"
-                    )
-            else:
-                provider_cluster = managed_cluster_name
             s3_config_data = templating.load_yaml(constants.S3_CONFIGURATION_YAML)
             s3_config_data["metadata"]["name"] = s3_config_name
             s3_config_data["spec"]["internalS3"]["providerCluster"] = provider_cluster
@@ -4329,24 +4332,26 @@ class MultiClusterDROperatorsDeploy(object):
             namespace=constants.DR_DEFAULT_NAMESPACE,
             resource_name=resource_name,
         )
-        s3_config._has_phase = True
-        s3_config.wait_for_phase(phase="Ready", timeout=600)
+
+        def _get_status():
+            # phase and message are read from the same response
+            status = s3_config.get().get("status", {})
+            return status.get("phase", ""), status.get("message", "")
+
+        status = ("", "")
         try:
-            for message in TimeoutSampler(
-                timeout=300,
-                sleep=10,
-                func=lambda: s3_config.get().get("status", {}).get("message", ""),
-            ):
-                if message == expected_message:
+            # Single bounded wait (600s) for both phase and message
+            for status in TimeoutSampler(timeout=600, sleep=10, func=_get_status):
+                if status == ("Ready", expected_message):
                     break
                 logger.debug(
-                    f"S3Configuration '{resource_name}' message: '{message}', "
-                    f"waiting for '{expected_message}'"
+                    f"S3Configuration '{resource_name}' phase/message: {status}, "
+                    f"waiting for ('Ready', '{expected_message}')"
                 )
         except TimeoutExpiredError:
             raise ResourceWrongStatusException(
-                f"S3Configuration '{resource_name}' status message is not "
-                f"'{expected_message}'"
+                f"S3Configuration '{resource_name}' did not reach phase 'Ready' "
+                f"with message '{expected_message}'. Last phase/message: {status}"
             )
         logger.info(f"S3Configuration '{resource_name}' is Ready: {expected_message}")
 
@@ -4579,6 +4584,26 @@ class MultiClusterDROperatorsDeploy(object):
         # Create DR policy on ACM hub cluster
         dr_policy_hub_data = templating.load_yaml(constants.DR_POLICY_ACM_HUB)
         policy_name_from_yaml = dr_policy_hub_data["metadata"]["name"]
+        # Apply a configured dr_policy_interval to both the policy name and the
+        # schedulingInterval (same naming as the UI flow). Not applicable for
+        # metro-dr (always 0m) and IBM Cloud managed (fixed 10m).
+        configured_interval = config.ENV_DATA.get("dr_policy_interval")
+        if configured_interval:
+            if config.MULTICLUSTER["multicluster_mode"] == "metro-dr" or (
+                config.ENV_DATA["platform"] == constants.IBMCLOUD_PLATFORM
+                and config.ENV_DATA["deployment_type"] == "managed"
+            ):
+                logger.warning(
+                    f"dr_policy_interval={configured_interval} is not applicable "
+                    "for metro-dr or IBM Cloud managed deployments, ignoring it"
+                )
+            else:
+                dr_policy_hub_data["metadata"][
+                    "name"
+                ] = f"odr-policy-{configured_interval}m"
+                dr_policy_hub_data["spec"][
+                    "schedulingInterval"
+                ] = f"{configured_interval}m"
         # Update DR cluster name and s3profile name
         dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
         primary_cluster_name = get_primary_cluster_config().ENV_DATA["cluster_name"]
@@ -4616,6 +4641,12 @@ class MultiClusterDROperatorsDeploy(object):
             ] + "-".join(dr_cluster_names)
         else:
             cluster_configs = get_non_acm_cluster_config()
+            # Honor a configured dr_policy_name (as the UI flow does) so that
+            # workloads referencing it use the policy that gets created
+            if config.ENV_DATA.get("dr_policy_name"):
+                dr_policy_hub_data["metadata"]["name"] = config.ENV_DATA[
+                    "dr_policy_name"
+                ]
         for cluster in cluster_configs:
             if (
                 cluster.ENV_DATA["cluster_name"]
