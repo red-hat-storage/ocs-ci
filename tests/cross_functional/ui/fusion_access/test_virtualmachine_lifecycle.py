@@ -18,11 +18,16 @@ from ocs_ci.framework.pytest_customization.marks import (
     fa_functional,
     yellow_squad,
     ignore_leftovers,
+    pre_fdf_upgrade,
 )
 from ocs_ci.helpers.helpers import create_unique_resource_name, create_project
 from ocs_ci.ocs.ui.page_objects.virtualmachine_ui import VirtualMachineUI
 
 logger = logging.getLogger(__name__)
+
+# Persist pre-upgrade VM identity for @post_fdf_upgrade verification
+CACHE_KEY_VM_NAME = "fusion_access/pre_upgrade_vm_name"
+CACHE_KEY_VM_NAMESPACE = "fusion_access/pre_upgrade_vm_namespace"
 
 
 @ui
@@ -48,7 +53,8 @@ class TestVirtualMachineLifecycle(ManageTest):
 
     @pytest.mark.polarion_id("OCS-8066")
     @fa_functional
-    def test_create_virtualmachine_from_instancetype(self):
+    @pre_fdf_upgrade
+    def test_create_virtualmachine_from_instancetype(self, request):
         """
         Test to create a VirtualMachine via the new UI wizard.
 
@@ -171,3 +177,10 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info(f"VirtualMachine '{vm_name}' is now Running")
         logger.info("VM Created: PASS")
         logger.info("VM Running: PASS")
+
+        request.config.cache.set(CACHE_KEY_VM_NAME, vm_name)
+        request.config.cache.set(CACHE_KEY_VM_NAMESPACE, namespace)
+        logger.info(
+            f"Cached pre-upgrade VM '{vm_name}' in namespace '{namespace}' for "
+            "post-FDF-upgrade verification"
+        )

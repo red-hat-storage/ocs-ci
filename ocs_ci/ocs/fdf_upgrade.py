@@ -13,7 +13,11 @@ from ocs_ci.deployment.fusion_data_foundation import (
 )
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants, defaults
-from ocs_ci.ocs.cluster import CephCluster, CephHealthMonitor
+from ocs_ci.ocs.cluster import (
+    CephCluster,
+    CephHealthMonitor,
+    DummyCephHealthMonitor,
+)
 from ocs_ci.ocs.defaults import OCS_OPERATOR_NAME
 from ocs_ci.ocs.exceptions import (
     ChannelNotFound,
@@ -22,7 +26,9 @@ from ocs_ci.ocs.exceptions import (
     TimeoutExpiredError,
 )
 from ocs_ci.ocs.resources.csv import get_csvs_start_with_prefix
-from ocs_ci.ocs.resources.packagemanifest import get_packagemanifest_by_catalog_source
+from ocs_ci.ocs.resources.packagemanifest import (
+    get_packagemanifest_by_catalog_source,
+)
 from ocs_ci.ocs.upgrade import BaseUpgrade
 from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import (
@@ -212,6 +218,49 @@ class FDFUpgrade(BaseUpgrade):
                     return csv_name
         raise CSVNotFound(f"No preupgrade CSV found for {resource_name}")
 
+    def get_health_monitor(self):
+        """
+        Return the health monitor context manager for this upgrade.
+
+        Fusion Access clusters have no CephCluster, so a no-op
+        DummyCephHealthMonitor is used. Standard FDF clusters monitor
+        Ceph health during the upgrade.
+
+        Returns:
+            CephHealthMonitor or DummyCephHealthMonitor: Context manager to
+                wrap upgrade steps.
+
+        """
+        if config.DEPLOYMENT.get("fusion_access"):
+            logger.info("Fusion Access cluster detected — using DummyCephHealthMonitor")
+            return DummyCephHealthMonitor()
+        return CephHealthMonitor(CephCluster())
+
+    def post_upgrade_verification(self):
+        """
+        Run post-upgrade verification steps.
+
+        Verifies required CSVs, then on standard FDF clusters also collects
+        post-upgrade images and verifies image/pod versions. Fusion Access
+        clusters skip Ceph-based image and pod verification.
+
+        """
+        self.verify_required_csvs()
+        if config.DEPLOYMENT.get("fusion_access"):
+            logger.info(
+                "Skipping Ceph-based post-upgrade image/pod verification "
+                "for Fusion Access cluster"
+            )
+            return
+
+        old_images = self.get_images_post_upgrade(
+            self.channel,
+            self.pre_upgrade_image_data,
+            self.fdf_upgrade_version,
+        )
+        parsed_versions = self.get_parsed_versions()
+        self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
+
     def run_upgrade(self):
         """
         Execute the complete FDF upgrade workflow.
@@ -223,19 +272,19 @@ class FDFUpgrade(BaseUpgrade):
         4. Subscription channel updates
         5. Upgrade triggering via FusionServiceInstance
         6. Install plan approval and monitoring
-        7. Health monitoring during upgrade via CephHealthMonitor
+        7. Health monitoring during upgrade
         8. Post-upgrade verification
 
-        The upgrade is performed while monitoring Ceph cluster health. If health
-        degrades during the upgrade, the CephHealthMonitor context manager will
-        raise an exception.
+        Health monitoring and post-upgrade verification behavior for Fusion
+        Access vs standard FDF is handled by get_health_monitor and
+        post_upgrade_verification.
 
         Raises:
             AssertionError: If target version is lower than current version
             ConfigurationError: If required configuration is missing or invalid
             ChannelNotFound: If the upgrade subscription channel is not available
             TimeoutExpiredError: If upgrade does not complete within timeout
-            CephHealthException: If Ceph health degrades during upgrade
+            CephHealthException: If Ceph health degrades during upgrade (FDF only)
 
         """
         logger.info("Starting FDF upgrade procedure")
@@ -251,24 +300,20 @@ class FDFUpgrade(BaseUpgrade):
             self.fdf_deployment.create_image_digest_mirror_set(upgrade=True)
             wait_for_machineconfigpool_status(node_type="all")
             self.fdf_deployment.patch_fusion_service_definition(upgrade=True)
-        ceph_cluster = CephCluster()
+
         self.pre_upgrade_csv_data = self.get_csv_name_pre_upgrade()
         self.pre_upgrade_image_data = self.get_pre_upgrade_image(
             self.pre_upgrade_csv_data
         )
-        with CephHealthMonitor(ceph_cluster):
+        with self.get_health_monitor():
             self.update_subscription_channel()
             self.trigger_fdf_upgrade()
             self.fdf_deployment.ensure_install_plan_approval(600)
             self.monitor_fusion_service_instance()
             self.end_time = time.time()
             self.duration = self.end_time - self.start_time
-            old_images = self.get_images_post_upgrade(
-                self.channel, self.pre_upgrade_image_data, self.fdf_upgrade_version
-            )
-        self.verify_required_csvs()
-        parsed_versions = self.get_parsed_versions()
-        self.verify_image_versions(old_images, parsed_versions[1], parsed_versions[0])
+
+        self.post_upgrade_verification()
 
         version = self.fdf_deployment.get_installed_version()
         logger.info(f"FDF upgraded to version {version} successfully")
