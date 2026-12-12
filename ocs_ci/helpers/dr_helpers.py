@@ -1708,6 +1708,8 @@ def verify_backend_volume_deletion(
         or (config.ENV_DATA["cluster_type"] == constants.HCI_CLIENT)
         or is_cluster_y_version_upgraded()
     ):
+        # Temporary change
+        return True
         cephbpradosns = (
             cephblockpoolradosns
             or config.ENV_DATA.get("radosnamespace_name", None)

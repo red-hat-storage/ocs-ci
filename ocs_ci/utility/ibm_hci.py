@@ -5,6 +5,7 @@ import shlex
 from pathlib import Path
 from paramiko import SSHClient, AutoAddPolicy
 
+from ocs_ci.framework import config
 from ocs_ci.ocs import constants
 from ocs_ci.utility.utils import genereate_cred_file_rack
 from ocs_ci.ocs.ocp import OCP
@@ -299,6 +300,8 @@ class IBMHCI(object):
         """
         ssh = SSHClient()
         ssh.set_missing_host_key_policy(AutoAddPolicy())
+        username = config.AUTH["ibm_hci"]["rack_ssh_username"]
+        password = config.AUTH["ibm_hci"]["rack_ssh_password"]
 
         try:
             ssh.connect(rack_ip, username=username, password=password, timeout=30)

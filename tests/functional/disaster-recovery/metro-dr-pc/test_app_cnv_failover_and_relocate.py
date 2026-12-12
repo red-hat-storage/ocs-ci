@@ -124,6 +124,7 @@ class TestCnvApplicationMDR:
 
         # Create CNV applications(appset push+pull)
         cnv_workloads = cnv_dr_workload(
+            num_of_vm_subscription=0,
             num_of_vm_appset_push=1,
             num_of_vm_appset_pull=1,
             vm_type=vm_type,
@@ -168,6 +169,9 @@ class TestCnvApplicationMDR:
         time.sleep(wait_time)
 
         # Shutting down primary cluster nodes
+        set_current_primary_cluster_context(
+            self.wl_namespace, cnv_workloads[0].workload_type
+        )
         node_objs = get_node_objs()
         if primary_cluster_down:
             logger.info("Stopping primary cluster nodes")
