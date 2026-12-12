@@ -1543,6 +1543,65 @@ class Deployment(object):
         logger.info("Sleeping for 30 seconds after CSV created")
         time.sleep(30)
 
+    def install_recipe_operator(self):
+        """
+        Install the Recipe operator on a RDR managed cluster.
+
+        Starting from ODF 5.1 the recipe operator is no longer installed as an
+        odf-operator dependency, so it has to be subscribed explicitly on
+        Regional DR clusters. Channel and source are taken from the already
+        created odf-operator Subscription, so they follow the same logic
+        (custom/default channel, live or internal catalog source).
+
+        """
+        if not (
+            config.multicluster
+            and config.MULTICLUSTER.get("multicluster_mode") == "regional-dr"
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_5_1
+        ):
+            logger.info("Recipe operator installation is not required, skipping")
+            return
+
+        odf_subscription = ocp.OCP(
+            kind=constants.SUBSCRIPTION_COREOS,
+            resource_name=defaults.ODF_OPERATOR_NAME,
+            namespace=self.namespace,
+        ).get()
+        odf_sub_spec = odf_subscription["spec"]
+        recipe_subscription_data = templating.load_yaml(
+            constants.RECIPE_OPERATOR_SUBSCRIPTION_YAML
+        )
+        recipe_subscription_data["spec"]["channel"] = odf_sub_spec["channel"]
+        recipe_subscription_data["spec"]["source"] = odf_sub_spec["source"]
+        logger.info(
+            f"Subscribing to {defaults.RECIPE_OPERATOR} operator, "
+            f"channel: {odf_sub_spec['channel']}, source: {odf_sub_spec['source']}"
+        )
+        recipe_subscription_manifest = tempfile.NamedTemporaryFile(
+            mode="w+", prefix="recipe_subscription_manifest", delete=False
+        )
+        templating.dump_data_to_temp_yaml(
+            recipe_subscription_data, recipe_subscription_manifest.name
+        )
+        exec_cmd(f"oc apply -f {recipe_subscription_manifest.name}")
+        self.wait_for_subscription(
+            defaults.RECIPE_OPERATOR, namespace=constants.OPENSHIFT_OPERATORS
+        )
+        recipe_subscription = ocp.OCP(
+            kind=constants.SUBSCRIPTION_COREOS,
+            resource_name=defaults.RECIPE_OPERATOR,
+            namespace=constants.OPENSHIFT_OPERATORS,
+        )
+        for sample in TimeoutSampler(300, 10, recipe_subscription.get):
+            recipe_csv_name = sample.get("status", {}).get("currentCSV")
+            if recipe_csv_name:
+                break
+        recipe_csv = CSV(
+            resource_name=recipe_csv_name, namespace=constants.OPENSHIFT_OPERATORS
+        )
+        recipe_csv.wait_for_phase("Succeeded", timeout=720)
+        logger.info("Recipe operator installed successfully")
+
     def wait_for_subscription(self, subscription_name, namespace=None):
         """
         Wait for the subscription to appear
@@ -2034,6 +2093,7 @@ class Deployment(object):
             return
         log_step("Subscribe to ODF(OCS) operator and wait CSV to be 'Succeeded'")
         self.subscribe_ocs()
+        self.install_recipe_operator()
         operator_selector = get_selector_for_ocs_operator()
         subscription_plan_approval = config.DEPLOYMENT.get("subscription_plan_approval")
         ocs_version = version.get_semantic_ocs_version_from_config()

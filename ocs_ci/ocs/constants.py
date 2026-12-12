@@ -1741,6 +1741,9 @@ VOLUME_REPLICATION_CLASS = os.path.join(
 OPENSHIFT_DR_CLUSTER_OPERATOR = os.path.join(
     TEMPLATE_MULTICLUSTER_DIR, "openshift_dr_cluster_operator.yaml"
 )
+RECIPE_OPERATOR_SUBSCRIPTION_YAML = os.path.join(
+    TEMPLATE_MULTICLUSTER_DIR, "recipe_operator_subscription.yaml"
+)
 OPENSHIFT_DR_HUB_OPERATOR = os.path.join(
     TEMPLATE_MULTICLUSTER_DIR, "openshift_dr_hub_operator.yaml"
 )
