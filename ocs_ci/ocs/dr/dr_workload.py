@@ -1155,8 +1155,6 @@ class CnvWorkload(DRWorkload):
 
     """
 
-    _repo_cloned = False
-
     def __init__(self, **kwargs):
         """
         Initialize CnvWorkload instance
@@ -1210,21 +1208,13 @@ class CnvWorkload(DRWorkload):
                     + "-"
                     + self.preferred_secondary_cluster
                 )
-        self.target_clone_dir = config.ENV_DATA.get(
-            "target_clone_dir", constants.DR_WORKLOAD_REPO_BASE_DIR
-        )
-        self.cnv_workload_dir = os.path.join(
-            self.target_clone_dir, kwargs.get("workload_dir")
-        )
+        self.workload_path = kwargs.get("workload_path")
         if self.workload_type == constants.SUBSCRIPTION:
             self.channel_name = ""
             self.channel_namespace = create_unique_resource_name("ns", "channel")
-            self.channel_yaml_file = os.path.join(
-                self.target_clone_dir, kwargs.get("workload_dir"), "channel.yaml"
-            )
-        self.cnv_workload_yaml_file = os.path.join(
-            self.cnv_workload_dir, self.workload_name + ".yaml"
-        )
+        # Generated at deploy time from the DR templates
+        self.channel_yaml_file = None
+        self.cnv_workload_yaml_file = None
         self.drpc_yaml_file = os.path.join(constants.DRPC_PATH)
         self.cnv_workload_placement_name = kwargs.get("workload_placement_name")
         self.cnv_workload_pvc_selector = kwargs.get("workload_pvc_selector")
@@ -1235,7 +1225,6 @@ class CnvWorkload(DRWorkload):
         Deployment specific to cnv workloads
 
         """
-        self._deploy_prereqs()
         self.vm_obj = VirtualMachine(
             vm_name=self.vm_name, namespace=self.workload_namespace
         )
@@ -1264,144 +1253,29 @@ class CnvWorkload(DRWorkload):
         )
         templating.dump_data_to_temp_yaml(drpc_yaml_data, drcp_data_yaml.name)
 
-        cnv_workload_yaml_data_load = list(
-            templating.load_yaml(self.cnv_workload_yaml_file, multi_document=True)
+        clusterset_name = (
+            config.ENV_DATA.get("cluster_set") or get_cluster_set_name()[0]
         )
         if self.workload_type == constants.SUBSCRIPTION:
-            # load channel.yaml
-            channel_yaml_data_load = list(
-                templating.load_yaml(self.channel_yaml_file, multi_document=True)
+            channel_yaml_data_load = self._get_subscription_channel_resources()
+            cnv_workload_yaml_data_load = self._get_subscription_resources(
+                clusterset_name
             )
-            for channel_yaml_data in channel_yaml_data_load:
-                if channel_yaml_data["kind"] == "Namespace":
-                    channel_yaml_data["metadata"]["name"] = self.channel_namespace
-                elif channel_yaml_data["kind"] == "Channel":
-                    self.channel_name = channel_yaml_data["metadata"]["name"]
-                    channel_yaml_data["spec"]["pathname"] = self.workload_repo_url
-                    channel_yaml_data["metadata"]["namespace"] = self.channel_namespace
-                    if config.ENV_DATA.get("dr_workload_repo_login"):
-                        channel_yaml_data["spec"].setdefault("secretRef", {})
-                        channel_yaml_data["spec"]["secretRef"][
-                            "name"
-                        ] = constants.PRIVATE_REPO_SUB_SECRET
-            if config.ENV_DATA.get("dr_workload_repo_login"):
-                cnv_sub_private_repo_secret = templating.load_yaml(
-                    constants.PRIVATE_REPO_SUB_SECRET_YAML
-                )
-                cnv_sub_private_repo_secret["metadata"][
-                    "name"
-                ] = constants.PRIVATE_REPO_SUB_SECRET
-                cnv_sub_private_repo_secret["metadata"].setdefault("annotations", {})
-                cnv_sub_private_repo_secret["metadata"].setdefault("labels", {})
-                cnv_sub_private_repo_secret["metadata"]["annotations"][
-                    "apps.open-cluster-management.io/serving-channel"
-                ] = f"{self.channel_namespace}/{self.channel_name}"
-                cnv_sub_private_repo_secret["metadata"][
-                    "namespace"
-                ] = self.channel_namespace
-                cnv_sub_private_repo_secret["metadata"]["labels"][
-                    "apps.open-cluster-management.io/serving-channel"
-                ] = "true"
-                cnv_sub_private_repo_secret["data"]["accessToken"] = base64.b64encode(
-                    config.clusters[get_active_acm_index()]
-                    .AUTH["ibm_hci"]["github_token"]
-                    .encode()
-                ).decode()
-                channel_yaml_data_load.append(cnv_sub_private_repo_secret)
+            self.channel_yaml_file = tempfile.NamedTemporaryFile(
+                mode="w+", prefix="cnv_channel", delete=False
+            ).name
             templating.dump_data_to_temp_yaml(
                 channel_yaml_data_load, self.channel_yaml_file
             )
-        for cnv_workload_yaml_data in cnv_workload_yaml_data_load:
-            if self.workload_type == constants.SUBSCRIPTION:
-                if cnv_workload_yaml_data["kind"] == "Namespace":
-                    cnv_workload_yaml_data["metadata"]["name"] = self.workload_namespace
-                elif cnv_workload_yaml_data["kind"] == "Application":
-                    cnv_workload_yaml_data["metadata"][
-                        "namespace"
-                    ] = self.workload_namespace
-                elif cnv_workload_yaml_data["kind"] == "Subscription":
-                    cnv_workload_yaml_data["metadata"][
-                        "namespace"
-                    ] = self.workload_namespace
-                    cnv_workload_yaml_data["spec"][
-                        "channel"
-                    ] = f"{self.channel_namespace}/{self.channel_name}"
-                elif cnv_workload_yaml_data["kind"] == "ManagedClusterSetBinding":
-                    cnv_workload_yaml_data["metadata"][
-                        "namespace"
-                    ] = self.workload_namespace
-            elif cnv_workload_yaml_data["kind"] == "ApplicationSet":
-                cnv_workload_yaml_data["metadata"]["name"] = self.workload_name
-                # Change the destination namespace for AppSet workload
-                cnv_workload_yaml_data["spec"]["template"]["spec"]["destination"][
-                    "namespace"
-                ] = self.workload_namespace
-
-                # Update repoURL and targetRevision to use the configured repo
-                # (internal mirror in disconnected environments).
-                template_spec = cnv_workload_yaml_data["spec"]["template"]["spec"]
-                if "source" in template_spec:
-                    template_spec["source"]["repoURL"] = self.workload_repo_url
-                    template_spec["source"][
-                        "targetRevision"
-                    ] = self.workload_repo_branch
-                if "sources" in template_spec:
-                    for src in template_spec["sources"]:
-                        src["repoURL"] = self.workload_repo_url
-                        src["targetRevision"] = self.workload_repo_branch
-
-                # Change the AppSet placement label
-                for generator in cnv_workload_yaml_data["spec"]["generators"]:
-                    if (
-                        "clusterDecisionResource" in generator
-                        and "labelSelector" in generator["clusterDecisionResource"]
-                    ):
-                        labels = generator["clusterDecisionResource"][
-                            "labelSelector"
-                        ].get("matchLabels", {})
-                        if "cluster.open-cluster-management.io/placement" in labels:
-                            labels["cluster.open-cluster-management.io/placement"] = (
-                                self.cnv_workload_placement_name
-                            )
-
-                if self.appset_model == "pull":
-                    # load appset_yaml_file, add "annotations" key and add values to it
-                    cnv_workload_yaml_data["spec"]["template"]["metadata"].setdefault(
-                        "annotations", {}
-                    )
-                    cnv_workload_yaml_data["spec"]["template"]["metadata"][
-                        "annotations"
-                    ][
-                        "apps.open-cluster-management.io/ocm-managed-cluster"
-                    ] = "{{name}}"
-                    cnv_workload_yaml_data["spec"]["template"]["metadata"][
-                        "annotations"
-                    ]["argocd.argoproj.io/skip-reconcile"] = "true"
-
-                    # Assign values to the "labels" key
-                    cnv_workload_yaml_data["spec"]["template"]["metadata"]["labels"][
-                        "apps.open-cluster-management.io/pull-to-ocm-managed-cluster"
-                    ] = "true"
-
-            if cnv_workload_yaml_data["kind"] == constants.PLACEMENT:
-                cnv_workload_yaml_data["metadata"][
-                    "name"
-                ] = self.cnv_workload_placement_name
-                cnv_workload_yaml_data["metadata"]["namespace"] = (
-                    self.workload_namespace
-                    if self.workload_type == constants.SUBSCRIPTION
-                    else constants.GITOPS_CLUSTER_NAMESPACE
-                )
-                # Update preferred cluster name
-                cnv_workload_yaml_data["spec"]["predicates"][0][
-                    "requiredClusterSelector"
-                ]["labelSelector"]["matchExpressions"][0]["values"][
-                    0
-                ] = self.preferred_primary_cluster
-
+        else:
+            cnv_workload_yaml_data_load = self._get_appset_resources(clusterset_name)
+        self.cnv_workload_yaml_file = tempfile.NamedTemporaryFile(
+            mode="w+", prefix="cnv_workload", delete=False
+        ).name
         templating.dump_data_to_temp_yaml(
             cnv_workload_yaml_data_load, self.cnv_workload_yaml_file
         )
+
         config.switch_acm_ctx()
         if self.workload_type == constants.SUBSCRIPTION:
             run_cmd(f"oc create -f {self.channel_yaml_file}")
@@ -1413,20 +1287,175 @@ class CnvWorkload(DRWorkload):
         run_cmd(f"oc create -f {drcp_data_yaml.name}")
         self.verify_workload_deployment()
 
-    def _deploy_prereqs(self):
+    def _get_subscription_channel_resources(self):
         """
-        Perform prerequisites
+        Build the Channel namespace, Channel and (optionally) the private repo
+        secret for a Subscription workload from the DR templates
+
+        Returns:
+            list: Resource dicts to be created on the hub cluster
 
         """
-        # Clone workload repo
-        if not CnvWorkload._repo_cloned:
-            CnvWorkload._repo_cloned = True
-            clone_repo(
-                url=self.workload_repo_url,
-                location=self.target_clone_dir,
-                branch=self.workload_repo_branch,
-                clone_token=self.workload_repo_login,
+        channel_namespace_yaml_data = templating.load_yaml(
+            constants.SUBSCRIPTION_NAMESPACE_TEMPLATE_PATH
+        )
+        channel_namespace_yaml_data["metadata"]["name"] = self.channel_namespace
+
+        channel_yaml_data = templating.load_yaml(constants.CHANNEL_PATH)
+        self.channel_name = channel_yaml_data["metadata"]["name"]
+        channel_yaml_data["metadata"]["namespace"] = self.channel_namespace
+        channel_yaml_data["spec"]["pathname"] = self.workload_repo_url
+
+        resources = [channel_namespace_yaml_data, channel_yaml_data]
+        if config.ENV_DATA.get("dr_workload_repo_login"):
+            channel_yaml_data["spec"].setdefault("secretRef", {})
+            channel_yaml_data["spec"]["secretRef"][
+                "name"
+            ] = constants.PRIVATE_REPO_SUB_SECRET
+            cnv_sub_private_repo_secret = templating.load_yaml(
+                constants.PRIVATE_REPO_SUB_SECRET_YAML
             )
+            cnv_sub_private_repo_secret["metadata"][
+                "name"
+            ] = constants.PRIVATE_REPO_SUB_SECRET
+            cnv_sub_private_repo_secret["metadata"].setdefault("annotations", {})
+            cnv_sub_private_repo_secret["metadata"].setdefault("labels", {})
+            cnv_sub_private_repo_secret["metadata"]["annotations"][
+                "apps.open-cluster-management.io/serving-channel"
+            ] = f"{self.channel_namespace}/{self.channel_name}"
+            cnv_sub_private_repo_secret["metadata"][
+                "namespace"
+            ] = self.channel_namespace
+            cnv_sub_private_repo_secret["metadata"]["labels"][
+                "apps.open-cluster-management.io/serving-channel"
+            ] = "true"
+            cnv_sub_private_repo_secret["data"]["accessToken"] = base64.b64encode(
+                config.clusters[get_active_acm_index()]
+                .AUTH["ibm_hci"]["github_token"]
+                .encode()
+            ).decode()
+            resources.append(cnv_sub_private_repo_secret)
+        return resources
+
+    def _get_subscription_resources(self, clusterset_name):
+        """
+        Build Namespace, Application, Subscription, ManagedClusterSetBinding
+        and Placement for a Subscription workload from the DR templates
+
+        Args:
+            clusterset_name (str): ManagedClusterSet name used by the Placement
+
+        Returns:
+            list: Resource dicts to be created on the hub cluster
+
+        """
+        namespace_yaml_data = templating.load_yaml(
+            constants.SUBSCRIPTION_NAMESPACE_TEMPLATE_PATH
+        )
+        namespace_yaml_data["metadata"]["name"] = self.workload_namespace
+
+        app_yaml_data = templating.load_yaml(constants.SUBSCRIPTION_APP_PATH)
+        app_yaml_data["metadata"]["name"] = self.workload_namespace
+        app_yaml_data["metadata"]["namespace"] = self.workload_namespace
+        app_yaml_data["spec"]["selector"]["matchExpressions"][0]["values"][
+            0
+        ] = self.workload_namespace
+
+        subscription_yaml_data = templating.load_yaml(
+            constants.SUBSCRIPTION_WORKLOAD_TEMPLATE_PATH
+        )
+        subscription_yaml_data["metadata"]["name"] = self.workload_namespace
+        subscription_yaml_data["metadata"]["namespace"] = self.workload_namespace
+        subscription_yaml_data["metadata"]["labels"]["app"] = self.workload_namespace
+        subscription_yaml_data["metadata"]["annotations"][
+            "apps.open-cluster-management.io/git-path"
+        ] = self.workload_path
+        subscription_yaml_data["metadata"]["annotations"][
+            "apps.open-cluster-management.io/git-branch"
+        ] = self.workload_repo_branch
+        subscription_yaml_data["spec"][
+            "channel"
+        ] = f"{self.channel_namespace}/{self.channel_name}"
+        subscription_yaml_data["spec"]["placement"]["placementRef"][
+            "name"
+        ] = self.cnv_workload_placement_name
+
+        clusterset_binding_yaml_data = templating.load_yaml(
+            constants.MANAGEDCLUSTER_SETBINDING_PATH
+        )
+        clusterset_binding_yaml_data["metadata"]["name"] = clusterset_name
+        clusterset_binding_yaml_data["metadata"]["namespace"] = self.workload_namespace
+        clusterset_binding_yaml_data["spec"]["clusterSet"] = clusterset_name
+
+        placement_yaml_data = templating.load_yaml(
+            constants.PLACEMENT_SUBSCRIPTION_PATH
+        )
+        placement_yaml_data["metadata"]["name"] = self.cnv_workload_placement_name
+        placement_yaml_data["metadata"]["namespace"] = self.workload_namespace
+        placement_yaml_data["spec"]["predicates"][0]["requiredClusterSelector"][
+            "labelSelector"
+        ]["matchExpressions"][0]["values"][0] = self.preferred_primary_cluster
+        placement_yaml_data["spec"]["clusterSets"][0] = clusterset_name
+
+        return [
+            namespace_yaml_data,
+            app_yaml_data,
+            subscription_yaml_data,
+            clusterset_binding_yaml_data,
+            placement_yaml_data,
+        ]
+
+    def _get_appset_resources(self, clusterset_name):
+        """
+        Build ApplicationSet and Placement for an AppSet workload from the DR
+        template, for either push or pull model
+
+        Args:
+            clusterset_name (str): ManagedClusterSet name used by the Placement
+
+        Returns:
+            list: Resource dicts to be created on the hub cluster
+
+        """
+        appset_yaml_data_list = list(
+            templating.load_yaml(
+                constants.APPSET_WORKLOAD_TEMPLATE, multi_document=True
+            )
+        )
+        for appset_yaml_data in appset_yaml_data_list:
+            if appset_yaml_data["kind"] == constants.PLACEMENT:
+                appset_yaml_data["metadata"]["name"] = self.cnv_workload_placement_name
+                appset_yaml_data["spec"]["predicates"][0]["requiredClusterSelector"][
+                    "labelSelector"
+                ]["matchExpressions"][0]["values"][0] = self.preferred_primary_cluster
+                appset_yaml_data["spec"]["clusterSets"][0] = clusterset_name
+            elif appset_yaml_data["kind"] == constants.APPLICATION_SET:
+                appset_yaml_data["metadata"]["name"] = self.workload_name
+                appset_yaml_data["spec"]["generators"][0]["clusterDecisionResource"][
+                    "labelSelector"
+                ]["matchLabels"][
+                    "cluster.open-cluster-management.io/placement"
+                ] = self.cnv_workload_placement_name
+                template = appset_yaml_data["spec"]["template"]
+                template["metadata"]["name"] = f"{self.workload_name}-{{{{name}}}}"
+                template_spec = template["spec"]
+                template_spec["destination"]["namespace"] = self.workload_namespace
+                source = template_spec["sources"][0]
+                source["repoURL"] = self.workload_repo_url
+                source["targetRevision"] = self.workload_repo_branch
+                source["path"] = self.workload_path
+                if self.appset_model != "pull":
+                    # The template is pull model based, drop pull specific
+                    # metadata and use single source for push model
+                    template["metadata"].pop("annotations", None)
+                    template["metadata"]["labels"].pop(
+                        "apps.open-cluster-management.io/pull-to-ocm-managed-cluster",
+                        None,
+                    )
+                    source.pop("repositoryType", None)
+                    template_spec["source"] = source
+                    del template_spec["sources"]
+        return appset_yaml_data_list
 
     def add_annotation_to_placement(self):
         """
@@ -1447,28 +1476,6 @@ class CnvWorkload(DRWorkload):
         placement_obj.annotate(
             annotation="cluster.open-cluster-management.io/experimental-scheduling-disable='true'"
         )
-
-    def _get_workload_name(self):
-        """
-        Get cnv workload name
-
-        """
-        cnv_workload_data = list(
-            templating.load_yaml(self.cnv_workload_yaml_file, multi_document=True)
-        )
-
-        for _wl_data in cnv_workload_data:
-            if (
-                _wl_data["kind"] == constants.APPLICATION_SET
-                or _wl_data["kind"] == constants.SUBSCRIPTION
-            ):
-                return _wl_data["metadata"]["name"]
-            if self.workload_type == constants.APPLICATION_SET:
-                if _wl_data["kind"] == constants.APPLICATION_SET:
-                    return _wl_data["metadata"]["name"]
-            else:
-                if _wl_data["kind"] == constants.SUBSCRIPTION:
-                    return _wl_data["metadata"]["name"]
 
     def verify_workload_deployment(self):
         """
@@ -1515,6 +1522,16 @@ class CnvWorkload(DRWorkload):
 
         """
         try:
+            if not self.cnv_workload_yaml_file:
+                # Deployment failed before the hub resources were generated,
+                # only the resources created on the managed clusters are left
+                log.warning(
+                    f"No hub resources were created for workload {self.workload_name}, "
+                    f"cleaning up namespace {self.workload_namespace} on managed clusters only"
+                )
+                self._cleanup_managed_clusters_resources()
+                return
+
             config.switch_acm_ctx()
             run_cmd(  # IgnoreDeprecation
                 f"oc delete --wait=false -f {self.cnv_workload_yaml_file}"
@@ -1549,19 +1566,55 @@ class CnvWorkload(DRWorkload):
                 )
                 vm_obj.wait_for_delete(timeout=300)
 
-            if self.workload_type == constants.SUBSCRIPTION:
-                config.switch_acm_ctx()
-                run_cmd(f"oc delete -f {self.channel_yaml_file}")  # IgnoreDeprecation
-
         except (
             TimeoutExpired,
             TimeoutExpiredError,
             TimeoutError,
             AssertionError,
             UnexpectedBehaviour,
+            CommandFailed,
         ) as ex:
             err_msg = f"Failed to delete the workload: {ex}"
             raise ResourceNotDeleted(err_msg)
+
+        finally:
+            self._cleanup_hub_channel_and_temp_files()
+
+    def _cleanup_managed_clusters_resources(self):
+        """
+        Delete the VM secrets and the workload namespace from the managed
+        clusters. Used when the workload was never created on the hub cluster.
+
+        """
+        for cluster in get_non_acm_cluster_config():
+            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+            ocp.OCP(kind=constants.NAMESPACE).delete(
+                resource_name=self.workload_namespace, wait=False
+            )
+
+    def _cleanup_hub_channel_and_temp_files(self):
+        """
+        Delete the Subscription channel from the hub cluster and remove the
+        generated temp YAML files. Runs even when workload deletion failed so
+        that the channel and its namespace are not leaked. Failures are only
+        logged to not mask the original exception.
+
+        """
+        if self.channel_yaml_file:
+            try:
+                config.switch_acm_ctx()
+                run_cmd(  # IgnoreDeprecation
+                    f"oc delete --ignore-not-found -f {self.channel_yaml_file}"
+                )
+            except CommandFailed as ex:
+                log.warning(
+                    f"Failed to delete the channel namespace {self.channel_namespace}: {ex}"
+                )
+        for temp_file in (self.channel_yaml_file, self.cnv_workload_yaml_file):
+            if temp_file and os.path.exists(temp_file):
+                os.remove(temp_file)
+        self.channel_yaml_file = None
+        self.cnv_workload_yaml_file = None
 
     def manage_dr_vm_secrets(self):
         """
