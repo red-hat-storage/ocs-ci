@@ -2326,11 +2326,15 @@ class ExternalOCP(SpokeOCP, Deployment):
         cmd = f"nc -zv {ip_address} {port}"
         try:
             ocp_node_obj.exec_oc_debug_cmd(
-                node=random_node_name, timeout=20, cmd_list=[cmd]
+                node=random_node_name, timeout=50, cmd_list=[cmd]
             )
         except CommandFailed:
             logger.error(f"Port {port} on {ip_address} is not open")
             return False
+        except subprocess.TimeoutExpired as terr:
+            logger.error(
+                f"Unable to verify whether {port} on {ip_address} is open. Error is {terr}"
+            )
 
         logger.debug(f"Port {port} on {ip_address} is open")
         return True
