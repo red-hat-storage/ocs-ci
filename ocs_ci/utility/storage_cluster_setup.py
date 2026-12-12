@@ -273,6 +273,8 @@ class StorageClusterSetup(object):
             count = config.DEPLOYMENT.get("local_storage_storagedeviceset_count")
             if count is not None:
                 deviceset_data["count"] = count
+        else:
+            deviceset_data["name"] = constants.DEFAULT_DEVICESET_PVC_NAME
 
         # Allow lower instance requests and limits for OCS deployment
         # The resources we need to change can be found here:
