@@ -6,15 +6,22 @@ lokistack stack
 import logging
 import base64
 
+import pytest
+
 from ocs_ci.ocs import constants, ocp
 from ocs_ci.utility import templating
-from ocs_ci.ocs.exceptions import CommandFailed
+from ocs_ci.ocs.exceptions import (
+    CommandFailed,
+    ConfigMapDataNotAvailable,
+    ResourceNotFoundError,
+)
 from ocs_ci.helpers import helpers
 from ocs_ci.utility import deployment_openshift_logging as ocp_logging_obj
 from ocs_ci.utility.utils import (
     exec_cmd,
     TimeoutSampler,
 )
+from ocs_ci.ocs.resources.objectbucket import wait_for_obc_phase
 from ocs_ci.ocs.resources.packagemanifest import PackageManifest
 from ocs_ci.ocs.resources.csv import CSV, get_csvs_start_with_prefix
 from ocs_ci.helpers.helpers import (
@@ -196,31 +203,6 @@ def get_lokistack_subscription():
     return bool(lo_sub)
 
 
-def get_obc():
-    """
-    Checking for successful creation of OBC for providing s3 object storage for lokistack.
-
-    Returns:
-        bool:  The return value. True for success  if obc created, False otherwise.
-
-    """
-
-    obc_obj = ocp.OCP(
-        kind=constants.OBC, namespace=constants.OPENSHIFT_LOGGING_NAMESPACE
-    )
-
-    obc_info = obc_obj.get(out_yaml_format=True)
-    obc = obc_obj.check_resource_existence(
-        resource_name=constants.OBJECT_BUCKET_CLAIM,
-        should_exist=True,
-        timeout=200,
-    )
-    logger.info("OBC is created successfully")
-    if obc:
-        logger.info(obc_info)
-    return bool(obc)
-
-
 def get_secret_to_lokistack():
     """
     check if secret is created successfully that will contains endpoint and
@@ -360,7 +342,6 @@ def setup_sa_permissions():
     exec_cmd(cmd)
 
 
-@retry(CommandFailed, tries=5, delay=60, backoff=2)
 def create_clusterlogforwarder(yaml_file, skip_resource_exists=False):
     """
     Create a ClusterLogForwarder CR to collect logs from nodes and
@@ -379,9 +360,11 @@ def create_clusterlogforwarder(yaml_file, skip_resource_exists=False):
     try:
         clf_obj.create(yaml_file=yaml_file)
     except CommandFailed as e:
-        if "AlreadyExists" in str(e) and skip_resource_exists:
-            logger.warning("clusterlogforwader already exists")
-            return True
+        if "AlreadyExists" in str(e):
+            logger.warning(
+                "clusterlogforwarder already exists, skipping creation "
+                "and continuing with pod/PVC verification"
+            )
         else:
             raise
 
@@ -404,7 +387,7 @@ def create_clusterlogforwarder(yaml_file, skip_resource_exists=False):
     )
     pvc_status = pvc_obj.wait_for_resource(
         condition=constants.STATUS_BOUND,
-        resource_count=nodes_in_cluster,
+        selector="app.kubernetes.io/instance=logging-loki",
         timeout=150,
         sleep=5,
     )
@@ -549,6 +532,19 @@ def install_logging(skip_resource_exists=False):
 
     logger.info("Configuring Openshift-logging")
 
+    # Check if cluster-logging operator is available in the catalog
+    try:
+        package_manifest = PackageManifest(
+            resource_name="cluster-logging",
+            selector="catalog=redhat-operators",
+        )
+        package_manifest.get()  # Verify it exists
+    except ResourceNotFoundError:
+        pytest.skip(
+            "cluster-logging operator not available in catalog. "
+            "Skipping openshift-logging tests."
+        )
+
     # Gets OCP version to align logging version to OCP version
     package_manifest = PackageManifest(
         resource_name=constants.CLUSTERLOGGING_SUBSCRIPTION,
@@ -603,25 +599,40 @@ def install_logging(skip_resource_exists=False):
     obc_yaml["spec"]["storageClassName"] = get_storage_class_for_logging()
     helpers.create_resource(**obc_yaml)
 
-    ocp_logging_obj.get_obc()
-
-    # Creating secret
-    sample = TimeoutSampler(
-        timeout=500,
-        sleep=20,
-        func=run_cmd_verify_cli_output,
-        cmd=(
-            f"oc -n {constants.OPENSHIFT_LOGGING_NAMESPACE} get configmap"
-            f" {constants.OBJECT_BUCKET_CLAIM} -o jsonpath='{{.data.BUCKET_PORT}}'"
-        ),
+    wait_for_obc_phase(
+        obc_name=constants.OBJECT_BUCKET_CLAIM,
+        namespace=constants.OPENSHIFT_LOGGING_NAMESPACE,
+        phase=constants.STATUS_BOUND,
+        timeout=300,
     )
-    if not sample.wait_for_func_status(result=True):
-        raise Exception("Failed to get configmap")
 
+    # Wait for ConfigMap to be created by OBC provisioner and for
+    # BUCKET_NAME / BUCKET_HOST to be populated by the provisioner.
     configmap_obj = ocp.OCP(
         kind=constants.CONFIGMAP, namespace=constants.OPENSHIFT_LOGGING_NAMESPACE
     )
-    cm_dict = configmap_obj.get(resource_name=constants.OBJECT_BUCKET_CLAIM)
+    if not configmap_obj.check_resource_existence(
+        resource_name=constants.OBJECT_BUCKET_CLAIM,
+        should_exist=True,
+        timeout=180,
+    ):
+        raise ConfigMapDataNotAvailable(
+            f"ConfigMap {constants.OBJECT_BUCKET_CLAIM} was not created in "
+            f"{constants.OPENSHIFT_LOGGING_NAMESPACE} within the timeout"
+        )
+
+    # TimeoutSampler raises TimeoutExpiredError if BUCKET_NAME / BUCKET_HOST
+    # are not populated within the timeout, so cm_dict is always set after the loop.
+    for cm in TimeoutSampler(
+        timeout=180,
+        sleep=10,
+        func=configmap_obj.get,
+        resource_name=constants.OBJECT_BUCKET_CLAIM,
+    ):
+        data = (cm or {}).get("data", {})
+        if data.get("BUCKET_NAME") and data.get("BUCKET_HOST"):
+            cm_dict = cm
+            break
 
     access_key_cmd = (
         f"oc get -n {constants.OPENSHIFT_LOGGING_NAMESPACE}"
