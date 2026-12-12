@@ -666,6 +666,19 @@ def fs_md5(fs_pod):
     return md5
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item):
+    """Keep setup, the test, and reporting on the selected ODF cluster."""
+    callspec = getattr(item, "callspec", None)
+    index = callspec.params.get("odf_cluster_index") if callspec else None
+    if not isinstance(index, int):  # Pytest uses a sentinel for an empty parameter set.
+        yield
+        return
+
+    with config.RunWithConfigContext(index):
+        yield
+
+
 @pytest.fixture(scope="session")
 def upgrade_stats():
     """
