@@ -5,6 +5,7 @@ OCS Metrics module.
 Code in this module Supports monitoring test cases dealing with OCS metrics.
 """
 
+from collections import namedtuple
 from datetime import datetime
 import logging
 
@@ -365,4 +366,139 @@ provider_metrics = (
     "ocs_storage_client_last_heartbeat",
     "ocs_storage_provider_operator_version",
     "ocs_storage_client_operator_version",
+)
+
+
+CrStatusPhase = namedtuple(
+    "CrStatusPhase",
+    [
+        "kind",
+        "metric",
+        "alert",
+        "severity",
+        "healthy_value",
+        "day1",
+        "help_phase",
+        "identity_label",
+        "failure_phase",
+        "parent_spec_field",
+    ],
+    # Most series name the resource in the "name" label. The series of a
+    # resource owned by another one names the owner there instead and carries
+    # its own name in identity_label, while parent_spec_field is the field of
+    # the spec which names that owner.
+    # help_phase is how the HELP text of the metric names the failure value, it
+    # is not always a phase which can be written to a resource (Failed and
+    # ReconcileFailed share the value 2 of the generic kinds). failure_phase is
+    # the phase to write to put the resource into failure, None where no valid
+    # phase is known.
+    defaults=(None, None, None),
+)
+
+# Per-resource status phase metrics and the alerts raised for them (OCS 5.1+).
+# day1 is True for resources present on a default deployment, False for
+# resources which exist only when configured. CephNFS, CephNVMeOFGateway,
+# CephRBDMirror and CephObjectStoreUser report 0=Empty, 1=Ready,
+# 2=Failed/ReconcileFailed, 3=Reconciling.
+CR_STATUS_PHASES = (
+    CrStatusPhase(
+        kind="CephBlockPool",
+        metric="ocs_cephblockpool_status_phase",
+        alert="OCSCephBlockPoolPhaseFailure",
+        severity="warning",
+        healthy_value=3,
+        day1=True,
+        help_phase="Failure",
+        failure_phase="Failure",
+    ),
+    CrStatusPhase(
+        kind="CephBlockPoolRadosNamespace",
+        metric="ocs_cephblockpoolradosnamespace_status_phase",
+        alert="OCSCephBlockPoolRadosNamespacePhaseFailure",
+        severity="warning",
+        healthy_value=3,
+        day1=True,
+        help_phase="Failure",
+        identity_label="rados_namespace",
+        failure_phase="Failure",
+        parent_spec_field="blockPoolName",
+    ),
+    CrStatusPhase(
+        kind="CephFilesystem",
+        metric="ocs_cephfilesystem_status_phase",
+        alert="OCSCephFilesystemPhaseFailure",
+        severity="warning",
+        healthy_value=3,
+        day1=True,
+        help_phase="Failure",
+        failure_phase="Failure",
+    ),
+    CrStatusPhase(
+        kind="CephFilesystemSubVolumeGroup",
+        metric="ocs_cephfilesystemsubvolumegroup_status_phase",
+        alert="OCSCephFilesystemSubVolumeGroupPhaseFailure",
+        severity="warning",
+        healthy_value=3,
+        day1=True,
+        help_phase="Failure",
+        identity_label="subvolume_group",
+        failure_phase="Failure",
+        parent_spec_field="filesystemName",
+    ),
+    CrStatusPhase(
+        kind=constants.CEPH_CLUSTER,
+        metric="ocs_cephcluster_status_phase",
+        alert="OCSCephClusterPhaseFailure",
+        severity="critical",
+        healthy_value=3,
+        day1=True,
+        help_phase="Failure",
+        failure_phase="Failure",
+    ),
+    CrStatusPhase(
+        kind=constants.CEPHNFS,
+        metric="ocs_cephnfs_status_phase",
+        alert="OCSCephNFSPhaseFailure",
+        severity="warning",
+        healthy_value=1,
+        day1=False,
+        help_phase="Failed/ReconcileFailed",
+    ),
+    CrStatusPhase(
+        kind=constants.CEPHNVMEOFGATEWAY,
+        metric="ocs_cephnvmeofgateway_status_phase",
+        alert="OCSCephNVMeOFGatewayPhaseFailure",
+        severity="warning",
+        healthy_value=1,
+        day1=False,
+        help_phase="Failed/ReconcileFailed",
+    ),
+    CrStatusPhase(
+        kind=constants.CEPHRBDMIRROR,
+        metric="ocs_cephrbdmirror_status_phase",
+        alert="OCSCephRBDMirrorPhaseFailure",
+        severity="warning",
+        healthy_value=1,
+        day1=False,
+        help_phase="Failed/ReconcileFailed",
+    ),
+    CrStatusPhase(
+        kind=constants.CEPHOBJECTSTOREUSER,
+        metric="ocs_cephobjectstoreuser_status_phase",
+        alert="OCSCephObjectStoreUserPhaseFailure",
+        severity="warning",
+        healthy_value=1,
+        day1=False,
+        help_phase="Failed/ReconcileFailed",
+    ),
+    CrStatusPhase(
+        kind=constants.NOOBAA_KIND,
+        metric="ocs_noobaa_status_phase",
+        alert="OCSNooBaaPhaseFailure",
+        severity="critical",
+        healthy_value=5,
+        day1=True,
+        help_phase="Rejected",
+        failure_phase="Rejected",
+    ),
 )

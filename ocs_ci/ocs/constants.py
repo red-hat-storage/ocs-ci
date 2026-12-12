@@ -136,6 +136,7 @@ STATUS_PEERED = "Peered"
 STATUS_PENDING = "Pending"
 STATUS_CONTAINER_CREATING = "ContainerCreating"
 STATUS_AVAILABLE = "Available"
+STATUS_CONNECTED = "Connected"
 STATUS_RUNNING = "Running"
 STATUS_TERMINATING = "Terminating"
 STATUS_CLBO = "CrashLoopBackOff"
@@ -219,6 +220,9 @@ CEPHBLOCKPOOL_THICK = "CephBlockPoolThick"
 CEPHBLOCKPOOL_SC = "ocs-storagecluster-ceph-rbd"
 CEPH_NVMEOF_SC = "ocs-storagecluster-ceph-nvmeof"
 CEPHNVMEOFGATEWAY = "CephNVMeOFGateway"
+CEPHNFS = "CephNFS"
+CEPHRBDMIRROR = "CephRBDMirror"
+CEPHOBJECTSTOREUSER = "CephObjectStoreUser"
 # Condition the ocs-operator reports on the StorageCluster for the outcome of
 # its last reconcile
 CONDITION_RECONCILE_COMPLETE = "ReconcileComplete"
@@ -1953,6 +1957,19 @@ CEPHX_KEY_GENERATION_TYPE_ERRORS = (
 # DR Pending Cleanup Alert (OCS 4.22+)
 ALERT_APPLICATION_CLEANUP_PENDING = "ApplicationCleanupPending"
 ALERT_APPLICATION_CLEANUP_PENDING_THRESHOLD = 15 * 60  # 15 minutes in seconds
+
+# CR status phase alerts (OCS 5.1+)
+# Prometheus job label of the targets the OCS metrics exporter is scraped as
+OCS_METRICS_EXPORTER_JOB = "ocs-metrics-exporter"
+PROMETHEUS_RULE = "PrometheusRule"
+OCS_PROMETHEUS_RULES_NAME = "ocs-prometheus-rules"
+CR_STATUS_PHASE_ALERTS_GROUP = "cr-status-phase-alerts.rules"
+CR_STATUS_PHASE_ALERT_FOR_SECONDS = 10 * 60
+CR_STATUS_PHASE_FAILURE_VALUE = 2
+CR_STATUS_PHASE_RUNBOOK_BASE_URL = (
+    "https://github.com/openshift/runbooks/blob/master/alerts/"
+    "openshift-container-storage-operator"
+)
 
 # OCS Deployment related constants
 OPERATOR_NODE_LABEL = "cluster.ocs.openshift.io/openshift-storage=''"

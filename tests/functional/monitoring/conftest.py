@@ -23,6 +23,7 @@ from ocs_ci.ocs.resources.objectbucket import MCGCLIBucket
 from ocs_ci.ocs.resources.pod import get_mon_pods, get_osd_pods
 from ocs_ci.utility.kms import get_kms_endpoint, set_kms_endpoint
 from ocs_ci.utility.pagerduty import get_pagerduty_service_id
+from ocs_ci.utility.prometheus import PrometheusAPI
 from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import ceph_health_check, TimeoutSampler, exec_cmd
 from ocs_ci.utility.workloadfixture import measure_operation, is_measurement_done
@@ -1231,3 +1232,13 @@ def measure_change_client_ocs_version_and_stop_heartbeat(
     teardown()
 
     return measured_op
+
+
+@pytest.fixture(scope="module")
+def cr_status_phase_prometheus(threading_lock):
+    """
+    Returns:
+        PrometheusAPI: Prometheus API client shared by the tests of a module
+
+    """
+    return PrometheusAPI(threading_lock=threading_lock)
