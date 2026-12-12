@@ -3619,11 +3619,21 @@ def create_service_exporter(annotate=True):
 
         if cluster.ENV_DATA.get("cluster_type").lower() == constants.HCI_CLIENT:
             continue
+        ocs_version = version.get_semantic_ocs_version_from_config()
+        if ocs_version < version.VERSION_5_1:
+            logger.info("Creating Service exporter")
+            exec_cmd(f"oc apply -f {constants.DR_SERVICE_EXPORTER}")
+        else:
+            logger.info("Skipping Service exporter creation for ODF 5.1 and above")
 
-        logger.info("Creating Service exporter")
-        exec_cmd(f"oc apply -f {constants.DR_SERVICE_EXPORTER}")
-
-        if annotate:
+        # TODO: Skipping the whole annotate block (including the proxy noProxy
+        # update) for ODF 5.1 and above. Fix the proxy handling for ODF 5.1 and above.
+        if annotate and ocs_version >= version.VERSION_5_1:
+            logger.info(
+                "Skipping api-server-exported-address annotation and proxy update "
+                "for ODF 5.1 and above"
+            )
+        elif annotate:
             cluster_type = cluster.ENV_DATA.get("cluster_type", "").lower()
             service_type = get_provider_service_type()
             odf_provider_mode = config.ENV_DATA.get("odf_provider_mode_deployment")

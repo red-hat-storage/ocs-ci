@@ -1,0 +1,11 @@
+apiVersion: multicluster.odf.openshift.io/v1alpha1
+kind: S3Configuration
+metadata:
+  name: s3-PLACEHOLDER
+spec:
+  internalS3:
+    namespace: openshift-storage
+    providerCluster: PLACEHOLDER
+    storageClassName: openshift-storage.noobaa.io
+  managedClusters:
+  - PLACEHOLDER
