@@ -23,6 +23,7 @@ from ocs_ci.framework.testlib import (
     skipif_external_mode,
 )
 from ocs_ci.deployment.helpers.lso_helpers import lso_upgrade
+from ocs_ci.utility.utils import ceph_health_check
 
 log = logging.getLogger(__name__)
 
@@ -139,7 +140,11 @@ class OperatorUpgrade(ProviderUpgrade):
 
     def bump_ocs_version_on_clients(self, cluster_names=None):
         """
-        Bump the OCS version to the latest version available in the registry
+        Bump the CatalogSource of the client clusters to the new ODF version.
+
+        Only the CatalogSource is bumped here. The Subscription channel is
+        reconciled by the ocs-client operator itself, from the channel the
+        StorageClient asks for, so it must not be set by automation.
 
         Args:
             cluster_names (list): List of cluster names to upgrade. If None, all clusters will be upgraded.
@@ -152,6 +157,8 @@ class OperatorUpgrade(ProviderUpgrade):
         if not cluster_names:
             cluster_names = list(config.ENV_DATA.get("clusters").keys())
 
+        odf_version_tag = f"latest-stable-{self.upgrade_version}"
+
         for cluster_name in cluster_names:
             log.info(
                 f"Validate ODF client operator installed on hosted OCP cluster '{cluster_name}'"
@@ -163,10 +170,13 @@ class OperatorUpgrade(ProviderUpgrade):
                         f"ODF client operator not installed on HCP cluster '{cluster_name}', skipping this client"
                     )
                     continue
-                hosted_odf.create_catalog_source(
+                if not hosted_odf.create_catalog_source(
                     reapply=True,
-                    odf_version_tag=f"latest-stable-{self.upgrade_version}",
-                )
+                    odf_version_tag=odf_version_tag,
+                ):
+                    log.error(
+                        f"Failed to bump CatalogSource on hosted OCP cluster '{cluster_name}'"
+                    )
             except Exception as e:
                 # we don't want to abort the upgrade process if one client upgrade fails because:
                 # It will be easier to address issue manually with one client
@@ -203,8 +213,6 @@ class ProviderClusterOperatorUpgrade(ProviderUpgrade):
         try:
             log.info("Starting the operator upgrade process...")
             operator_upgrade = OperatorUpgrade()
-            # delete old idms, if exist from the previous upgrades
-            prune_old_df_repo_idms(force_delete_pods=True)
             # Bump OCS version on clients. This function will not fail upgrade if bump of any client fails
             operator_upgrade.bump_ocs_version_on_clients()
             ocs_upgrade.run_ocs_upgrade()
@@ -213,7 +221,20 @@ class ProviderClusterOperatorUpgrade(ProviderUpgrade):
             hosted_clients.apply_idms_to_hosted_clusters()
 
             operator_upgrade.run_operators_upgrade()
+            # Delete old idms left over from previous upgrades. This has to run
+            # only once the provider and all clients are on the new ODF version:
+            # the older df-repo IDMS still carries the mirrors for the version
+            # that is being replaced, and on a Hypershift provider the surviving
+            # IDMS is propagated down to every hosted cluster. Pruning too early
+            # removes mirrors that the running workloads still resolve against.
+            prune_old_df_repo_idms(force_delete_pods=True)
             log.info("Operator upgrade completed successfully.")
         except Exception as e:
             log.error(f"Operator upgrade failed: {e}")
             raise
+
+        # OSDs are restarted and worker nodes rebooted during the upgrade, so
+        # Ceph is usually still recovering once the operators are upgraded.
+        # Wait for it here, otherwise the ceph health check in the test
+        # teardown hits the temporarily degraded cluster and fails the run.
+        ceph_health_check(tries=40, delay=30)
