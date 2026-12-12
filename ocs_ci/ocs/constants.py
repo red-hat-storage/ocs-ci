@@ -1008,6 +1008,7 @@ UX_BACKEND_APP_LABEL = "app=ux-backend-server"
 MACINE_CONFIG_CONTROLLER_LABEL = "k8s-app=machine-config-controller"
 NOOBAA_APP_LABEL = "app=noobaa"
 NOOBAA_CORE_POD_LABEL = "noobaa-core=noobaa"
+NOOBAA_BG_WORKERS_POD_LABEL = "noobaa-bg-workers=noobaa"
 NOOBAA_OPERATOR_POD_LABEL = "noobaa-operator=deployment"
 NOOBAA_DB_LABEL_46_AND_UNDER = "noobaa-db=noobaa"
 NOOBAA_DB_LABEL_47_AND_ABOVE = "noobaa-db=postgres"
@@ -1080,9 +1081,61 @@ NOOBAA_DB_POD = "noobaa-db-pg-0"
 NOOBAA_CORE_STATEFULSET = "noobaa-core"
 NOOBAA_BG_WORKERS_STATEFULSET = "noobaa-bg-workers"
 NOOBAA_CORE_POD = "noobaa-core-0"
+NOOBAA_BG_WORKERS_POD = "noobaa-bg-workers-0"
+# Primary container of the noobaa-bg-workers pod (runs bg_workers.js)
+NOOBAA_BG_WORKERS_CONTAINER = "bg-workers"
 
 # Noobaa db secret
 NOOBAA_DB_SECRET = "noobaa-db-pg-cluster-app"
+# CNPG (CloudNativePG) metadata DB that NooBaa is wired to
+NOOBAA_CNPG_CLUSTER_NAME = "noobaa-db-pg-cluster"
+NOOBAA_CNPG_CLUSTER_KIND = "clusters.postgresql.cnpg.noobaa.io"
+NOOBAA_DB_RW_SERVICE = "noobaa-db-pg-cluster-rw"
+NOOBAA_DB_NAME = "nbcore"
+
+# --- NooBaa background workers (noobaa-bg-workers pod) ---------------------
+# Authoritative, always-on background workers that NooBaa dev's bg_workers.js
+# schedules unconditionally. Each value is a regex matched against the
+# bg-workers container log to prove the worker is actually running.
+# Source of truth: noobaa-core src/server/bg_workers.js (run_master_workers).
+NOOBAA_BG_WORKERS_EXPECTED = {
+    "md_aggregator": r"bg_services\.md_aggregator",
+    "mirror_writer": r"bg_services\.mirror_writer",
+    "scrubber": r"bg_services\.scrubber",
+    "buckets_reclaimer": r"bg_services\.buckets_reclaimer",
+    "objects_reclaimer": r"bg_services\.objects_reclaimer",
+    "lifecycle_reclaimer": r"bg_services\.lifecycle_reclaimer",
+    "agent_blocks_reclaimer": r"bg_services\.agent_blocks_reclaimer",
+    "tier_ttf_worker": r"bg_services\.tier_ttf_worker|TieringTTFWorker",
+    "tier_spillback_worker": r"TieringSpillbackWorker",
+    "replication_scanner": r"bg_services\.replication_scanner",
+    "log_replication_scanner": r"bg_services\.log_replication_scanner",
+    "bucket_logs_upload": r"bg_services\.bucket_logs_upload",
+    "restore_worker": r"bg_services\.restore_worker",
+    "db_cleaner": r"bg_services\.db_cleaner",
+    "cluster_hb": r"bg_services\.cluster_hb",
+    "server_monitor": r"bg_services\.server_monitor",
+    "stats_aggregator": r"system_services\.stats_aggregator",
+}
+# Workers that bg_workers.js only schedules when a matching workload/config
+# exists (namespacestores, dedup, notifications, etc.). Their absence is not a
+# failure - they are reported for coverage but not asserted.
+NOOBAA_BG_WORKERS_CONDITIONAL = {
+    "usage_aggregator": r"usage_aggregator",
+    "dedup_indexer": r"dedup_indexer",
+    "agent_blocks_verifier": r"agent_blocks_verifier",
+    "namespace_monitor": r"namespace_monitor|NamespaceMonitor",
+    "key_rotator": r"key_rotator|KeyRotator",
+    "notificator": r"Notificator",
+    "message_queue_cleaner": r"message_queue_cleaner",
+}
+# Single regex that matches a worker log line of ANY kind. Used to prove that
+# ZERO workers run inside the noobaa-core pods after the bg-workers split.
+NOOBAA_ANY_WORKER_LOG_REGEX = (
+    r"core\.server\.bg_services\.[a-z_]+::"
+    r"|CONSOLE:: Tiering(TTF|Spillback)Worker"
+    r"|core\.server\.system_services\.stats_aggregator"
+)
 NOOBAA_S3_SERVING_CERT = "noobaa-s3-serving-cert"
 
 # Noobaa metrics secret
