@@ -698,7 +698,7 @@ skipif_hci_client = pytest.mark.skipif(
 skipif_hci_provider_and_client = pytest.mark.skipif(
     config.ENV_DATA["platform"].lower() in HCI_PROVIDER_CLIENT_PLATFORMS
     and config.hci_provider_exist()
-    and config.hci_client_exist(),
+    and config.client_cluster_exist(),
     reason="Test will not run on Fusion HCI provider and Client clusters",
 )
 
