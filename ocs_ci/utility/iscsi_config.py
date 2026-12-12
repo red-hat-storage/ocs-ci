@@ -21,18 +21,32 @@ log = logging.getLogger(__name__)
 
 def get_worker_node_names():
     """
-    Get worker node names using ocs-ci node utilities.
-    This function works on pure OCP clusters without OCS installed.
+    Get node names for iSCSI configuration using ocs-ci node utilities.
+    If arbiter/stretch cluster deployment is configured or if
+    iscsi_include_masters is True, all cluster nodes (masters + workers)
+    are returned excluding the designated arbiter node (which does not attach
+    LUNs). Otherwise, returns worker nodes.
 
     Returns:
-        list: A list of worker node names (strings).
+        list: A list of node names (strings).
     """
-
     try:
-        worker_node_names = node.get_worker_nodes()
-        return worker_node_names
+        if config.ENV_DATA.get("iscsi_include_masters"):
+            nodes = node.get_all_nodes()
+            arbiter_zone = config.DEPLOYMENT.get("arbiter_zone", "arbiter")
+            node_ocp = ocp.OCP(kind=constants.NODE)
+            try:
+                arbiter_nodes = node_ocp.get(
+                    selector=f"{constants.ZONE_LABEL}={arbiter_zone}"
+                ).get("items", [])
+                arbiter_node_names = {n["metadata"]["name"] for n in arbiter_nodes}
+                nodes = [n for n in nodes if n not in arbiter_node_names]
+            except Exception as e:
+                log.warning(f"Could not filter arbiter nodes for iSCSI: {e}")
+            return nodes
+        return node.get_worker_nodes()
     except Exception as e:
-        log.error(f"Error getting worker node names: {e}")
+        log.error(f"Error getting node names for iSCSI: {e}")
         return []
 
 
