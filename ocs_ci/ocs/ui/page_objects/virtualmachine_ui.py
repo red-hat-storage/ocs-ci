@@ -240,12 +240,9 @@ class VirtualMachineUI(PageNavigator):
 
     def customize_rootdisk_storageclass_vm(self):
         """
-        On the Customization page of the VM creation wizard:
-        1. Navigate to the Storage tab.
-        2. Open the kebab menu for rootdisk and click Edit.
-        3. Open the StorageClass dropdown in the Edit disk dialog and select
-           the option ending with '-vm'.
-        4. Click Save to apply changes.
+        On the Customization page of the VM creation wizard, navigate to the
+        Storage tab, open the kebab menu for rootdisk, click Edit, change the
+        StorageClass dropdown to the option ending with '-vm', and click Save.
         """
         self.do_click(self.vm_loc["customization_storage_tab"])
         logger.info("Clicked 'Storage' tab on Customization page")
