@@ -596,26 +596,35 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.base_ui.take_screenshot("guest_os_next_clicked")
 
         logger.info(
-            "\nStep 5: Boot source — Add volume dialog, wait for clone, select volume"
+            "\nStep 5: Boot source — Select existing boot volume or add new via dialog"
         )
         logger.info("-" * 80)
-        self.base_ui.take_screenshot("boot_source_page_no_volumes")
+        self.base_ui.take_screenshot("boot_source_page")
 
-        dest_volume_name = self.vm_ui.add_boot_volume_via_dialog(vm_name)
-        self.base_ui.take_screenshot("add_volume_dialog_saved")
+        existing_boot_volume = self.vm_ui.is_boot_volume_present()
+        if existing_boot_volume:
+            logger.info("centos-stream volume found on Boot source page; selecting it")
+            self.vm_ui.select_boot_volume_centos_stream_latest()
+            self.base_ui.take_screenshot("boot_volume_selected")
+            self.vm_ui.click_next_button()
+            self.base_ui.take_screenshot("boot_source_next_clicked")
+        else:
+            logger.info("centos-stream volume not found; adding boot volume via dialog")
+            dest_volume_name = self.vm_ui.add_boot_volume_via_dialog(vm_name)
+            self.base_ui.take_screenshot("add_volume_dialog_saved")
 
-        logger.info("Waiting for boot volume clone to finish ")
-        self.vm_ui.wait_for_clone_in_progress_to_finish(timeout=1200)
-        self.base_ui.take_screenshot("clone_finished")
+            logger.info("Waiting for boot volume clone to finish ")
+            self.vm_ui.wait_for_clone_in_progress_to_finish(timeout=1200)
+            self.base_ui.take_screenshot("clone_finished")
 
-        logger.info(
-            f"Selecting the cloned destination volume row: '{dest_volume_name}'"
-        )
-        self.vm_ui.select_boot_volume_by_name(dest_volume_name)
-        self.base_ui.take_screenshot("boot_volume_selected")
+            logger.info(
+                f"Selecting the cloned destination volume row: '{dest_volume_name}'"
+            )
+            self.vm_ui.select_boot_volume_by_name(dest_volume_name)
+            self.base_ui.take_screenshot("boot_volume_selected")
 
-        self.vm_ui.click_next_button()
-        self.base_ui.take_screenshot("boot_source_next_clicked")
+            self.vm_ui.click_next_button()
+            self.base_ui.take_screenshot("boot_source_next_clicked")
 
         logger.info("\nStep 6: Compute resources — select small: 1 CPUs, 2 GiB Memory")
         logger.info("-" * 80)
@@ -625,9 +634,17 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.vm_ui.click_next_button()
         self.base_ui.take_screenshot("compute_resources_next_clicked")
 
-        logger.info("\nStep 7: Customization — no changes, click Next")
+        logger.info(
+            "\nStep 7: Customization — configure storage if existing boot volume used, click Next"
+        )
         logger.info("-" * 80)
         self.base_ui.take_screenshot("customization_page")
+        if existing_boot_volume:
+            logger.info("Customizing rootdisk storage class to '-vm'")
+            self.vm_ui.customize_rootdisk_storageclass_vm()
+            self.base_ui.take_screenshot(
+                "customization_rootdisk_storageclass_configured"
+            )
         self.vm_ui.click_next_button()
         self.base_ui.take_screenshot("customization_next_clicked")
 

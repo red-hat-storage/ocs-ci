@@ -200,22 +200,36 @@ class VirtualMachineUI(PageNavigator):
         self.do_click(self.vm_loc["compute_size_small_option"])
         logger.info("Selected compute size: small: 1 CPUs, 2 GiB Memory")
 
+    def is_boot_volume_present(self):
+        """
+        Check if a centos-stream boot volume row is present on the Boot source page.
+
+        Returns:
+            bool: True if a centos-stream volume row is present and displayed, False otherwise.
+        """
+        locator = self.vm_loc["boot_volume_centos_stream_options"]
+        elements = self.get_elements(locator)
+        present = bool(elements and any(el.is_displayed() for el in elements))
+        logger.info(
+            f"Boot volume 'centos-stream' presence check on Boot source page: {present}"
+        )
+        return present
+
     def select_boot_volume_centos_stream_latest(self):
         """
         On the Boot source page click on the centos-stream volume row with the
-        highest version number (e.g. centos-stream11 is preferred over centos-stream10).
+        highest version number (e.g. centos-stream1.x).
         """
         options_locator = self.vm_loc["boot_volume_centos_stream_options"]
         wait_for_element_to_be_visible(locator=options_locator, timeout=30)
         elements = self.get_elements(options_locator)
         if not elements:
             raise RuntimeError(
-                "No centos-stream* boot volume rows found on Boot source page"
+                "No centos-stream boot volume rows found on Boot source page"
             )
 
         def _version(el):
             text = el.text.strip()
-            # text is e.g. 'centos-stream10'; extract the trailing integer
             suffix = text.replace("centos-stream", "")
             return int(suffix) if suffix.isdigit() else 0
 
@@ -223,6 +237,33 @@ class VirtualMachineUI(PageNavigator):
         selected_text = latest.text.strip()
         latest.click()
         logger.info(f"Clicked boot volume: {selected_text} (latest centos-stream)")
+
+    def customize_rootdisk_storageclass_vm(self):
+        """
+        On the Customization page of the VM creation wizard:
+        1. Navigate to the Storage tab.
+        2. Open the kebab menu for rootdisk and click Edit.
+        3. Open the StorageClass dropdown in the Edit disk dialog and select
+           the option ending with '-vm'.
+        4. Click Save to apply changes.
+        """
+        self.do_click(self.vm_loc["customization_storage_tab"])
+        logger.info("Clicked 'Storage' tab on Customization page")
+
+        self.do_click(self.vm_loc["rootdisk_kebab_button"])
+        logger.info("Clicked rootdisk kebab actions button")
+
+        self.do_click(self.vm_loc["rootdisk_kebab_edit"])
+        logger.info("Clicked 'Edit' in rootdisk kebab menu")
+
+        self.do_click(self.vm_loc["edit_disk_storageclass_dropdown"])
+        logger.info("Opened StorageClass dropdown in Edit disk dialog")
+
+        self.do_click(self.vm_loc["edit_disk_storageclass_vm_option"])
+        logger.info("Selected StorageClass option ending with '-vm'")
+
+        self.do_click(self.vm_loc["edit_disk_save_button"])
+        logger.info("Clicked Save in Edit disk dialog")
 
     def click_create_virtualmachine_submit(self):
         """
