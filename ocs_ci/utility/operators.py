@@ -29,6 +29,7 @@ from ocs_ci.utility.utils import wait_for_machineconfigpool_status
 
 import logging
 import os
+import subprocess
 import yaml
 from distutils.version import LooseVersion
 from tempfile import NamedTemporaryFile
@@ -604,10 +605,14 @@ class LocalStorageOperator(Operator):
             events = OCP(
                 kind=constants.EVENT, namespace=constants.MARKETPLACE_NAMESPACE
             )
-            warnings = events.get(
-                field_selector="type=Warning,reason=Failed,involvedObject.kind=Pod",
-                dont_raise=True,
-            )
+            try:
+                warnings = events.get(
+                    field_selector="type=Warning,reason=Failed,involvedObject.kind=Pod",
+                    dont_raise=True,
+                )
+            except subprocess.TimeoutExpired:
+                logger.warning("Timed out fetching Marketplace events for LSO")
+                warnings = None
             for event in (warnings or {}).get("items", []):
                 message = event.get("message", "")
                 if (
