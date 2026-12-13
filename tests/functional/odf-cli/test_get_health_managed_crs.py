@@ -21,7 +21,6 @@ from ocs_ci.ocs.resources.storage_cluster import StorageCluster
 
 logger = logging.getLogger(__name__)
 
-# Display name to Kubernetes resource kind mapping for verified CR types
 CR_DISPLAY_TO_KIND = {
     "Consumer": ("ocs.openshift.io/v1alpha1", "StorageConsumer"),
     "CephCluster": ("ceph.rook.io/v1", "CephCluster"),
@@ -33,7 +32,6 @@ CR_DISPLAY_TO_KIND = {
     "NooBaa": ("noobaa.io/v1alpha1", "NooBaa"),
 }
 
-# Display name to status field path for known CR types
 CR_STATUS_PATHS = {
     "Consumer": "status.state",
     "CephCluster": "status.phase",
@@ -42,11 +40,8 @@ CR_STATUS_PATHS = {
     "SubVolumeGroup": "status.phase",
     "StorageClient": "status.phase",
     "NooBaa": "status.phase",
-    # RadosNamespace: status field unverified, skipped from validation until confirmed
 }
 
-# Display name to message field path for known CR types
-# Some types do not have a simple .status.message field
 CR_MESSAGE_PATHS = {
     "CephCluster": "status.message",
     "Block pool": "status.message",
@@ -58,11 +53,8 @@ CR_MESSAGE_PATHS = {
     "RadosNamespace": None,  # To be verified
 }
 
-# Components that require CR validation against Kubernetes
-# RadosNamespace is excluded until its status field is verified on actual cluster
 MAPPED_COMPONENTS = set(CR_DISPLAY_TO_KIND.keys()) - {"RadosNamespace"}
 
-# Required mapped components that must be present for a valid cluster
 REQUIRED_COMPONENTS = {"CephCluster", "Block pool"}
 
 
@@ -100,18 +92,14 @@ def extract_cr_lines(output_text):
         if not in_table:
             continue
 
-        # Once in table, skip blank lines until first row appears
         if not line.strip():
-            # If rows have started and we hit a blank line, stop parsing
             if rows_started:
                 break
             continue
 
-        # Stop at section boundary
         if line.startswith("="):
             break
 
-        # Match CR row pattern
         if pattern.match(line):
             rows_started = True
             cr_lines.append(line.rstrip())
@@ -207,21 +195,18 @@ def validate_consumer_heartbeat(cr_name, namespace, cli_message):
         window. Future improvement: retry the CLI health command if heartbeat changes are detected,
         rather than failing immediately.
     """
-    # Parse CLI message first: "Last heartbeat from the client was Xs ago"
     match = re.search(r"was\s+(\d+)\s*(s|m|h)\s+ago", cli_message)
     assert match, f"Cannot parse heartbeat duration from message: {cli_message}"
 
     cli_duration_str = match.group(1)
     cli_unit = match.group(2)
 
-    # Convert CLI duration to seconds
     cli_duration_sec = int(cli_duration_str)
     if cli_unit == "m":
         cli_duration_sec *= 60
     elif cli_unit == "h":
         cli_duration_sec *= 3600
 
-    # Read CR before comparison to get baseline heartbeat
     ocp_consumer = OCP(
         api_version="ocs.openshift.io/v1alpha1",
         kind="StorageConsumer",
@@ -231,7 +216,6 @@ def validate_consumer_heartbeat(cr_name, namespace, cli_message):
     last_hb_before = cr_data_before.get("status", {}).get("lastHeartbeat")
     assert last_hb_before, "Consumer CR missing status.lastHeartbeat"
 
-    # Parse lastHeartbeat timestamp and calculate expected duration
     try:
         last_hb_time = datetime.strptime(
             last_hb_before.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S%z"
@@ -248,7 +232,6 @@ def validate_consumer_heartbeat(cr_name, namespace, cli_message):
 
     expected_duration_sec = int((now - last_hb_time).total_seconds())
 
-    # Allow reasonable tolerance: CLI command execution + rounding + drift
     tolerance = 10  # seconds
     duration_diff = abs(expected_duration_sec - cli_duration_sec)
 
@@ -258,7 +241,6 @@ def validate_consumer_heartbeat(cr_name, namespace, cli_message):
         f"(tolerance={tolerance}s)"
     )
 
-    # Read CR after comparison to detect heartbeat changes during validation
     cr_data_after = ocp_consumer.get(resource_name=cr_name)
     last_hb_after = cr_data_after.get("status", {}).get("lastHeartbeat")
     if last_hb_after != last_hb_before:
@@ -286,8 +268,6 @@ def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespac
                Returns (None, None) if validation is not applicable for this component
     """
     if component == "Consumer":
-        # Consumer message validation requires timestamp comparison with CR re-read
-        # Return partial function that closes over cr_name and namespace
         assert (
             cr_name and namespace
         ), "Consumer validation requires cr_name and namespace"
@@ -298,25 +278,20 @@ def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespac
         return (cli_message, validator)
 
     if component == "StorageClient":
-        # CLI displays "-" when no message is available
-        # Validation: message should be "-"
         expected = "-"
         return (expected, None)
 
     if component == "NooBaa":
-        # NooBaa message comes from conditions[type=Available].message
         conditions = cr_data.get("status", {}).get("conditions", [])
         for cond in conditions:
             if cond.get("type") == "Available":
                 message = cond.get("message")
                 return (message, None)
-        # If no Available condition found, this is an unexpected state
         raise AssertionError(
             f"NooBaa CR missing status.conditions[type=Available]: conditions={conditions}"
         )
 
     if component in CR_MESSAGE_PATHS and CR_MESSAGE_PATHS[component]:
-        # Standard status.message field
         message_path = CR_MESSAGE_PATHS[component]
         parts = message_path.split(".")
         value = cr_data
@@ -329,7 +304,6 @@ def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespac
                 return (None, None)
         return (str(value), None)
 
-    # For components without defined message extraction (RadosNamespace, etc.)
     return (None, None)
 
 
@@ -351,7 +325,6 @@ class TestGetHealthManagedCRs:
         self.odf_cli_runner = odf_cli_setup
         cluster_ns = config.ENV_DATA.get("cluster_namespace", "openshift-storage")
         self.storage_cluster = StorageCluster(namespace=cluster_ns)
-        # Validate StorageCluster instantiation
         assert self.storage_cluster, "StorageCluster initialization failed"
         assert self.storage_cluster.namespace, (
             f"StorageCluster.namespace not set. "
@@ -381,7 +354,17 @@ class TestGetHealthManagedCRs:
         )
         assert output.returncode == 0, "Health command failed"
 
-        combined_output = output.stdout.decode() + output.stderr.decode()
+        logger.info("-" * 80)
+        logger.info("ODF CLI output:")
+        logger.info("-" * 80)
+        stdout_text = output.stdout.decode()
+        stderr_text = output.stderr.decode()
+        logger.info(f"STDOUT:\n{stdout_text}")
+        if stderr_text:
+            logger.info(f"STDERR:\n{stderr_text}")
+        logger.info("-" * 80)
+
+        combined_output = stdout_text + stderr_text
 
         logger.assertion(
             f"COMPONENT header present: expected=True, actual={'COMPONENT' in combined_output}"
@@ -407,14 +390,17 @@ class TestGetHealthManagedCRs:
         obs_idx = header_line.index("OBSERVED")
         status_idx = header_line.index("STATUS")
 
-        logger.assertion("Column order: COMPONENT < NAME < OBSERVED < STATUS")
+        logger.assertion("Column order correct: COMPONENT, NAME, OBSERVED, STATUS")
         assert comp_idx < name_idx < obs_idx < status_idx
 
         logger.test_step("Extract and validate CR table")
         sc_namespace = self.storage_cluster.namespace
+        logger.info(f"Using StorageCluster namespace: {sc_namespace}")
 
         cr_lines = extract_cr_lines(combined_output)
-        logger.info(f"Found {len(cr_lines)} CR entries in health output")
+        logger.assertion(f"Found {len(cr_lines)} CRs in health output")
+        for idx, line in enumerate(cr_lines, 1):
+            logger.info(f"  CR {idx}: {line}")
 
         logger.test_step("Validate required components are present")
         found_components = set()
@@ -423,13 +409,21 @@ class TestGetHealthManagedCRs:
             if parsed:
                 found_components.add(parsed["component"])
 
+        logger.info(f"Expected components: {REQUIRED_COMPONENTS}")
+        logger.info(f"Found components: {sorted(found_components)}")
+
         for required in REQUIRED_COMPONENTS:
-            logger.assertion(f"Required component present: {required}")
+            is_found = required in found_components
+            if is_found:
+                logger.assertion(f"✓ {required} present")
+            else:
+                logger.error(f"✗ {required} missing")
             assert (
-                required in found_components
+                is_found
             ), f"Required component '{required}' not found in health output"
 
-        logger.test_step("Validate mapped CRs match Kubernetes data")
+        logger.test_step("Validate CR status matches Kubernetes")
+
         for cr_line in cr_lines:
             parsed = parse_cr_line(cr_line)
             if not parsed:
@@ -444,24 +438,25 @@ class TestGetHealthManagedCRs:
                 logger.debug(f"Skipping unmapped component: {component}")
                 continue
 
-            logger.info(
-                f"Validating {component}/{cr_name}: observed={cli_observed}, message={cli_message}"
-            )
+            logger.info(f"\nValidating {component}/{cr_name}")
+            logger.info(f"  Status from CLI: {cli_observed}")
+            logger.info(f"  Message from CLI: {cli_message}")
 
             api_version, kind = CR_DISPLAY_TO_KIND[component]
+            logger.info(f"  Kind: {kind}, Namespace: {sc_namespace}")
 
-            # Query CR in the StorageCluster namespace
             try:
                 ocp_cr = OCP(api_version=api_version, kind=kind, namespace=sc_namespace)
                 cr_data = ocp_cr.get(resource_name=cr_name)
-                logger.info(f"Verified {kind} {cr_name} exists in {sc_namespace}")
+                logger.assertion(
+                    f"✓ {kind} {cr_name} EXISTS in namespace {sc_namespace}"
+                )
             except Exception as e:
-                # Distinguish "not found" from other errors
                 error_msg = str(e).lower()
                 if "not found" in error_msg or "notfound" in error_msg:
                     logger.error(
-                        f"{kind}/{cr_name} not found in StorageCluster namespace {sc_namespace}. "
-                        f"This indicates either: "
+                        f"✗ {kind}/{cr_name} NOT FOUND in namespace {sc_namespace}. "
+                        f"Diagnostic: This indicates one of: "
                         f"(1) StorageCluster namespace is misconfigured, "
                         f"(2) {kind} CR not created, or "
                         f"(3) {kind} belongs to different StorageCluster"
@@ -470,44 +465,65 @@ class TestGetHealthManagedCRs:
                         f"{kind} {cr_name} not found in {sc_namespace}"
                     )
                 else:
-                    # Other errors (auth, API, timeout) propagate unchanged
                     raise
 
             assert cr_data, f"{kind} {cr_name} not found"
 
-            # Validate status
             k8s_status = get_cr_status_value(cr_data, component)
-            logger.assertion(
-                f"{kind} {cr_name} status: K8s={k8s_status}, CLI={cli_observed}"
-            )
+            status_match = str(k8s_status).lower() == cli_observed.lower()
+            logger.info("  VALIDATION: Status")
+            logger.info(f"    EXPECTED (Kubernetes): {k8s_status}")
+            logger.info(f"    ACTUAL (CLI observed): {cli_observed}")
+            if status_match:
+                logger.assertion("✓ Status MATCH")
+            else:
+                logger.error("✗ Status MISMATCH")
             assert (
-                str(k8s_status).lower() == cli_observed.lower()
+                status_match
             ), f"Status mismatch for {kind} {cr_name}: K8s={k8s_status}, CLI={cli_observed}"
 
-            # Validate message if applicable
             expected_message, validator = get_cr_message_value(
                 cr_data, component, cli_message, cr_name=cr_name, namespace=sc_namespace
             )
             if expected_message is not None:
+                logger.info("  VALIDATION: Message")
                 if component == "Consumer":
-                    # Use the custom validator for Consumer heartbeat
                     if validator:
                         validator(cli_message)
                         logger.assertion(
-                            f"{kind} {cr_name} heartbeat duration validated"
+                            f"✓ {kind} {cr_name} heartbeat duration validated"
                         )
+                        logger.info(f"    Heartbeat message: {cli_message}")
                 elif component == "StorageClient":
-                    logger.assertion(f"{kind} {cr_name} message valid: {cli_message}")
+                    message_valid = cli_message == "-"
+                    logger.info("    EXPECTED (StorageClient message): '-'")
+                    logger.info(f"    ACTUAL (CLI message): '{cli_message}'")
+                    if message_valid:
+                        logger.assertion(f"✓ {kind} {cr_name} message valid")
+                    else:
+                        logger.error(f"✗ {kind} {cr_name} message INVALID")
                     assert (
-                        cli_message == "-"
+                        message_valid
                     ), f"StorageClient message should be '-', got: {cli_message}"
                 else:
-                    logger.assertion(
-                        f"{kind} {cr_name} message: K8s={expected_message}, CLI={cli_message}"
-                    )
+                    message_match = expected_message == cli_message
+                    logger.info(f"    EXPECTED (Kubernetes): {expected_message}")
+                    logger.info(f"    ACTUAL (CLI): {cli_message}")
+                    if message_match:
+                        logger.assertion(f"✓ {kind} {cr_name} message MATCH")
+                    else:
+                        logger.error(f"✗ {kind} {cr_name} message MISMATCH")
                     assert (
-                        expected_message == cli_message
+                        message_match
                     ), f"Message mismatch for {kind} {cr_name}: K8s={expected_message}, CLI={cli_message}"
+            else:
+                logger.info(
+                    f"  VALIDATION: Message - N/A (no message extraction for {component})"
+                )
+
+        logger.assertion(f"✓ All CRs validated successfully ({len(cr_lines)} rows)")
+        logger.info(f"  Required components: {len(REQUIRED_COMPONENTS)} verified")
+        logger.info(f"  Namespace: {sc_namespace}")
 
     @skipif_external_mode
     @runs_on_provider
@@ -532,34 +548,53 @@ class TestGetHealthManagedCRs:
         elif all_scs_data:
             scs = [all_scs_data]
 
-        logger.assertion(f"StorageClusters found: expected>=2, actual={len(scs)}")
+        logger.assertion(f"Found {len(scs)} StorageClusters (need at least 2)")
 
         if len(scs) < 2:
             pytest.skip(
                 f"Test requires at least 2 StorageClusters; only {len(scs)} found"
             )
 
-        # Map SC (namespace, name) tuple to namespace for all discovered StorageClusters
         sc_info = {}
-        for sc in scs:
+        for idx, sc in enumerate(scs, 1):
             sc_name = sc.get("metadata", {}).get("name")
             sc_namespace = sc.get("metadata", {}).get("namespace")
             if sc_name and sc_namespace:
                 sc_key = (sc_namespace, sc_name)
                 sc_info[sc_key] = sc_namespace
+                logger.info(f"  SC {idx}: {sc_namespace}/{sc_name}")
 
-        logger.info(f"Found {len(sc_info)} StorageClusters: {list(sc_info.keys())}")
+        logger.info("=" * 80)
+        logger.info("PHASE 2: ODF CLI Output and CR Extraction")
+        logger.info("=" * 80)
 
         output = self.odf_cli_runner.run_get_health()
         assert output.returncode == 0, "Health command failed"
         combined_output = output.stdout.decode() + output.stderr.decode()
 
+        logger.info("COMPLETE ODF CLI OUTPUT - RAW (no filtering):")
+        logger.info("-" * 80)
+        stdout_text = output.stdout.decode()
+        stderr_text = output.stderr.decode()
+        logger.info(f"STDOUT:\n{stdout_text}")
+        if stderr_text:
+            logger.info(f"STDERR:\n{stderr_text}")
+        logger.info("-" * 80)
+
         cr_lines = extract_cr_lines(combined_output)
+        logger.info(f"CR table extraction: extracted {len(cr_lines)} rows from output")
+        logger.info("CR TABLE ROWS EXTRACTED:")
+        for idx, line in enumerate(cr_lines, 1):
+            logger.info(f"  Row {idx}: {line}")
         assert cr_lines, "No CRs found in health output"
 
         logger.test_step(
             "Validate CRs are present and have correct status across namespaces"
         )
+        logger.info("=" * 80)
+        logger.info("PHASE 3: CR Status Validation Across StorageCluster Namespaces")
+        logger.info("=" * 80)
+
         cr_validation_errors = []
         scs_with_verified_crs = (
             {}
@@ -580,7 +615,8 @@ class TestGetHealthManagedCRs:
             if component not in MAPPED_COMPONENTS:
                 continue
 
-            # Try to resolve the CR in all known namespaces
+            logger.info(f"\nValidating {component}/{cr_name} - status: {cli_observed}")
+
             cr_found = False
             cr_data = None
             cr_namespace = None
@@ -588,7 +624,6 @@ class TestGetHealthManagedCRs:
 
             api_version, kind = CR_DISPLAY_TO_KIND[component]
 
-            # Find the CR by searching in each SC's namespace
             for sc_key, sc_ns in sc_info.items():
                 try:
                     ocp_cr = OCP(api_version=api_version, kind=kind, namespace=sc_ns)
@@ -598,65 +633,67 @@ class TestGetHealthManagedCRs:
                         cr_data = data
                         cr_namespace = sc_ns
                         cr_owning_sc_key = sc_key
+                        logger.assertion(f"✓ Found {kind} in {sc_ns}")
                         break
                 except Exception as e:
-                    # Only continue searching if resource truly not found in this namespace
-                    # Propagate other errors (auth, timeout, API errors, etc.)
                     error_msg = str(e).lower()
                     if "not found" in error_msg or "notfound" in error_msg:
                         logger.debug(
                             f"CR {kind}/{cr_name} not found in namespace {sc_ns}: {e}"
                         )
                         continue
-                    # For any other error, re-raise to surface unexpected issues
                     raise AssertionError(
                         f"Failed to query {kind} in namespace {sc_ns}: {e}"
                     )
 
             if not cr_found:
+                logger.error(
+                    f"  ✗ {kind}/{cr_name} NOT FOUND in any StorageCluster namespace"
+                )
                 cr_validation_errors.append(
                     f"{kind} {cr_name}: not found in any StorageCluster namespace"
                 )
                 continue
 
-            logger.info(
-                f"Found {kind} {cr_name} in namespace {cr_namespace} (SC: {cr_owning_sc_key})"
-            )
-
-            # Track which component types have been verified for this SC
             if component not in scs_with_verified_crs[cr_owning_sc_key]:
                 scs_with_verified_crs[cr_owning_sc_key].append(component)
 
-            # Validate status
             k8s_status = get_cr_status_value(cr_data, component)
-            if str(k8s_status).lower() != cli_observed.lower():
+            status_match = str(k8s_status).lower() == cli_observed.lower()
+            logger.info("  VALIDATION: Status")
+            logger.info(f"    EXPECTED (Kubernetes): {k8s_status}")
+            logger.info(f"    ACTUAL (CLI observed): {cli_observed}")
+            if status_match:
+                logger.assertion(f"✓ {kind} {cr_name} status MATCH")
+            else:
+                logger.error(f"✗ {kind} {cr_name} status MISMATCH")
                 cr_validation_errors.append(
                     f"{kind} {cr_name} in {cr_namespace}: status mismatch (K8s={k8s_status}, CLI={cli_observed})"
                 )
-            else:
-                logger.assertion(f"{kind} {cr_name} status verified: {k8s_status}")
 
-        # Report any CR resolution or validation errors
         if cr_validation_errors:
+            logger.error(f"Found {len(cr_validation_errors)} CR validation error(s):")
+            for idx, error in enumerate(cr_validation_errors, 1):
+                logger.error(f"  {error}")
             error_msg = "\n".join(cr_validation_errors)
-            logger.error(f"CR validation errors:\n{error_msg}")
             assert False, f"Failed to validate all CRs:\n{error_msg}"
 
-        # Validate that all discovered StorageClusters are represented in the CLI output
-        # Each SC must have at least one verified mapped component
         scs_without_crs = [
             sc for sc, components in scs_with_verified_crs.items() if not components
         ]
-        logger.assertion(
-            f"All StorageClusters have CRs in CLI: {scs_with_verified_crs}"
-        )
+
+        logger.info("StorageClusters verified:")
+        for sc_key, components in scs_with_verified_crs.items():
+            logger.info(f"  {sc_key}: {len(components)} component(s)")
+
+        if scs_without_crs:
+            logger.error(f"✗ {len(scs_without_crs)} StorageCluster(s) missing CRs")
+        else:
+            logger.assertion(f"✓ All {len(sc_info)} StorageClusters have CRs")
+
         assert (
             not scs_without_crs
         ), f"StorageClusters without mapped CRs in CLI output: {scs_without_crs}"
-
-        logger.info(
-            f"CR validation completed: all {len(sc_info)} StorageClusters represented with verified components"
-        )
 
     @skipif_external_mode
     @runs_on_provider
@@ -670,6 +707,7 @@ class TestGetHealthManagedCRs:
         - Recovery produces updated health output
         """
         logger.test_step("Degrade Ceph cluster by reducing OSD deployment replicas")
+
         osd_deployments = get_osd_deployments()
         if not osd_deployments:
             pytest.skip("No OSD deployments found")
@@ -677,7 +715,7 @@ class TestGetHealthManagedCRs:
         osd_to_degrade = osd_deployments[0]
         original_replica_count = osd_to_degrade.replicas
         logger.info(
-            f"Degrading OSD deployment {osd_to_degrade.name}, original replicas: {original_replica_count}"
+            f"Degrading {osd_to_degrade.name} (original replicas: {original_replica_count})"
         )
 
         degraded_state_verified = False
@@ -693,29 +731,30 @@ class TestGetHealthManagedCRs:
                 raise
 
             logger.test_step("Poll for degraded health state")
-            # Poll for degradation to be reflected in health output (may take several seconds)
+
             degradation_timeout = 60
             degradation_check_interval = 5
             start_time = time.time()
+            poll_count = 0
 
             while time.time() - start_time < degradation_timeout:
+                poll_count += 1
                 try:
+                    elapsed = time.time() - start_time
                     output = self.odf_cli_runner.run_get_health()
                     combined_output = output.stdout.decode() + output.stderr.decode()
 
                     health_state = extract_health_state(combined_output)
+                    logger.info(f"Check #{poll_count} ({elapsed:.0f}s): {health_state}")
+
                     if health_state in ("HEALTH_WARN", "HEALTH_ERR"):
-                        logger.info(f"Degraded health detected: {health_state}")
+                        logger.assertion(f"✓ Degraded: {health_state}")
                         degraded_state_verified = True
                         break
-                    logger.debug(
-                        f"Health state: {health_state}, waiting for degradation..."
-                    )
+                    logger.debug("Waiting for degradation...")
                     time.sleep(degradation_check_interval)
                 except Exception as e:
-                    logger.debug(
-                        f"Error checking health during degradation: {e}, retrying..."
-                    )
+                    logger.debug(f"Error checking health: {e}, retrying...")
                     time.sleep(degradation_check_interval)
 
             assert (
@@ -723,71 +762,72 @@ class TestGetHealthManagedCRs:
             ), f"Cluster did not degrade within {degradation_timeout}s"
 
             cr_lines = extract_cr_lines(combined_output)
+            logger.assertion(f"Found {len(cr_lines)} CRs during degradation")
             assert cr_lines, "No CRs in degraded health output"
-            logger.info(f"Found {len(cr_lines)} CRs during degradation")
-
-            # Verify CRs still present during degradation
-            for cr_line in cr_lines:
-                parsed = parse_cr_line(cr_line)
-                if parsed and parsed["component"] in MAPPED_COMPONENTS:
-                    logger.info(
-                        f"Degraded CR: {parsed['component']}/{parsed['name']}: {parsed['observed']}"
-                    )
 
         finally:
             logger.test_step("Restore OSD deployment and verify recovery")
+
             restore_error = None
             try:
+                logger.info(
+                    f"Restoring {osd_to_degrade.name} to {original_replica_count} replicas..."
+                )
                 modify_deployment_replica_count(
                     osd_to_degrade.name,
                     original_replica_count,
                     namespace=osd_to_degrade.namespace,
                 )
-                logger.info(
-                    f"Restored {osd_to_degrade.name} to {original_replica_count} replicas"
-                )
+                logger.assertion(f"✓ Restored {osd_to_degrade.name}")
             except Exception as e:
                 restore_error = e
-                logger.error(f"Failed to restore OSD deployment replicas: {e}")
+                logger.error(f"✗ Failed to restore OSD: {e}")
 
-            # Poll until the cluster recovers to HEALTH_OK and the CR table is back
             recovery_timeout = 180  # Allow more time for recovery
             recovery_check_interval = 10
             final_health = None
             recovery_successful = False
+            cr_count_at_recovery = 0
+            poll_count = 0
 
             start_time = time.time()
             while time.time() - start_time < recovery_timeout:
+                poll_count += 1
                 try:
+                    elapsed = time.time() - start_time
                     output = self.odf_cli_runner.run_get_health()
                     combined_output = output.stdout.decode() + output.stderr.decode()
                     final_health = extract_health_state(combined_output)
+                    cr_lines = extract_cr_lines(combined_output)
+                    cr_count_at_recovery = len(cr_lines)
 
-                    # Verify CRs are present
-                    if extract_cr_lines(combined_output):
-                        logger.info(
-                            f"Recovery check: health={final_health}, CRs present"
-                        )
-                        # Accept recovery only if we're at HEALTH_OK and CRs are back
-                        if final_health == "HEALTH_OK":
-                            recovery_successful = True
-                            break
+                    logger.info(
+                        f"Recovery check #{poll_count} ({elapsed:.0f}s): {final_health}, {cr_count_at_recovery} CRs"
+                    )
+
+                    if cr_lines and final_health == "HEALTH_OK":
+                        logger.assertion(f"✓ Cluster recovered: {final_health}")
+                        recovery_successful = True
+                        break
+
                     time.sleep(recovery_check_interval)
                 except Exception as e:
                     logger.debug(f"Error during recovery check: {e}, retrying...")
                     time.sleep(recovery_check_interval)
 
-            logger.info(f"Recovery completed: final health={final_health}")
-
-            # Report restoration error first (takes precedence)
             if restore_error:
                 raise AssertionError(f"OSD restoration failed: {restore_error}")
 
-            # Only check recovery if restoration succeeded
-            assert recovery_successful, (
-                f"Cluster failed to recover to HEALTH_OK within {recovery_timeout}s, "
-                f"final health state: {final_health}"
-            )
+            if not recovery_successful:
+                logger.error(
+                    f"✗ Failed to recover: {final_health}, {cr_count_at_recovery} CRs"
+                )
+                assert False, (
+                    f"Cluster failed to recover to HEALTH_OK within {recovery_timeout}s, "
+                    f"final health state: {final_health}"
+                )
+            else:
+                logger.assertion("✓ All validations passed")
 
     @skipif_external_mode
     @runs_on_provider
@@ -801,24 +841,44 @@ class TestGetHealthManagedCRs:
         - Sections contain meaningful content (not empty)
         """
         logger.test_step("Get verbose health output")
+
         output = self.odf_cli_runner.run_get_health(verbose=True)
-        logger.assertion(
-            f"Verbose health command exit code: expected=0, actual={output.returncode}"
-        )
+        logger.assertion(f"Verbose command exit code: {output.returncode}")
         assert output.returncode == 0, "Verbose health command failed"
 
         combined_output = output.stdout.decode() + output.stderr.decode()
+
+        logger.info("ODF CLI verbose output:")
+        logger.info("-" * 80)
+        stdout_text = output.stdout.decode()
+        stderr_text = output.stderr.decode()
+        logger.info(f"STDOUT:\n{stdout_text}")
+        if stderr_text:
+            logger.info(f"STDERR:\n{stderr_text}")
+        logger.info("-" * 80)
+
         cr_lines = extract_cr_lines(combined_output)
+        logger.assertion(f"Found {len(cr_lines)} CRs in verbose output")
+        for idx, line in enumerate(cr_lines, 1):
+            logger.info(f"  CR {idx}: {line}")
         assert cr_lines, "No CR entries in verbose output"
 
         logger.test_step("Validate verbose output structure")
-        logger.assertion("Verbose output expected to contain details sections")
 
         has_details = "Details:" in combined_output
         has_items = "Items:" in combined_output
 
-        logger.info(f"Details section present: {has_details}")
-        logger.info(f"Items section present: {has_items}")
+        logger.info(f"Details: {has_details}, Items: {has_items}")
+
+        if has_details:
+            logger.info("✓ Details section found in verbose output")
+        else:
+            logger.error("✗ Details section NOT found in verbose output")
+
+        if has_items:
+            logger.info("✓ Items section found in verbose output")
+        else:
+            logger.error("✗ Items section NOT found in verbose output")
 
         logger.assertion("Both Details and Items sections present: expected=True")
         assert (
@@ -826,5 +886,15 @@ class TestGetHealthManagedCRs:
         ), "Verbose output missing Details and/or Items sections"
 
         logger.info(
-            "Verbose output structure verified: Details and Items sections present"
+            f"CR components validated in verbose output: {len(cr_lines)} CRs present"
+        )
+        for idx, cr_line in enumerate(cr_lines, 1):
+            parsed = parse_cr_line(cr_line)
+            if parsed:
+                logger.info(
+                    f"  CR {idx}: {parsed['component']}/{parsed['name']} status={parsed['observed']}"
+                )
+
+        logger.assertion(
+            "✓ VALIDATION PASSED: Verbose output structure complete with Details and Items sections"
         )
