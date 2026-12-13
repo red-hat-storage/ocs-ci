@@ -70,7 +70,7 @@ class TestFailoverAndRelocateWithDiscoveredApps:
             resource_name=rdr_workload[0].discovered_apps_placement_name,
         )
         drpc_obj = DRPC(
-            namespace=constants.DR_OPS_NAMESAPCE,
+            namespace=constants.DR_OPS_NAMESPACE,
             resource_name=rdr_workload[0].discovered_apps_placement_name,
         )
         wait_time = 2 * scheduling_interval  # Time in minutes
@@ -111,7 +111,7 @@ class TestFailoverAndRelocateWithDiscoveredApps:
 
         wait_for_vrg_state(
             vrg_state="primary",
-            vrg_namespace=constants.DR_OPS_NAMESAPCE,
+            vrg_namespace=constants.DR_OPS_NAMESPACE,
             resource_name=rdr_workload[index].discovered_apps_placement_name,
         )
 
