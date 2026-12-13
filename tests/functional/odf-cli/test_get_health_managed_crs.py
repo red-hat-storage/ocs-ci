@@ -5,6 +5,7 @@ from datetime import datetime
 
 import pytest
 
+from ocs_ci.framework import config
 from ocs_ci.framework.testlib import (
     brown_squad,
     polarion_id,
@@ -182,13 +183,15 @@ def get_cr_status_value(cr_data, component):
     return str(value) if value is not None else "UNKNOWN"
 
 
-def validate_consumer_heartbeat(cr_data, cli_message):
+def validate_consumer_heartbeat(cr_name, namespace, cli_message):
     """Validate Consumer heartbeat elapsed time.
 
     Parses the CLI message duration and compares it with the CR lastHeartbeat timestamp.
+    Prevents race condition by reading CR before and after to detect heartbeat changes.
 
     Args:
-        cr_data (dict): The StorageConsumer CR data
+        cr_name (str): The StorageConsumer CR name
+        namespace (str): The namespace of the CR
         cli_message (str): The message from CLI (e.g., "Last heartbeat from the client was 32s ago")
 
     Returns:
@@ -196,12 +199,15 @@ def validate_consumer_heartbeat(cr_data, cli_message):
 
     Raises:
         AssertionError: If lastHeartbeat is missing, invalid, or duration mismatch exceeds tolerance
-    """
-    last_heartbeat_str = cr_data.get("status", {}).get("lastHeartbeat")
-    assert last_heartbeat_str, "Consumer CR missing status.lastHeartbeat"
 
-    # Parse CLI message: "Last heartbeat from the client was Xs ago"
-    # Extract the numeric duration and unit
+    Note:
+        A heartbeat update can still occur between the ODF CLI health command execution and this
+        validation, causing duration mismatch even with before/after CR reads. This may cause
+        intermittent test flakiness if the client updates the heartbeat during the brief time
+        window. Future improvement: retry the CLI health command if heartbeat changes are detected,
+        rather than failing immediately.
+    """
+    # Parse CLI message first: "Last heartbeat from the client was Xs ago"
     match = re.search(r"was\s+(\d+)\s*(s|m|h)\s+ago", cli_message)
     assert match, f"Cannot parse heartbeat duration from message: {cli_message}"
 
@@ -215,22 +221,29 @@ def validate_consumer_heartbeat(cr_data, cli_message):
     elif cli_unit == "h":
         cli_duration_sec *= 3600
 
-    # Parse lastHeartbeat timestamp (ISO 8601 format: 2025-12-12T10:30:45Z)
+    # Read CR before comparison to get baseline heartbeat
+    ocp_consumer = OCP(
+        api_version="ocs.openshift.io/v1alpha1",
+        kind="StorageConsumer",
+        namespace=namespace,
+    )
+    cr_data_before = ocp_consumer.get(resource_name=cr_name)
+    last_hb_before = cr_data_before.get("status", {}).get("lastHeartbeat")
+    assert last_hb_before, "Consumer CR missing status.lastHeartbeat"
+
+    # Parse lastHeartbeat timestamp and calculate expected duration
     try:
         last_hb_time = datetime.strptime(
-            last_heartbeat_str.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S%z"
+            last_hb_before.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S%z"
         )
         now = datetime.now(last_hb_time.tzinfo)
     except ValueError:
-        # Try without timezone
         try:
-            last_hb_time = datetime.fromisoformat(
-                last_heartbeat_str.replace("Z", "+00:00")
-            )
+            last_hb_time = datetime.fromisoformat(last_hb_before.replace("Z", "+00:00"))
             now = datetime.now(last_hb_time.tzinfo)
         except ValueError:
             raise AssertionError(
-                f"Invalid lastHeartbeat timestamp format: {last_heartbeat_str}"
+                f"Invalid lastHeartbeat timestamp format: {last_hb_before}"
             )
 
     expected_duration_sec = int((now - last_hb_time).total_seconds())
@@ -245,16 +258,27 @@ def validate_consumer_heartbeat(cr_data, cli_message):
         f"(tolerance={tolerance}s)"
     )
 
+    # Read CR after comparison to detect heartbeat changes during validation
+    cr_data_after = ocp_consumer.get(resource_name=cr_name)
+    last_hb_after = cr_data_after.get("status", {}).get("lastHeartbeat")
+    if last_hb_after != last_hb_before:
+        raise AssertionError(
+            f"Consumer heartbeat changed during validation: "
+            f"before={last_hb_before}, after={last_hb_after}"
+        )
+
     return True
 
 
-def get_cr_message_value(cr_data, component, cli_message):
+def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespace=None):
     """Extract or validate the correct message field for a given component.
 
     Args:
         cr_data (dict): The Kubernetes CR resource data
         component (str): The CLI component display name
         cli_message (str): The message from CLI output
+        cr_name (str): The CR name (required for Consumer validation)
+        namespace (str): The CR namespace (required for Consumer validation)
 
     Returns:
         tuple: (expected_message, validator_func) where validator_func is callable to validate the message
@@ -262,9 +286,16 @@ def get_cr_message_value(cr_data, component, cli_message):
                Returns (None, None) if validation is not applicable for this component
     """
     if component == "Consumer":
-        # Consumer message validation requires timestamp comparison
-        # Return a callable validator instead of a simple expected value
-        return (cli_message, validate_consumer_heartbeat)
+        # Consumer message validation requires timestamp comparison with CR re-read
+        # Return partial function that closes over cr_name and namespace
+        assert (
+            cr_name and namespace
+        ), "Consumer validation requires cr_name and namespace"
+
+        def validator(msg):
+            return validate_consumer_heartbeat(cr_name, namespace, msg)
+
+        return (cli_message, validator)
 
     if component == "StorageClient":
         # CLI displays "-" when no message is available
@@ -318,7 +349,17 @@ class TestGetHealthManagedCRs:
     def setup(self, odf_cli_setup):
         """Initialize test fixtures."""
         self.odf_cli_runner = odf_cli_setup
-        self.storage_cluster = StorageCluster()
+        cluster_ns = config.ENV_DATA.get("cluster_namespace", "openshift-storage")
+        self.storage_cluster = StorageCluster(namespace=cluster_ns)
+        # Validate StorageCluster instantiation
+        assert self.storage_cluster, "StorageCluster initialization failed"
+        assert self.storage_cluster.namespace, (
+            f"StorageCluster.namespace not set. "
+            f"config.ENV_DATA['cluster_namespace']={cluster_ns}"
+        )
+        logger.info(
+            f"StorageCluster initialized in namespace: {self.storage_cluster.namespace}"
+        )
 
     @skipif_external_mode
     @runs_on_provider
@@ -408,10 +449,31 @@ class TestGetHealthManagedCRs:
             )
 
             api_version, kind = CR_DISPLAY_TO_KIND[component]
-            ocp_cr = OCP(api_version=api_version, kind=kind, namespace=sc_namespace)
-            cr_data = ocp_cr.get(resource_name=cr_name)
-            assert cr_data, f"{kind} {cr_name} not found in {sc_namespace}"
-            logger.info(f"Verified {kind} {cr_name} exists in {sc_namespace}")
+
+            # Query CR in the StorageCluster namespace
+            try:
+                ocp_cr = OCP(api_version=api_version, kind=kind, namespace=sc_namespace)
+                cr_data = ocp_cr.get(resource_name=cr_name)
+                logger.info(f"Verified {kind} {cr_name} exists in {sc_namespace}")
+            except Exception as e:
+                # Distinguish "not found" from other errors
+                error_msg = str(e).lower()
+                if "not found" in error_msg or "notfound" in error_msg:
+                    logger.error(
+                        f"{kind}/{cr_name} not found in StorageCluster namespace {sc_namespace}. "
+                        f"This indicates either: "
+                        f"(1) StorageCluster namespace is misconfigured, "
+                        f"(2) {kind} CR not created, or "
+                        f"(3) {kind} belongs to different StorageCluster"
+                    )
+                    raise AssertionError(
+                        f"{kind} {cr_name} not found in {sc_namespace}"
+                    )
+                else:
+                    # Other errors (auth, API, timeout) propagate unchanged
+                    raise
+
+            assert cr_data, f"{kind} {cr_name} not found"
 
             # Validate status
             k8s_status = get_cr_status_value(cr_data, component)
@@ -424,13 +486,13 @@ class TestGetHealthManagedCRs:
 
             # Validate message if applicable
             expected_message, validator = get_cr_message_value(
-                cr_data, component, cli_message
+                cr_data, component, cli_message, cr_name=cr_name, namespace=sc_namespace
             )
             if expected_message is not None:
                 if component == "Consumer":
                     # Use the custom validator for Consumer heartbeat
                     if validator:
-                        validator(cr_data, cli_message)
+                        validator(cli_message)
                         logger.assertion(
                             f"{kind} {cr_name} heartbeat duration validated"
                         )
@@ -477,13 +539,14 @@ class TestGetHealthManagedCRs:
                 f"Test requires at least 2 StorageClusters; only {len(scs)} found"
             )
 
-        # Map SC name to namespace for all discovered StorageClusters
+        # Map SC (namespace, name) tuple to namespace for all discovered StorageClusters
         sc_info = {}
         for sc in scs:
             sc_name = sc.get("metadata", {}).get("name")
             sc_namespace = sc.get("metadata", {}).get("namespace")
             if sc_name and sc_namespace:
-                sc_info[sc_name] = sc_namespace
+                sc_key = (sc_namespace, sc_name)
+                sc_info[sc_key] = sc_namespace
 
         logger.info(f"Found {len(sc_info)} StorageClusters: {list(sc_info.keys())}")
 
@@ -498,10 +561,12 @@ class TestGetHealthManagedCRs:
             "Validate CRs are present and have correct status across namespaces"
         )
         cr_validation_errors = []
-        scs_with_verified_crs = {}  # SC name -> list of verified components
+        scs_with_verified_crs = (
+            {}
+        )  # SC (namespace, name) tuple -> list of verified components
 
-        for sc_name in sc_info.keys():
-            scs_with_verified_crs[sc_name] = []
+        for sc_key in sc_info.keys():
+            scs_with_verified_crs[sc_key] = []
 
         for cr_line in cr_lines:
             parsed = parse_cr_line(cr_line)
@@ -519,12 +584,12 @@ class TestGetHealthManagedCRs:
             cr_found = False
             cr_data = None
             cr_namespace = None
-            cr_owning_sc = None
+            cr_owning_sc_key = None
 
             api_version, kind = CR_DISPLAY_TO_KIND[component]
 
             # Find the CR by searching in each SC's namespace
-            for sc_name, sc_ns in sc_info.items():
+            for sc_key, sc_ns in sc_info.items():
                 try:
                     ocp_cr = OCP(api_version=api_version, kind=kind, namespace=sc_ns)
                     data = ocp_cr.get(resource_name=cr_name)
@@ -532,7 +597,7 @@ class TestGetHealthManagedCRs:
                         cr_found = True
                         cr_data = data
                         cr_namespace = sc_ns
-                        cr_owning_sc = sc_name
+                        cr_owning_sc_key = sc_key
                         break
                 except Exception as e:
                     # Only continue searching if resource truly not found in this namespace
@@ -555,12 +620,12 @@ class TestGetHealthManagedCRs:
                 continue
 
             logger.info(
-                f"Found {kind} {cr_name} in namespace {cr_namespace} (SC: {cr_owning_sc})"
+                f"Found {kind} {cr_name} in namespace {cr_namespace} (SC: {cr_owning_sc_key})"
             )
 
             # Track which component types have been verified for this SC
-            if component not in scs_with_verified_crs[cr_owning_sc]:
-                scs_with_verified_crs[cr_owning_sc].append(component)
+            if component not in scs_with_verified_crs[cr_owning_sc_key]:
+                scs_with_verified_crs[cr_owning_sc_key].append(component)
 
             # Validate status
             k8s_status = get_cr_status_value(cr_data, component)
@@ -671,7 +736,7 @@ class TestGetHealthManagedCRs:
 
         finally:
             logger.test_step("Restore OSD deployment and verify recovery")
-            # Always restore, capture any restoration error but proceed with verification
+            restore_error = None
             try:
                 modify_deployment_replica_count(
                     osd_to_degrade.name,
@@ -685,10 +750,11 @@ class TestGetHealthManagedCRs:
                 restore_error = e
                 logger.error(f"Failed to restore OSD deployment replicas: {e}")
 
-            # Poll until the cluster is out of HEALTH_ERR and the CR table is back
+            # Poll until the cluster recovers to HEALTH_OK and the CR table is back
             recovery_timeout = 180  # Allow more time for recovery
             recovery_check_interval = 10
             final_health = None
+            recovery_successful = False
 
             start_time = time.time()
             while time.time() - start_time < recovery_timeout:
@@ -702,8 +768,9 @@ class TestGetHealthManagedCRs:
                         logger.info(
                             f"Recovery check: health={final_health}, CRs present"
                         )
-                        # Accept recovery if we're out of HEALTH_ERR and CRs are back
-                        if final_health != "HEALTH_ERR":
+                        # Accept recovery only if we're at HEALTH_OK and CRs are back
+                        if final_health == "HEALTH_OK":
+                            recovery_successful = True
                             break
                     time.sleep(recovery_check_interval)
                 except Exception as e:
@@ -712,9 +779,15 @@ class TestGetHealthManagedCRs:
 
             logger.info(f"Recovery completed: final health={final_health}")
 
-            # If restoration failed, raise that error after recovery attempt
+            # Report restoration error first (takes precedence)
             if restore_error:
                 raise AssertionError(f"OSD restoration failed: {restore_error}")
+
+            # Only check recovery if restoration succeeded
+            assert recovery_successful, (
+                f"Cluster failed to recover to HEALTH_OK within {recovery_timeout}s, "
+                f"final health state: {final_health}"
+            )
 
     @skipif_external_mode
     @runs_on_provider
