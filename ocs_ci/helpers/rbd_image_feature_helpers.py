@@ -42,20 +42,21 @@ def _image_spec(pool, image, snapshot=None):
     return f"{spec}@{snapshot}" if snapshot else spec
 
 
-def get_rbd_image_info(pool, image):
+def get_rbd_image_info(pool, image, snapshot=None):
     """
-    Get the ``rbd info`` output of an image.
+    Get the ``rbd info`` output of an image or of one of its snapshots.
 
     Args:
         pool (str): RBD pool name
         image (str): RBD image name
+        snapshot (str): Optional snapshot name
 
     Returns:
         dict: The image info, including ``id``, ``features``, ``flags`` and
             ``parent``
     """
     return get_ceph_tools_pod().exec_ceph_cmd(
-        f"rbd info {_image_spec(pool, image)}", format="json"
+        f"rbd info {_image_spec(pool, image, snapshot)}", format="json"
     )
 
 
@@ -294,7 +295,8 @@ def repair_rbd_image(odf_cli_runner, pool, image):
 def verify_rbd_image_repaired(pool, image):
     """
     Verify the features, flags and object maps of an image and of its
-    snapshots that can be addressed by name.
+    snapshots that can be addressed by name. The flags are read after the
+    object map check, because a failed check invalidates the object map.
 
     Args:
         pool (str): RBD pool name
@@ -306,12 +308,16 @@ def verify_rbd_image_repaired(pool, image):
     log.info(f"Image {image} has all the required features and no flags")
     missing = get_missing_rbd_image_features(pool, image)
     assert not missing, f"Image {image} is missing the features {missing}"
+    check_rbd_object_map(pool, image)
     flags = get_rbd_image_info(pool, image)["flags"]
     assert not flags, f"Image {image} has flags set: {flags}"
-    check_rbd_object_map(pool, image)
     for snapshot in get_rbd_image_snapshots(pool, image):
         if not is_trash_snapshot(snapshot):
             check_rbd_object_map(pool, image, snapshot["name"])
+            flags = get_rbd_image_info(pool, image, snapshot["name"])["flags"]
+            assert (
+                not flags
+            ), f"Snapshot {snapshot['name']} of {image} has flags set: {flags}"
 
 
 def get_omap_generator_logs():
