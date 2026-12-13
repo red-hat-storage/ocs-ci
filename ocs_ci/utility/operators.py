@@ -8,7 +8,6 @@ from ocs_ci.deployment.disconnected import prune_and_mirror_index_image
 from ocs_ci.ocs import constants
 from ocs_ci.utility import templating
 from ocs_ci.framework import config
-from ocs_ci.ocs import node
 from ocs_ci.ocs.resources.csv import CSV, get_csvs_start_with_prefix
 from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.resources.packagemanifest import PackageManifest
@@ -518,6 +517,8 @@ class NMStateOperator(Operator):
         # nmstate-operator-*
         # nmstate-webhook-*
         # nmstate-handler-* for each node
+        from ocs_ci.ocs import node
+
         number_of_expected_pods = 4 + len(node.get_all_nodes())
         sample = TimeoutSampler(
             timeout=300,
@@ -588,16 +589,35 @@ class LocalStorageOperator(Operator):
             "olm.providedAPIs": "LocalVolume.v1.local.storage.openshift.io",
         }
 
+    @retry(TimeoutExpiredError, tries=2, delay=10, backoff=1)
     def _deployment_verification(self):
-        """
-        Verify the deployment of the local storage operator
-        """
-        local_storage_operator = OCP(kind=constants.POD, namespace=self.namespace)
-        assert local_storage_operator.wait_for_resource(
-            condition=constants.STATUS_RUNNING,
-            selector=constants.LOCAL_STORAGE_OPERATOR_LABEL,
-            timeout=600,
-        ), "Local storage operator did not reach running phase"
+        """Include LSO bundle pull errors when the operator pod times out."""
+        pods = OCP(kind=constants.POD, namespace=self.namespace)
+        try:
+            lso_pods_ready = pods.wait_for_resource(
+                condition=constants.STATUS_RUNNING,
+                selector=constants.LOCAL_STORAGE_OPERATOR_LABEL,
+                timeout=600,
+            )
+            assert lso_pods_ready, "Local storage operator did not reach running phase"
+        except TimeoutExpiredError as timeout:
+            events = OCP(
+                kind=constants.EVENT, namespace=constants.MARKETPLACE_NAMESPACE
+            )
+            warnings = events.get(
+                field_selector="type=Warning,reason=Failed,involvedObject.kind=Pod",
+                dont_raise=True,
+            )
+            for event in (warnings or {}).get("items", []):
+                message = event.get("message", "")
+                if (
+                    message.startswith("Failed to pull image")
+                    and "local-storage-operator-bundle" in message
+                ):
+                    timeout.add_note(
+                        f"Marketplace event for {event['involvedObject']['name']}: {message}"
+                    )
+            raise
 
 
 class MetalLBOperator(Operator):
