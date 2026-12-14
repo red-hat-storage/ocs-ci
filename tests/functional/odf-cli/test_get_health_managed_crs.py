@@ -367,6 +367,7 @@ class TestGetHealthManagedCRs:
 
         logger.test_step("Validate CR status matches cluster")
 
+        validated_cr_count = 0
         for cr_line in cr_lines:
             parsed = parse_cr_line(cr_line)
             if not parsed:
@@ -381,6 +382,7 @@ class TestGetHealthManagedCRs:
                 logger.debug(f"Skipping unmapped component: {component}")
                 continue
 
+            validated_cr_count += 1
             logger.info(f"\nValidating {component}/{cr_name}")
             logger.info(f"  Status from ODF CLI: {cli_observed}")
             logger.info(f"  Message from ODF CLI: {cli_message}")
@@ -392,7 +394,7 @@ class TestGetHealthManagedCRs:
                 ocp_cr = OCP(api_version=api_version, kind=kind, namespace=sc_namespace)
                 cr_data = ocp_cr.get(resource_name=cr_name)
                 logger.assertion(
-                    f"✓ {kind} {cr_name} EXISTS in namespace {sc_namespace}"
+                    f"{kind} {cr_name} EXISTS in namespace {sc_namespace}"
                 )
             except Exception as e:
                 error_msg = str(e).lower()
@@ -417,7 +419,7 @@ class TestGetHealthManagedCRs:
             logger.info(f"    EXPECTED (Actual cluster state): {cluster_status}")
             logger.info(f"    ACTUAL (ODF CLI reported): {cli_observed}")
             if status_match:
-                logger.assertion("✓ Status MATCH")
+                logger.assertion("Status MATCH")
             else:
                 logger.error("✗ Status MISMATCH")
             assert (
@@ -433,7 +435,7 @@ class TestGetHealthManagedCRs:
                     if validator:
                         validator(cli_message)
                         logger.assertion(
-                            f"✓ {kind} {cr_name} heartbeat duration validated"
+                            f"{kind} {cr_name} heartbeat duration validated"
                         )
                         logger.info(f"    Heartbeat message: {cli_message}")
                 elif component == "StorageClient":
@@ -441,7 +443,7 @@ class TestGetHealthManagedCRs:
                     logger.info("    EXPECTED (StorageClient message): '-'")
                     logger.info(f"    ACTUAL (CLI message): '{cli_message}'")
                     if message_valid:
-                        logger.assertion(f"✓ {kind} {cr_name} message valid")
+                        logger.assertion(f"{kind} {cr_name} message valid")
                     else:
                         logger.error(f"✗ {kind} {cr_name} message INVALID")
                     assert (
@@ -454,7 +456,7 @@ class TestGetHealthManagedCRs:
                     )
                     logger.info(f"    ACTUAL (ODF CLI reported): {cli_message}")
                     if message_match:
-                        logger.assertion(f"✓ {kind} {cr_name} message MATCH")
+                        logger.assertion(f"{kind} {cr_name} message MATCH")
                     else:
                         logger.error(f"✗ {kind} {cr_name} message MISMATCH")
                     assert (
@@ -465,7 +467,11 @@ class TestGetHealthManagedCRs:
                     f"  VALIDATION: Message - N/A (no message extraction for {component})"
                 )
 
-        logger.assertion(f"✓ All CRs validated successfully ({len(cr_lines)} rows)")
+        assert validated_cr_count > 0, (
+            f"No CRs were validated. Table had {len(cr_lines)} rows but all were unmapped "
+            f"components (e.g., RadosNamespace). At least one mapped CR must be validated."
+        )
+        logger.assertion(f"All CRs validated successfully ({validated_cr_count} validated)")
         logger.info(f"  Namespace: {sc_namespace}")
 
     @skipif_external_mode
@@ -577,7 +583,7 @@ class TestGetHealthManagedCRs:
                         cr_data = data
                         cr_namespace = sc_ns
                         cr_owning_sc_key = sc_key
-                        logger.assertion(f"✓ Found {kind} in {sc_ns}")
+                        logger.assertion(f"Found {kind} in {sc_ns}")
                         break
                 except Exception as e:
                     error_msg = str(e).lower()
@@ -608,7 +614,7 @@ class TestGetHealthManagedCRs:
             logger.info(f"    EXPECTED (Actual cluster state): {cluster_status}")
             logger.info(f"    ACTUAL (ODF CLI reported): {cli_observed}")
             if status_match:
-                logger.assertion(f"✓ {kind} {cr_name} status MATCH")
+                logger.assertion(f"{kind} {cr_name} status MATCH")
             else:
                 logger.error(f"✗ {kind} {cr_name} status MISMATCH")
                 cr_validation_errors.append(
@@ -634,7 +640,7 @@ class TestGetHealthManagedCRs:
         if scs_without_crs:
             logger.error(f"✗ {len(scs_without_crs)} StorageCluster(s) missing CRs")
         else:
-            logger.assertion(f"✓ All {len(sc_info)} StorageClusters have CRs")
+            logger.assertion(f"All {len(sc_info)} StorageClusters have CRs")
 
         assert (
             not scs_without_crs
@@ -693,7 +699,7 @@ class TestGetHealthManagedCRs:
                     logger.info(f"Check #{poll_count} ({elapsed:.0f}s): {health_state}")
 
                     if health_state in ("HEALTH_WARN", "HEALTH_ERR"):
-                        logger.assertion(f"✓ Degraded: {health_state}")
+                        logger.assertion(f"Degraded: {health_state}")
                         degraded_state_verified = True
                         break
                     logger.debug("Waiting for degradation...")
@@ -723,7 +729,7 @@ class TestGetHealthManagedCRs:
                     original_replica_count,
                     namespace=osd_to_degrade.namespace,
                 )
-                logger.assertion(f"✓ Restored {osd_to_degrade.name}")
+                logger.assertion(f"Restored {osd_to_degrade.name}")
             except Exception as e:
                 restore_error = e
                 logger.error(f"✗ Failed to restore OSD: {e}")
@@ -756,7 +762,7 @@ class TestGetHealthManagedCRs:
                     )
 
                     if cr_lines and final_health == "HEALTH_OK":
-                        logger.assertion(f"✓ Cluster recovered: {final_health}")
+                        logger.assertion(f"Cluster recovered: {final_health}")
                         recovery_successful = True
                         break
 
@@ -777,7 +783,7 @@ class TestGetHealthManagedCRs:
                     f"final health state: {final_health}"
                 )
             else:
-                logger.assertion("✓ All validations passed")
+                logger.assertion("All validations passed")
 
     @skipif_external_mode
     @runs_on_provider
@@ -857,12 +863,12 @@ class TestGetHealthManagedCRs:
         )
 
         if has_details_header and has_details_content:
-            logger.assertion("✓ Details section found with content")
+            logger.assertion("Details section found with content")
         else:
             logger.error("✗ Details section missing or empty")
 
         if has_items_header and has_items_content:
-            logger.assertion("✓ Items section found with content")
+            logger.assertion("Items section found with content")
         else:
             logger.error("✗ Items section missing or empty")
 
@@ -884,5 +890,5 @@ class TestGetHealthManagedCRs:
                 )
 
         logger.assertion(
-            "✓ VALIDATION PASSED: Verbose output structure complete with Details and Items sections"
+            "VALIDATION PASSED: Verbose output structure complete with Details and Items sections"
         )
