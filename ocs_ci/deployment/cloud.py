@@ -118,7 +118,10 @@ class IPIOCPDeployment(BaseOCPDeployment):
                     gather_bootstrap()
                 except Exception as ex:
                     logger.error(ex)
-            if "Waiting up to" in str(e):
+            if "Waiting up to" in str(e) or "artifacts already exist" in str(e):
+                logger.info(
+                    "Cluster install incomplete â waiting for bootstrap to finish"
+                )
                 if (
                     config.ENV_DATA["platform"] == constants.IBMCLOUD_PLATFORM
                     and config.ENV_DATA["deployment_type"] == constants.IPI_DEPL_TYPE
@@ -128,7 +131,7 @@ class IPIOCPDeployment(BaseOCPDeployment):
                     f"{self.installer} wait-for install-complete "
                     f"--dir {self.cluster_path} "
                     f"--log-level {log_cli_level}",
-                    timeout=3600,
+                    timeout=5400,
                 )
             else:
                 raise e
