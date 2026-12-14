@@ -1,5 +1,13 @@
 """
-VirtualMachine UI Page Object for OpenShift Virtualization
+VirtualMachine UI Page Objects for OpenShift Virtualization.
+
+The classes mirror the screens seen in the UI:
+
+    VirtualMachinesPage          Virtualization > VirtualMachines (project tree, Create button)
+    CreateVirtualMachineWizard   'Create' > wizard (Deployment details ... Review and create)
+    VirtualMachineDetailsPage    Single VM view (status, Actions menu, Overview/Snapshots tabs)
+
+Entry point: ``PageNavigator.navigate_virtualmachines_page()`` returns ``VirtualMachinesPage``.
 """
 
 import logging
@@ -18,22 +26,100 @@ from ocs_ci.utility.retry import retry
 logger = logging.getLogger(__name__)
 
 
-class VirtualMachineUI(PageNavigator):
+class VirtualMachineBase(PageNavigator):
     """
-    VirtualMachineUI implements virtual machine creation, management, and deletion.
+    Behaviour shared by all VirtualMachine pages (welcome modal handling).
     """
 
-    def __init__(self):
-        super().__init__()
+    def dismiss_welcome_modal_if_present(self, wait_for_modal=False, timeout=15):
+        """
+        Dismiss any overlay modal currently blocking the page.
+
+        Args:
+            wait_for_modal (bool): If True, poll until the modal appears or timeout
+                                   expires before attempting to close it.
+            timeout (int): Seconds to wait for the modal when wait_for_modal=True.
+
+        Returns:
+            VirtualMachineBase: self, to allow chaining
+        """
+        locator = self.vm_loc["modal_close_button"]
+        if wait_for_modal:
+            try:
+                wait_for_element_to_be_visible(locator, timeout=timeout)
+                self.do_click(locator)
+                logger.info("Dismissed modal")
+            except TimeoutException:
+                logger.info("No modal appeared within timeout")
+            return self
+        els = self.get_elements(locator)
+        if els and els[0].is_displayed():
+            self.do_click(locator)
+            logger.info("Dismissed modal")
+            return self
+        logger.info("No modal to dismiss")
+        return self
+
+
+class VirtualMachinesPage(VirtualMachineBase):
+    """
+    Virtualization > VirtualMachines page.
+    """
+
+    def click_create_virtualmachine(self):
+        """
+        Click on the 'Create' button (top-right). It opens the creation wizard
+        directly, on the Deployment details step.
+
+        Dismisses any blocking welcome modal before attempting the click
+
+        Returns:
+            CreateVirtualMachineWizard: the creation wizard page object
+        """
+        self.dismiss_welcome_modal_if_present()
+        try:
+            self.do_click(self.vm_loc["create_vm_button"])
+        except WebDriverException:
+            self.click_with_script(self.vm_loc["create_vm_button"])
+            logger.info("Clicked Create VirtualMachine button via JS fallback")
+            return CreateVirtualMachineWizard()
+        logger.info("Clicked Create VirtualMachine button")
+        return CreateVirtualMachineWizard()
+
+
+class CreateVirtualMachineWizard(VirtualMachineBase):
+    """
+    Create VirtualMachine wizard: Deployment details, Guest OS, Boot source,
+    Compute resources, Customization, Review and create.
+    """
+
+    def enter_vm_name(self, vm_name):
+        """
+        Enter the VM name in the Deployment details step.
+
+        Args:
+            vm_name (str): Name to give the VirtualMachine
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
+        """
+        logger.info(f"Entering VM name: {vm_name}")
+        self.do_clear(self.vm_loc["vm_name_input"])
+        self.do_send_keys(self.vm_loc["vm_name_input"], vm_name)
+        logger.info(f"Entered VM name: {vm_name}")
+        return self
 
     def select_location_project(self, namespace):
         """
-        In the VM creation wizard (Deployment details step), click the edit pencil
-        next to Location > Project, open the Project dropdown, search for the namespace,
+        In the Deployment details step, click the edit pencil next to
+        Location > Project, open the Project dropdown, search for the namespace,
         and select it.
 
         Args:
             namespace (str): Name of the project/namespace to select
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
         """
         self.scroll_into_view(self.vm_loc["location_edit_pencil"])
         self.do_click(self.vm_loc["location_edit_pencil"])
@@ -55,91 +141,29 @@ class VirtualMachineUI(PageNavigator):
         wait_for_element_to_be_visible(locator=project_opt_loc, timeout=20)
         self.do_click(project_opt_loc)
         logger.info(f"Selected project '{namespace}' in VM creation location")
-
-    def navigate_to_virtualmachines_page(self):
-        """
-        Navigate to Virtualization > VirtualMachines page, wait for the page
-        to fully load, then wait up to 60 seconds for the welcome modal to
-        appear and dismiss it.
-        """
-        self.navigate_OCP_home_page()
-        logger.info("Navigating to Virtualization > VirtualMachines")
-        self.choose_expanded_mode(mode=True, locator=self.vm_loc["virtualization_menu"])
-        self.do_click(self.vm_loc["virtualmachines_tab"])
-        logger.info(
-            "Navigated to VirtualMachines page — waiting for page to fully load"
-        )
-        self.page_has_loaded()
-        logger.info("Page loaded — waiting up to 60 s for welcome modal")
-        self.dismiss_welcome_modal_if_present(wait_for_modal=True, timeout=60)
         return self
-
-    def dismiss_welcome_modal_if_present(self, wait_for_modal=False, timeout=15):
-        """
-        Dismiss any overlay modal currently blocking the page.
-
-        Args:
-            wait_for_modal (bool): If True, poll until the modal appears or timeout
-                                   expires before attempting to close it.
-            timeout (int): Seconds to wait for the modal when wait_for_modal=True.
-        """
-        locator = self.vm_loc["modal_close_button"]
-        if wait_for_modal:
-            try:
-                wait_for_element_to_be_visible(locator, timeout=timeout)
-                self.do_click(locator)
-                logger.info("Dismissed modal")
-            except TimeoutException:
-                logger.info("No modal appeared within timeout")
-            return
-        els = self.get_elements(locator)
-        if els and els[0].is_displayed():
-            self.do_click(locator)
-            logger.info("Dismissed modal")
-            return
-        logger.info("No modal to dismiss")
-
-    def enter_vm_name(self, vm_name):
-        """
-        Enter the VM name in the creation wizard.
-
-        Args:
-            vm_name (str): Name to give the VirtualMachine
-        """
-        logger.info(f"Entering VM name: {vm_name}")
-        self.do_clear(self.vm_loc["vm_name_input"])
-        self.do_send_keys(self.vm_loc["vm_name_input"], vm_name)
-        logger.info(f"Entered VM name: {vm_name}")
-
-    def click_create_virtualmachine(self):
-        """
-        Click on 'Create VirtualMachine' button (top-right).
-
-        Dismisses any blocking welcome modal before attempting the click
-        """
-
-        self.dismiss_welcome_modal_if_present()
-        try:
-            self.do_click(self.vm_loc["create_vm_button"])
-        except WebDriverException:
-            self.click_with_script(self.vm_loc["create_vm_button"])
-            logger.info("Clicked Create VirtualMachine button via JS fallback")
-            return
-        logger.info("Clicked Create VirtualMachine button")
 
     def click_next_button(self):
         """
-        Click the 'Next' button on the current wizard page.
+        Click the 'Next' button on the current wizard step.
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
         """
         self.do_click(self.vm_loc["creation_wizard_next"])
         logger.info("Clicked Next button")
+        return self
 
     def select_guest_os_other_linux(self):
         """
-        On the Guest OS page select the 'Other Linux' card (3rd card).
+        On the Guest OS step select the 'Other Linux' card (3rd card).
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
         """
         self.do_click(self.vm_loc["guest_os_other_linux"])
         logger.info("Selected 'Other Linux' card")
+        return self
 
     def select_guest_os(self):
         """
@@ -171,21 +195,10 @@ class VirtualMachineUI(PageNavigator):
         logger.info(f"Selected Guest OS type: {selected_text} (latest centos.stream)")
         return selected_text
 
-    def select_compute_size_small(self):
-        """
-        On the Compute resources page select the General Purpose card to reveal
-        the size dropdown, then open it and select 'small: 1 CPUs, 2 GiB Memory'.
-        """
-        self.do_click(self.vm_loc["compute_general_purpose_card"])
-        logger.info("Selected General Purpose instance type card")
-        self.do_click(self.vm_loc["compute_size_dropdown"])
-        logger.info("Opened size dropdown")
-        self.do_click(self.vm_loc["compute_size_small_option"])
-        logger.info("Selected compute size: small: 1 CPUs, 2 GiB Memory")
-
     def has_existing_boot_volume_centos_stream(self):
         """
-        Check if any centos-stream boot volume row is already present on the Boot source page.
+        Check if any centos-stream boot volume row is already present on the
+        Boot source step.
 
         Returns:
             bool: True if at least one centos-stream boot volume is visible, False otherwise.
@@ -196,8 +209,11 @@ class VirtualMachineUI(PageNavigator):
 
     def select_boot_volume_centos_stream_latest(self):
         """
-        On the Boot source page click on the centos-stream volume row with the
-        highest version number (e.g. centos-stream11 is preferred over centos-stream10).
+        On the Boot source step click on the centos-stream volume row with the
+        highest version number.
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
         """
         options_locator = self.vm_loc["boot_volume_centos_stream_options"]
         wait_for_element_to_be_visible(locator=options_locator, timeout=30)
@@ -218,306 +234,11 @@ class VirtualMachineUI(PageNavigator):
         logger.info(f"Selecting boot volume: {selected_text} (latest centos-stream)")
         latest.click()
         logger.info(f"Selected boot volume: {selected_text}")
-
-    def edit_rootdisk_storageclass_to_vm(self):
-        """
-        On the Customization page, navigate to the Storage tab, open the kebab
-        menu for rootdisk, click Edit, change the StorageClass to the '-vm'
-        option, and save the dialog.
-        """
-        self.do_click(self.vm_loc["customization_storage_tab"])
-        logger.info("Clicked Storage tab on Customization page")
-
-        self.do_click(self.vm_loc["rootdisk_kebab_button"])
-        logger.info("Clicked rootdisk kebab button")
-
-        self.do_click(self.vm_loc["rootdisk_kebab_edit"])
-        logger.info("Clicked Edit option in rootdisk kebab menu")
-
-        self.scroll_into_view(self.vm_loc["edit_disk_storageclass_dropdown"])
-        self.do_click(self.vm_loc["edit_disk_storageclass_dropdown"])
-        logger.info("Opened StorageClass dropdown in Edit Disk dialog")
-
-        self.do_click(self.vm_loc["edit_disk_storageclass_vm_option"])
-        logger.info("Selected StorageClass ending with '-vm'")
-
-        self.scroll_into_view(self.vm_loc["edit_disk_save_button"])
-        self.do_click(self.vm_loc["edit_disk_save_button"])
-        logger.info("Clicked Save in Edit Disk dialog")
-
-    def click_create_virtualmachine_submit(self):
-        """
-        Click the 'Create VirtualMachine' button on the Review and create page.
-        """
-        self.do_click(self.vm_loc["create_vm_submit_button"], enable_screenshot=True)
-        logger.info("Clicked Create VirtualMachine submit button")
-
-    @retry(
-        (AssertionError, TimeoutExpiredError, TimeoutException),
-        tries=30,
-        delay=30,
-        backoff=1,
-    )
-    def wait_for_vm_running(self):
-        """
-        Wait up to 15 minutes for the Status field to show 'Running'.
-        Each attempt probes for up to 5 s; the retry loop provides the
-        remaining wait budget (30 tries × 30 s delay = 15 minutes).
-        """
-        logger.info("Checking for Running status on VM detail page...")
-        wait_for_element_to_be_visible(
-            locator=self.vm_loc["vm_status_running"], timeout=5
-        )
-        logger.info("VM status is now: Running")
-        return True
-
-    @retry(
-        (AssertionError, TimeoutExpiredError, TimeoutException),
-        tries=20,
-        delay=10,
-        backoff=1,
-    )
-    def wait_for_vm_stopped(self):
-        """
-        Wait for the Status field to show 'Stopped'.
-        Each attempt probes for up to 5 s; the retry loop provides the
-        remaining wait budget (20 tries × 10 s delay = ~3.5 minutes).
-        """
-        logger.info("Checking for Stopped status on VM detail page...")
-        wait_for_element_to_be_visible(
-            locator=self.vm_loc["vm_status_stopped"], timeout=5
-        )
-        logger.info("VM status is now: Stopped")
-        return True
-
-    def ensure_cloned_vm_running(self):
-        """
-        After clone submission the UI lands on the cloned VM detail page.
-        Check whether the VM reaches Running or Stopped within 6 minutes.
-        If Stopped, start it via Actions > Control > Start and wait for Running.
-        If Running, return immediately.
-        """
-        logger.info("Checking cloned VM status (up to 4 min for Running)...")
-
-        # Keep checking both Running and Stopped until one appears
-        for sample in TimeoutSampler(timeout=360, sleep=3, func=lambda: None):
-            running_els = self.get_elements(self.vm_loc["vm_status_running"])
-            running = bool(running_els) and running_els[0].is_displayed()
-
-            if running:
-                logger.info("Cloned VM is already Running")
-                return
-
-            stopped_els = self.get_elements(self.vm_loc["vm_status_stopped"])
-            stopped = bool(stopped_els) and stopped_els[0].is_displayed()
-
-            if stopped:
-                logger.info(
-                    "Cloned VM is Stopped — starting via Actions > Control > Start"
-                )
-                self.click_actions_menu()
-                self.click_actions_control_then_start()
-                logger.info("Start issued — waiting for Running status...")
-                self.wait_for_vm_running()
-                return
-
-        raise TimeoutExpiredError(
-            "Cloned VM status did not appear (neither Running nor Stopped) within 6 minutes"
-        )
-
-    def click_actions_menu(self):
-        """
-        Click on Actions menu on the VM detail page.
-        """
-        logger.info("Clicking Actions menu")
-        self.do_click(self.vm_loc["actions_button"])
-        logger.info("Clicked Actions menu")
-
-    def click_actions_control_then_stop(self):
-        """
-        From the Actions menu click Control (submenu) then Stop.
-        """
-        logger.info("Clicking Actions > Control")
-        self.do_click(self.vm_loc["actions_control_menu"])
-        logger.info("Clicking Stop")
-        self.do_click(self.vm_loc["actions_stop_option"], enable_screenshot=True)
-        logger.info("Clicked Stop")
-
-    def click_actions_clone(self):
-        """
-        From an open Actions menu click Clone to open the Clone popup.
-        """
-        logger.info("Clicking Clone from Actions menu")
-        self.do_click(self.vm_loc["actions_clone_option"])
-        logger.info("Clicked Clone from Actions menu")
-
-    def get_clone_vm_name(self):
-        """
-        Read the pre-filled VM name from the Clone VirtualMachine popup.
-
-        Returns:
-            str: The clone VM name shown in the Name field.
-        """
-        name_input = self.vm_loc["clone_vm_name_input"]
-        wait_for_element_to_be_visible(locator=name_input, timeout=20)
-        clone_name = self.get_element_attribute(
-            name_input, "value"
-        ) or self.get_element_text(name_input)
-        logger.info(f"Clone VM name from popup: '{clone_name}'")
-        return clone_name
-
-    def tick_start_vm_once_created(self):
-        """
-        Tick the 'Start VirtualMachine once created' checkbox in the Clone popup.
-        """
-        checkbox_locator = self.vm_loc["clone_start_vm_checkbox"]
-        if not self.get_checkbox_status(locator=checkbox_locator, timeout=20):
-            self.do_click(checkbox_locator)
-            logger.info("Checked 'Start VirtualMachine once created'")
-        else:
-            logger.info("'Start VirtualMachine once created' was already checked")
-
-    def click_clone_submit_button(self):
-        """
-        Click the Clone button at the bottom of the Clone VirtualMachine popup,
-        wait for the clone to complete (the button changes from 'Cloning' to
-        'Close'), click Close and wait for the dialog to disappear.
-
-        """
-        logger.info("Clicking Clone submit button")
-        self.do_click(self.vm_loc["clone_submit_button"], enable_screenshot=True)
-        logger.info("Clicked Clone submit button — waiting for clone to complete...")
-
-        logger.info("Waiting up to 5 min for the Close button to appear")
-        self.do_click(
-            self.vm_loc["clone_close_button"],
-            timeout=300,
-            enable_screenshot=True,
-            use_fallback=False,
-        )
-        logger.info("Clicked Close button — waiting for clone dialog to close...")
-
-        dialog_loc = self.vm_loc["dialog_overlay"]
-        try:
-            for sample in TimeoutSampler(timeout=60, sleep=2, func=lambda: None):
-                try:
-                    els = self.get_elements(dialog_loc)
-                except NoSuchElementException:
-                    els = []
-                if not els or not any(e.is_displayed() for e in els):
-                    logger.info("Clone dialog closed")
-                    break
-        except TimeoutExpiredError:
-            logger.warning("Clone dialog did not close within 60 s — proceeding anyway")
-
-    def click_actions_control_then_start(self):
-        """
-        From the Actions menu click Control (submenu) then Start.
-        """
-        logger.info("Clicking Actions > Control")
-        self.do_click(self.vm_loc["actions_control_menu"])
-        logger.info("Clicking Start")
-        self.do_click(self.vm_loc["actions_start_option"], enable_screenshot=True)
-        logger.info("Clicked Start")
-
-    def click_actions_take_snapshot(self):
-        """
-        From an open Actions menu click 'Take snapshot' to open the Take
-        snapshot popup.
-        """
-        logger.info("Clicking 'Take snapshot' from Actions menu")
-        self.do_click(self.vm_loc["actions_take_snapshot_option"])
-        logger.info("Clicked 'Take snapshot' from Actions menu")
-
-    def click_take_snapshot_save(self):
-        """
-        Click the 'Save' button inside the 'Take snapshot' popup.
-        The snapshot name is auto-filled so no input is required.
-        """
-        logger.info("Clicking Save in Take snapshot popup")
-        self.do_click(self.vm_loc["take_snapshot_save_button"], enable_screenshot=True)
-        logger.info("Clicked Save in Take snapshot popup")
-
-    def click_vm_detail_snapshots_tab(self):
-        """
-        Click the 'Snapshots' tab on the VM detail page.
-        """
-        logger.info("Clicking Snapshots tab")
-        self.do_click(self.vm_loc["vm_detail_snapshots_tab"])
-        logger.info("Clicked Snapshots tab")
-
-    def click_vm_detail_overview_tab(self):
-        """
-        Click the 'Overview' tab on the VM detail page.
-        """
-        logger.info("Clicking Overview tab")
-        self.do_click(self.vm_loc["vm_detail_overview_tab"])
-        logger.info("Clicked Overview tab")
-        self.page_has_loaded()
-
-    @retry(
-        (AssertionError, TimeoutExpiredError, TimeoutException),
-        tries=20,
-        delay=15,
-        backoff=1,
-    )
-    def wait_for_snapshot_succeeded(self):
-        """
-        Wait up to 5 minutes (20 tries × 15 s delay) for the snapshot row
-        Status column to show 'Succeeded'.
-        """
-        logger.info("Checking for Succeeded snapshot status...")
-        wait_for_element_to_be_visible(
-            locator=self.vm_loc["snapshot_row_status_succeeded"], timeout=5
-        )
-        logger.info("Snapshot status is now: Succeeded")
-        return True
-
-    def click_snapshot_kebab_and_restore(self):
-        """
-        Click the kebab menu on the snapshot row then select
-        'Restore VirtualMachine from snapshot'.
-        """
-        self.scroll_into_view(self.vm_loc["snapshot_kebab_button"])
-        logger.info("Clicking snapshot row kebab menu")
-        self.do_click(self.vm_loc["snapshot_kebab_button"])
-        logger.info("Clicked snapshot row kebab menu")
-
-        logger.info("Clicking 'Restore VirtualMachine from snapshot'")
-        self.do_click(self.vm_loc["snapshot_kebab_restore_option"])
-        logger.info("Clicked 'Restore VirtualMachine from snapshot'")
-
-    def click_restore_snapshot_confirm(self):
-        """
-        Click the 'Restore' button in the 'Restore snapshot' confirmation popup.
-        """
-        logger.info("Clicking Restore in confirmation popup")
-        self.do_click(self.vm_loc["restore_snapshot_confirm_button"])
-        logger.info("Clicked Restore in confirmation popup")
-
-    def wait_for_vm_stopped_long(self, timeout=600):
-        """
-        Wait up to 10 minutes for the VM status to reach 'Stopped' after a
-        snapshot restore.  The VM passes through 'WaitingForVolumeBinding'
-        before reaching 'Stopped' — this method polls until Stopped appears.
-
-        Args:
-            timeout (int): Maximum seconds to wait (default 600 = 10 minutes).
-        """
-        logger.info(
-            f"Waiting up to {timeout} s for VM status to reach Stopped "
-            "(may pass through WaitingForVolumeBinding)..."
-        )
-        for sample in TimeoutSampler(timeout=timeout, sleep=5, func=lambda: None):
-            stopped_els = self.get_elements(self.vm_loc["vm_status_stopped"])
-            if stopped_els and stopped_els[0].is_displayed():
-                logger.info("VM status is now: Stopped")
-                return
-        raise TimeoutExpiredError(f"VM did not reach Stopped status within {timeout} s")
+        return self
 
     def add_boot_volume_via_dialog(self, vm_name):
         """
-        On the Boot source page, click 'Add volume', fill in the Add Volume
+        On the Boot source step, click 'Add volume', fill in the Add Volume
         dialog, and save.
 
         Steps performed inside the dialog:
@@ -618,32 +339,18 @@ class VirtualMachineUI(PageNavigator):
 
         return dest_volume_name
 
-    def select_boot_volume_by_name(self, volume_name):
-        """
-        On the Boot source page, click the row whose name cell exactly matches
-        ``volume_name``.  This selects the cloned destination volume created by
-        :meth:`add_boot_volume_via_dialog`
-
-        Args:
-            volume_name (str): Exact name of the volume row to select
-        """
-        locator = format_locator(
-            self.vm_loc["boot_volume_row_by_name_tmpl"], volume_name=volume_name
-        )
-        wait_for_element_to_be_visible(locator=locator, timeout=30)
-        logger.info(f"Selecting boot volume row: '{volume_name}'")
-        self.do_click(locator)
-        logger.info(f"Selected boot volume row: '{volume_name}'")
-
     def wait_for_clone_in_progress_to_finish(self, timeout=1200):
         """
         After saving the Add Volume dialog, wait for the 'Clone in progress'
-        badge to disappear from the boot volume row on the Boot source page.
+        badge to disappear from the boot volume row on the Boot source step.
         The clone can take up to 15 minutes.
 
         Args:
             timeout (int): Maximum seconds to wait for the clone to finish
                 (default 1200s = 20 minutes).
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
 
         Raises:
             TimeoutExpiredError: If the badge is still present after *timeout*.
@@ -662,7 +369,7 @@ class VirtualMachineUI(PageNavigator):
             logger.info(
                 "'Clone in progress' badge never appeared — clone already finished"
             )
-            return
+            return self
 
         # Phase 2: poll until the badge disappears.
         logger.info(f"Waiting up to {timeout} s for 'Clone in progress' to finish...")
@@ -673,8 +380,418 @@ class VirtualMachineUI(PageNavigator):
                 els = []
             if not els or not any(e.is_displayed() for e in els):
                 logger.info("'Clone in progress' badge is gone — volume is ready")
-                return
+                return self
 
         raise TimeoutExpiredError(
             f"'Clone in progress' did not finish within {timeout} s"
         )
+
+    def select_boot_volume_by_name(self, volume_name):
+        """
+        On the Boot source step, click the row whose name cell exactly matches
+        ``volume_name``.  This selects the cloned destination volume created by
+        :meth:`add_boot_volume_via_dialog`
+
+        Args:
+            volume_name (str): Exact name of the volume row to select
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
+        """
+        locator = format_locator(
+            self.vm_loc["boot_volume_row_by_name_tmpl"], volume_name=volume_name
+        )
+        wait_for_element_to_be_visible(locator=locator, timeout=30)
+        logger.info(f"Selecting boot volume row: '{volume_name}'")
+        self.do_click(locator)
+        logger.info(f"Selected boot volume row: '{volume_name}'")
+        return self
+
+    def select_compute_size_small(self):
+        """
+        On the Compute resources step select the General Purpose card to reveal
+        the size dropdown, then open it and select 'small: 1 CPUs, 2 GiB Memory'.
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
+        """
+        self.do_click(self.vm_loc["compute_general_purpose_card"])
+        logger.info("Selected General Purpose instance type card")
+        self.do_click(self.vm_loc["compute_size_dropdown"])
+        logger.info("Opened size dropdown")
+        self.do_click(self.vm_loc["compute_size_small_option"])
+        logger.info("Selected compute size: small: 1 CPUs, 2 GiB Memory")
+        return self
+
+    def edit_rootdisk_storageclass_to_vm(self):
+        """
+        On the Customization step, navigate to the Storage tab, open the kebab
+        menu for rootdisk, click Edit, change the StorageClass to the '-vm'
+        option, and save the dialog.
+
+        Returns:
+            CreateVirtualMachineWizard: self, to allow chaining
+        """
+        self.do_click(self.vm_loc["customization_storage_tab"])
+        logger.info("Clicked Storage tab on Customization page")
+
+        self.do_click(self.vm_loc["rootdisk_kebab_button"])
+        logger.info("Clicked rootdisk kebab button")
+
+        self.do_click(self.vm_loc["rootdisk_kebab_edit"])
+        logger.info("Clicked Edit option in rootdisk kebab menu")
+
+        self.scroll_into_view(self.vm_loc["edit_disk_storageclass_dropdown"])
+        self.do_click(self.vm_loc["edit_disk_storageclass_dropdown"])
+        logger.info("Opened StorageClass dropdown in Edit Disk dialog")
+
+        self.do_click(self.vm_loc["edit_disk_storageclass_vm_option"])
+        logger.info("Selected StorageClass ending with '-vm'")
+
+        self.scroll_into_view(self.vm_loc["edit_disk_save_button"])
+        self.do_click(self.vm_loc["edit_disk_save_button"])
+        logger.info("Clicked Save in Edit Disk dialog")
+        return self
+
+    def click_create_virtualmachine_submit(self):
+        """
+        Click the 'Create VirtualMachine' button on the Review and create step.
+        The UI then lands on the details page of the new VM.
+
+        Returns:
+            VirtualMachineDetailsPage: details page of the VM being created
+        """
+        self.do_click(self.vm_loc["create_vm_submit_button"], enable_screenshot=True)
+        logger.info("Clicked Create VirtualMachine submit button")
+        return VirtualMachineDetailsPage()
+
+
+class VirtualMachineDetailsPage(VirtualMachineBase):
+    """
+    Single VirtualMachine view: status, Actions menu (Control, Clone,
+    Take snapshot), Overview and Snapshots tabs.
+    """
+
+    @retry(
+        (AssertionError, TimeoutExpiredError, TimeoutException),
+        tries=30,
+        delay=30,
+        backoff=1,
+    )
+    def wait_for_vm_running(self):
+        """
+        Wait up to 15 minutes for the Status field to show 'Running'.
+        Each attempt probes for up to 5 s; the retry loop provides the
+        remaining wait budget (30 tries × 30 s delay = 15 minutes).
+
+        Returns:
+            bool: True once the Running status is visible
+        """
+        logger.info("Checking for Running status on VM detail page...")
+        wait_for_element_to_be_visible(
+            locator=self.vm_loc["vm_status_running"], timeout=5
+        )
+        logger.info("VM status is now: Running")
+        return True
+
+    @retry(
+        (AssertionError, TimeoutExpiredError, TimeoutException),
+        tries=20,
+        delay=10,
+        backoff=1,
+    )
+    def wait_for_vm_stopped(self):
+        """
+        Wait for the Status field to show 'Stopped'.
+        Each attempt probes for up to 5 s; the retry loop provides the
+        remaining wait budget (20 tries × 10 s delay = ~3.5 minutes).
+
+        Returns:
+            bool: True once the Stopped status is visible
+        """
+        logger.info("Checking for Stopped status on VM detail page...")
+        wait_for_element_to_be_visible(
+            locator=self.vm_loc["vm_status_stopped"], timeout=5
+        )
+        logger.info("VM status is now: Stopped")
+        return True
+
+    def wait_for_vm_stopped_long(self, timeout=600):
+        """
+        Wait up to 10 minutes for the VM status to reach 'Stopped' after a
+        snapshot restore.
+
+        Args:
+            timeout (int): Maximum seconds to wait (default 600 = 10 minutes).
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info(
+            f"Waiting up to {timeout} s for VM status to reach Stopped "
+            "(may pass through WaitingForVolumeBinding)..."
+        )
+        for sample in TimeoutSampler(timeout=timeout, sleep=5, func=lambda: None):
+            stopped_els = self.get_elements(self.vm_loc["vm_status_stopped"])
+            if stopped_els and stopped_els[0].is_displayed():
+                logger.info("VM status is now: Stopped")
+                return self
+        raise TimeoutExpiredError(f"VM did not reach Stopped status within {timeout} s")
+
+    def ensure_cloned_vm_running(self):
+        """
+        After clone submission the UI lands on the cloned VM detail page.
+        Check whether the VM reaches Running or Stopped within 6 minutes.
+        If Stopped, start it via Actions > Control > Start and wait for Running.
+        If Running, return immediately.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Checking cloned VM status (up to 4 min for Running)...")
+
+        # Keep checking both Running and Stopped until one appears
+        for sample in TimeoutSampler(timeout=360, sleep=3, func=lambda: None):
+            running_els = self.get_elements(self.vm_loc["vm_status_running"])
+            running = bool(running_els) and running_els[0].is_displayed()
+
+            if running:
+                logger.info("Cloned VM is already Running")
+                return self
+
+            stopped_els = self.get_elements(self.vm_loc["vm_status_stopped"])
+            stopped = bool(stopped_els) and stopped_els[0].is_displayed()
+
+            if stopped:
+                logger.info(
+                    "Cloned VM is Stopped — starting via Actions > Control > Start"
+                )
+                self.click_actions_menu()
+                self.click_actions_control_then_start()
+                logger.info("Start issued — waiting for Running status...")
+                self.wait_for_vm_running()
+                return self
+
+        raise TimeoutExpiredError(
+            "Cloned VM status did not appear (neither Running nor Stopped) within 6 minutes"
+        )
+
+    def click_actions_menu(self):
+        """
+        Click on Actions menu on the VM detail page.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking Actions menu")
+        self.do_click(self.vm_loc["actions_button"])
+        logger.info("Clicked Actions menu")
+        return self
+
+    def click_actions_control_then_stop(self):
+        """
+        From the Actions menu click Control (submenu) then Stop.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking Actions > Control")
+        self.do_click(self.vm_loc["actions_control_menu"])
+        logger.info("Clicking Stop")
+        self.do_click(self.vm_loc["actions_stop_option"], enable_screenshot=True)
+        logger.info("Clicked Stop")
+        return self
+
+    def click_actions_control_then_start(self):
+        """
+        From the Actions menu click Control (submenu) then Start.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking Actions > Control")
+        self.do_click(self.vm_loc["actions_control_menu"])
+        logger.info("Clicking Start")
+        self.do_click(self.vm_loc["actions_start_option"], enable_screenshot=True)
+        logger.info("Clicked Start")
+        return self
+
+    def click_actions_clone(self):
+        """
+        From an open Actions menu click Clone to open the Clone popup.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking Clone from Actions menu")
+        self.do_click(self.vm_loc["actions_clone_option"])
+        logger.info("Clicked Clone from Actions menu")
+        return self
+
+    def get_clone_vm_name(self):
+        """
+        Read the pre-filled VM name from the Clone VirtualMachine popup.
+
+        Returns:
+            str: The clone VM name shown in the Name field.
+        """
+        name_input = self.vm_loc["clone_vm_name_input"]
+        wait_for_element_to_be_visible(locator=name_input, timeout=20)
+        clone_name = self.get_element_attribute(
+            name_input, "value"
+        ) or self.get_element_text(name_input)
+        logger.info(f"Clone VM name from popup: '{clone_name}'")
+        return clone_name
+
+    def tick_start_vm_once_created(self):
+        """
+        Tick the 'Start VirtualMachine once created' checkbox in the Clone popup.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        checkbox_locator = self.vm_loc["clone_start_vm_checkbox"]
+        if not self.get_checkbox_status(locator=checkbox_locator, timeout=20):
+            self.do_click(checkbox_locator)
+            logger.info("Checked 'Start VirtualMachine once created'")
+        else:
+            logger.info("'Start VirtualMachine once created' was already checked")
+        return self
+
+    def click_clone_submit_button(self):
+        """
+        Click the Clone button at the bottom of the Clone VirtualMachine popup,
+        wait for the clone to complete (the button changes from 'Cloning' to
+        'Close'), click Close and wait for the dialog to disappear.
+
+        Returns:
+            VirtualMachineDetailsPage: details page of the cloned VM
+        """
+        logger.info("Clicking Clone submit button")
+        self.do_click(self.vm_loc["clone_submit_button"], enable_screenshot=True)
+        logger.info("Clicked Clone submit button — waiting for clone to complete...")
+
+        logger.info("Waiting up to 5 min for the Close button to appear")
+        self.do_click(
+            self.vm_loc["clone_close_button"],
+            timeout=300,
+            enable_screenshot=True,
+            use_fallback=False,
+        )
+        logger.info("Clicked Close button — waiting for clone dialog to close...")
+
+        dialog_loc = self.vm_loc["dialog_overlay"]
+        try:
+            for sample in TimeoutSampler(timeout=60, sleep=2, func=lambda: None):
+                try:
+                    els = self.get_elements(dialog_loc)
+                except NoSuchElementException:
+                    els = []
+                if not els or not any(e.is_displayed() for e in els):
+                    logger.info("Clone dialog closed")
+                    break
+        except TimeoutExpiredError:
+            logger.warning("Clone dialog did not close within 60 s — proceeding anyway")
+        return VirtualMachineDetailsPage()
+
+    def click_actions_take_snapshot(self):
+        """
+        From an open Actions menu click 'Take snapshot' to open the Take
+        snapshot popup.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking 'Take snapshot' from Actions menu")
+        self.do_click(self.vm_loc["actions_take_snapshot_option"])
+        logger.info("Clicked 'Take snapshot' from Actions menu")
+        return self
+
+    def click_take_snapshot_save(self):
+        """
+        Click the 'Save' button inside the 'Take snapshot' popup.
+        The snapshot name is auto-filled so no input is required.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking Save in Take snapshot popup")
+        self.do_click(self.vm_loc["take_snapshot_save_button"], enable_screenshot=True)
+        logger.info("Clicked Save in Take snapshot popup")
+        return self
+
+    def click_vm_detail_snapshots_tab(self):
+        """
+        Click the 'Snapshots' tab on the VM detail page.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking Snapshots tab")
+        self.do_click(self.vm_loc["vm_detail_snapshots_tab"])
+        logger.info("Clicked Snapshots tab")
+        return self
+
+    def click_vm_detail_overview_tab(self):
+        """
+        Click the 'Overview' tab on the VM detail page.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking Overview tab")
+        self.do_click(self.vm_loc["vm_detail_overview_tab"])
+        logger.info("Clicked Overview tab")
+        self.page_has_loaded()
+        return self
+
+    @retry(
+        (AssertionError, TimeoutExpiredError, TimeoutException),
+        tries=20,
+        delay=15,
+        backoff=1,
+    )
+    def wait_for_snapshot_succeeded(self):
+        """
+        Wait up to 5 minutes (20 tries × 15 s delay) for the snapshot row
+        Status column to show 'Succeeded'.
+
+        Returns:
+            bool: True once the Succeeded status is visible
+        """
+        logger.info("Checking for Succeeded snapshot status...")
+        wait_for_element_to_be_visible(
+            locator=self.vm_loc["snapshot_row_status_succeeded"], timeout=5
+        )
+        logger.info("Snapshot status is now: Succeeded")
+        return True
+
+    def click_snapshot_kebab_and_restore(self):
+        """
+        Click the kebab menu on the snapshot row then select
+        'Restore VirtualMachine from snapshot'.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        self.scroll_into_view(self.vm_loc["snapshot_kebab_button"])
+        logger.info("Clicking snapshot row kebab menu")
+        self.do_click(self.vm_loc["snapshot_kebab_button"])
+        logger.info("Clicked snapshot row kebab menu")
+
+        logger.info("Clicking 'Restore VirtualMachine from snapshot'")
+        self.do_click(self.vm_loc["snapshot_kebab_restore_option"])
+        logger.info("Clicked 'Restore VirtualMachine from snapshot'")
+        return self
+
+    def click_restore_snapshot_confirm(self):
+        """
+        Click the 'Restore' button in the 'Restore snapshot' confirmation popup.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        logger.info("Clicking Restore in confirmation popup")
+        self.do_click(self.vm_loc["restore_snapshot_confirm_button"])
+        logger.info("Clicked Restore in confirmation popup")
+        return self

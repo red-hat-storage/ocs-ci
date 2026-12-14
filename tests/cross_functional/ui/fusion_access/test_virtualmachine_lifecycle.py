@@ -25,9 +25,7 @@ from ocs_ci.helpers.helpers import create_project, create_unique_resource_name
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
 from ocs_ci.ocs.ocp import OCP
-from ocs_ci.ocs.ui.base_ui import BaseUI
 from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
-from ocs_ci.ocs.ui.page_objects.virtualmachine_ui import VirtualMachineUI
 from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
@@ -53,10 +51,6 @@ class TestVirtualMachineLifecycle(ManageTest):
         """
         self._test_vm_name = None
         self._test_namespace = None
-
-        self.page_nav = PageNavigator()
-        self.base_ui = BaseUI()
-        self.vm_ui = VirtualMachineUI()
 
     @staticmethod
     def _wait_for_resource_deleted(ocp_obj, get_cmd, timeout, sleep=10):
@@ -526,11 +520,11 @@ class TestVirtualMachineLifecycle(ManageTest):
         Wait until the VMI exists in the cluster and its ``AgentConnected``
         condition is ``True``.
 
-        tests/cross_functional/ui/fusion_access/test_virtualmachine_lifecycle.pyArgs:
+        Args:
             vm_name (str): Name of the VirtualMachineInstance (same as the VM).
             namespace (str): Namespace the VMI lives in.
             timeout (int): Maximum seconds to wait across both phases
-                (default 2400 = 40 minutes).
+                (default 1200 = 20 minutes).
 
         Raises:
             ocs_ci.ocs.exceptions.TimeoutExpiredError: If the VMI does not
@@ -604,7 +598,8 @@ class TestVirtualMachineLifecycle(ManageTest):
         9. Wait for the VM status to reach Running.
 
         Returns:
-            tuple[str, str]: ``(vm_name, namespace)`` of the newly running VM.
+            tuple[str, str, VirtualMachineDetailsPage]: ``(vm_name, namespace,
+            vm_details_page)`` of the newly running VM.
         """
 
         logger.info("\nStep 1: Create new project")
@@ -615,9 +610,9 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         logger.info("\nStep 2: Navigate to Virtualization > VirtualMachines")
         logger.info("-" * 80)
-        self.vm_ui.navigate_to_virtualmachines_page()
-        self.base_ui.page_has_loaded()
-        self.base_ui.take_screenshot("virtualmachines_page")
+        vm_page = PageNavigator().navigate_virtualmachines_page()
+        vm_page.page_has_loaded()
+        vm_page.take_screenshot("virtualmachines_page")
 
         logger.info(
             "\nStep 3: Click Create, enter VM name, select location project, click Next"
@@ -626,100 +621,100 @@ class TestVirtualMachineLifecycle(ManageTest):
         vm_name = create_unique_resource_name("test", "vm")
         logger.info(f"Generated VM name: {vm_name}")
         self._test_vm_name = vm_name
-        self.vm_ui.click_create_virtualmachine()
-        self.base_ui.take_screenshot("creation_wizard_opened")
-        self.vm_ui.enter_vm_name(vm_name)
-        self.base_ui.take_screenshot("vm_name_entered")
-        self.vm_ui.select_location_project(namespace)
-        self.base_ui.take_screenshot("location_project_selected")
-        self.vm_ui.click_next_button()
-        self.base_ui.take_screenshot("deployment_details_next_clicked")
+        wizard = vm_page.click_create_virtualmachine()
+        wizard.take_screenshot("creation_wizard_opened")
+        wizard.enter_vm_name(vm_name)
+        wizard.take_screenshot("vm_name_entered")
+        wizard.select_location_project(namespace)
+        wizard.take_screenshot("location_project_selected")
+        wizard.click_next_button()
+        wizard.take_screenshot("deployment_details_next_clicked")
 
         logger.info(
             "\nStep 4: Guest OS — select Other Linux, pick latest centos.stream"
         )
         logger.info("-" * 80)
-        self.vm_ui.select_guest_os_other_linux()
-        self.base_ui.take_screenshot("other_linux_selected")
+        wizard.select_guest_os_other_linux()
+        wizard.take_screenshot("other_linux_selected")
 
-        guest_os_type = self.vm_ui.select_guest_os()
+        guest_os_type = wizard.select_guest_os()
         logger.info(f"Selected Guest OS type: {guest_os_type}")
-        self.base_ui.take_screenshot("guest_os_type_selected")
+        wizard.take_screenshot("guest_os_type_selected")
 
-        self.vm_ui.click_next_button()
-        self.base_ui.take_screenshot("guest_os_next_clicked")
+        wizard.click_next_button()
+        wizard.take_screenshot("guest_os_next_clicked")
 
         logger.info(
             "\nStep 5: Boot source — select existing volume or Add volume dialog"
         )
         logger.info("-" * 80)
-        self.base_ui.take_screenshot("boot_source_page")
+        wizard.take_screenshot("boot_source_page")
 
         used_existing_volume = False
-        if self.vm_ui.has_existing_boot_volume_centos_stream():
+        if wizard.has_existing_boot_volume_centos_stream():
             logger.info("centos-stream volume already present on cluster, selecting it")
-            self.vm_ui.select_boot_volume_centos_stream_latest()
-            self.base_ui.take_screenshot("boot_volume_selected")
+            wizard.select_boot_volume_centos_stream_latest()
+            wizard.take_screenshot("boot_volume_selected")
             used_existing_volume = True
         else:
             logger.info(
                 "No centos-stream volume found, adding volume via Add volume dialog"
             )
-            dest_volume_name = self.vm_ui.add_boot_volume_via_dialog(vm_name)
-            self.base_ui.take_screenshot("add_volume_dialog_saved")
+            dest_volume_name = wizard.add_boot_volume_via_dialog(vm_name)
+            wizard.take_screenshot("add_volume_dialog_saved")
 
             logger.info("Waiting for boot volume clone to finish ")
-            self.vm_ui.wait_for_clone_in_progress_to_finish(timeout=1200)
-            self.base_ui.take_screenshot("clone_finished")
+            wizard.wait_for_clone_in_progress_to_finish(timeout=1200)
+            wizard.take_screenshot("clone_finished")
 
             logger.info(
                 f"Selecting the cloned destination volume row: '{dest_volume_name}'"
             )
-            self.vm_ui.select_boot_volume_by_name(dest_volume_name)
-            self.base_ui.take_screenshot("boot_volume_selected")
+            wizard.select_boot_volume_by_name(dest_volume_name)
+            wizard.take_screenshot("boot_volume_selected")
 
-        self.vm_ui.click_next_button()
-        self.base_ui.take_screenshot("boot_source_next_clicked")
+        wizard.click_next_button()
+        wizard.take_screenshot("boot_source_next_clicked")
 
         logger.info("\nStep 6: Compute resources — select small: 1 CPUs, 2 GiB Memory")
         logger.info("-" * 80)
-        self.base_ui.take_screenshot("compute_resources_page")
-        self.vm_ui.select_compute_size_small()
-        self.base_ui.take_screenshot("compute_size_selected")
-        self.vm_ui.click_next_button()
-        self.base_ui.take_screenshot("compute_resources_next_clicked")
+        wizard.take_screenshot("compute_resources_page")
+        wizard.select_compute_size_small()
+        wizard.take_screenshot("compute_size_selected")
+        wizard.click_next_button()
+        wizard.take_screenshot("compute_resources_next_clicked")
 
         logger.info(
             "\nStep 7: Customization — update rootdisk StorageClass if using existing volume, click Next"
         )
         logger.info("-" * 80)
-        self.base_ui.take_screenshot("customization_page")
+        wizard.take_screenshot("customization_page")
         if used_existing_volume:
             logger.info(
                 "Updating rootdisk StorageClass to '-vm' under Customization > Storage"
             )
-            self.vm_ui.edit_rootdisk_storageclass_to_vm()
-            self.base_ui.take_screenshot("rootdisk_storageclass_updated")
-        self.vm_ui.click_next_button()
-        self.base_ui.take_screenshot("customization_next_clicked")
+            wizard.edit_rootdisk_storageclass_to_vm()
+            wizard.take_screenshot("rootdisk_storageclass_updated")
+        wizard.click_next_button()
+        wizard.take_screenshot("customization_next_clicked")
 
         logger.info("\nStep 8: Review and create — click Create VirtualMachine")
         logger.info("-" * 80)
-        self.base_ui.take_screenshot("review_and_create_page")
-        self.vm_ui.click_create_virtualmachine_submit()
-        self.base_ui.take_screenshot("vm_creation_initiated")
-        self.vm_ui.dismiss_welcome_modal_if_present(wait_for_modal=True, timeout=20)
-        self.base_ui.take_screenshot("post_creation_welcome_modal_closed")
+        wizard.take_screenshot("review_and_create_page")
+        vm_details = wizard.click_create_virtualmachine_submit()
+        vm_details.take_screenshot("vm_creation_initiated")
+        vm_details.dismiss_welcome_modal_if_present(wait_for_modal=True, timeout=20)
+        vm_details.take_screenshot("post_creation_welcome_modal_closed")
 
         logger.info("\nStep 9: Wait for VM status: Provisioning -> Running")
         logger.info("-" * 80)
-        self.base_ui.page_has_loaded()
+        vm_details.page_has_loaded()
         logger.info("Waiting for Running status ...")
-        self.vm_ui.wait_for_vm_running()
-        self.base_ui.take_screenshot("vm_running")
+        vm_details.wait_for_vm_running()
+        vm_details.take_screenshot("vm_running")
         logger.info(f"VirtualMachine '{vm_name}' is now Running")
 
-        return vm_name, namespace
+        return vm_name, namespace, vm_details
 
     def _fetch_vm_credentials(self, vm_name, namespace):
         """
@@ -830,7 +825,7 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info("Starting VirtualMachine Creation Test")
         logger.info("=" * 80)
 
-        vm_name, namespace = self._create_vm_and_wait_for_running()
+        vm_name, namespace, vm_details = self._create_vm_and_wait_for_running()
         logger.info("VM Created: PASS")
         logger.info("VM Running: PASS")
 
@@ -890,7 +885,7 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         logger.info("\nStep 1: Create VM and wait for Running state")
         logger.info("-" * 80)
-        vm_name, namespace = self._create_vm_and_wait_for_running()
+        vm_name, namespace, vm_details = self._create_vm_and_wait_for_running()
         logger.info(f"VM '{vm_name}' in namespace '{namespace}' is Running — PASS")
 
         logger.info("\nStep 2: Fetch VM credentials from VM YAML")
@@ -918,25 +913,25 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         logger.info("\nStep 4: Take snapshot of the vm")
         logger.info("-" * 80)
-        self.vm_ui.click_actions_menu()
-        self.base_ui.take_screenshot("snapshot_test_actions_menu_open")
+        vm_details.click_actions_menu()
+        vm_details.take_screenshot("snapshot_test_actions_menu_open")
 
-        self.vm_ui.click_actions_take_snapshot()
-        self.base_ui.take_screenshot("snapshot_test_take_snapshot_popup")
+        vm_details.click_actions_take_snapshot()
+        vm_details.take_screenshot("snapshot_test_take_snapshot_popup")
 
-        self.vm_ui.click_take_snapshot_save()
-        self.base_ui.take_screenshot("snapshot_test_snapshot_save_clicked")
+        vm_details.click_take_snapshot_save()
+        vm_details.take_screenshot("snapshot_test_snapshot_save_clicked")
         logger.info("Snapshot creation initiated successfully")
 
         logger.info(
             "\nStep 5: Navigate to Snapshots tab, wait for Succeeded, later modify existing data in vm"
         )
         logger.info("-" * 80)
-        self.vm_ui.click_vm_detail_snapshots_tab()
-        self.base_ui.take_screenshot("snapshot_test_snapshots_tab")
+        vm_details.click_vm_detail_snapshots_tab()
+        vm_details.take_screenshot("snapshot_test_snapshots_tab")
 
-        self.vm_ui.wait_for_snapshot_succeeded()
-        self.base_ui.take_screenshot("snapshot_test_snapshot_succeeded")
+        vm_details.wait_for_snapshot_succeeded()
+        vm_details.take_screenshot("snapshot_test_snapshot_succeeded")
         logger.info("Snapshot status reached: Succeeded ")
 
         logger.info("Waiting for VM guest agent to be ready before modifying data...")
@@ -963,29 +958,29 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         logger.info("\nStep 6: Power off VM via Actions > Control > Stop")
         logger.info("-" * 80)
-        self.vm_ui.click_vm_detail_overview_tab()
-        self.base_ui.take_screenshot("snapshot_test_overview_before_stop")
-        self.vm_ui.click_actions_menu()
-        self.base_ui.take_screenshot("snapshot_test_actions_stop_menu")
-        self.vm_ui.click_actions_control_then_stop()
-        self.base_ui.take_screenshot("snapshot_test_stop_clicked")
+        vm_details.click_vm_detail_overview_tab()
+        vm_details.take_screenshot("snapshot_test_overview_before_stop")
+        vm_details.click_actions_menu()
+        vm_details.take_screenshot("snapshot_test_actions_stop_menu")
+        vm_details.click_actions_control_then_stop()
+        vm_details.take_screenshot("snapshot_test_stop_clicked")
 
-        self.vm_ui.wait_for_vm_stopped()
-        self.base_ui.take_screenshot("snapshot_test_vm_stopped")
+        vm_details.wait_for_vm_stopped()
+        vm_details.take_screenshot("snapshot_test_vm_stopped")
         logger.info("VM status reached: Stopped")
 
         logger.info(
             "\nStep 7: Snapshots tab > kebab > Restore VirtualMachine from snapshot"
         )
         logger.info("-" * 80)
-        self.vm_ui.click_vm_detail_snapshots_tab()
-        self.base_ui.take_screenshot("snapshot_test_snapshots_tab_before_restore")
+        vm_details.click_vm_detail_snapshots_tab()
+        vm_details.take_screenshot("snapshot_test_snapshots_tab_before_restore")
 
-        self.vm_ui.click_snapshot_kebab_and_restore()
-        self.base_ui.take_screenshot("snapshot_test_restore_popup")
+        vm_details.click_snapshot_kebab_and_restore()
+        vm_details.take_screenshot("snapshot_test_restore_popup")
 
-        self.vm_ui.click_restore_snapshot_confirm()
-        self.base_ui.take_screenshot("snapshot_test_restore_confirmed")
+        vm_details.click_restore_snapshot_confirm()
+        vm_details.take_screenshot("snapshot_test_restore_confirmed")
         logger.info("Restore initiated from snapshot")
 
         self._wait_for_restore_complete(vm_name, namespace, timeout=600)
@@ -993,20 +988,20 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         logger.info("\nStep 8: Navigate to Overview; wait for Stopped, then Start")
         logger.info("-" * 80)
-        self.vm_ui.click_vm_detail_overview_tab()
-        self.base_ui.take_screenshot("snapshot_test_overview_after_restore")
+        vm_details.click_vm_detail_overview_tab()
+        vm_details.take_screenshot("snapshot_test_overview_after_restore")
 
-        self.vm_ui.wait_for_vm_stopped_long()
-        self.base_ui.take_screenshot("snapshot_test_vm_stopped_after_restore")
+        vm_details.wait_for_vm_stopped_long()
+        vm_details.take_screenshot("snapshot_test_vm_stopped_after_restore")
         logger.info("VM status after restore: Stopped — PASS")
 
         logger.info("Starting VM via Actions > Control > Start")
-        self.vm_ui.click_actions_menu()
-        self.vm_ui.click_actions_control_then_start()
-        self.base_ui.take_screenshot("snapshot_test_start_clicked")
+        vm_details.click_actions_menu()
+        vm_details.click_actions_control_then_start()
+        vm_details.take_screenshot("snapshot_test_start_clicked")
 
-        self.vm_ui.wait_for_vm_running()
-        self.base_ui.take_screenshot("snapshot_test_vm_running_after_restore")
+        vm_details.wait_for_vm_running()
+        vm_details.take_screenshot("snapshot_test_vm_running_after_restore")
         logger.info("VM status after restore and start: Running — PASS")
 
         logger.info("\nStep 9: Validate restore — verify file content matches original")
@@ -1061,7 +1056,7 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         logger.info("\nStep 1: Create VM and wait for Running state")
         logger.info("-" * 80)
-        vm_name, namespace = self._create_vm_and_wait_for_running()
+        vm_name, namespace, vm_details = self._create_vm_and_wait_for_running()
         logger.info(f"VM '{vm_name}' in namespace '{namespace}' is Running — PASS")
 
         logger.info("\nStep 2: Fetch VM credentials from VM YAML")
@@ -1091,35 +1086,35 @@ class TestVirtualMachineLifecycle(ManageTest):
             "\nStep 4: Actions > Clone — read clone name, tick checkbox, submit"
         )
         logger.info("-" * 80)
-        self.vm_ui.click_actions_menu()
-        self.base_ui.take_screenshot("clone_test_actions_menu_open")
+        vm_details.click_actions_menu()
+        vm_details.take_screenshot("clone_test_actions_menu_open")
 
-        self.vm_ui.click_actions_clone()
-        self.base_ui.take_screenshot("clone_test_clone_popup_open")
+        vm_details.click_actions_clone()
+        vm_details.take_screenshot("clone_test_clone_popup_open")
 
         # Read the pre-filled clone name before clicking anything
-        clone_vm_name = self.vm_ui.get_clone_vm_name()
+        clone_vm_name = vm_details.get_clone_vm_name()
         logger.info(f"Clone VM name will be: '{clone_vm_name}'")
 
         # Tick 'Start VirtualMachine once created' so the clone starts automatically
-        self.vm_ui.tick_start_vm_once_created()
-        self.base_ui.take_screenshot("clone_test_popup_ready")
+        vm_details.tick_start_vm_once_created()
+        vm_details.take_screenshot("clone_test_popup_ready")
 
-        self.vm_ui.click_clone_submit_button()
-        self.base_ui.take_screenshot("clone_test_clone_submitted")
+        clone_details = vm_details.click_clone_submit_button()
+        clone_details.take_screenshot("clone_test_clone_submitted")
         logger.info(f"Clone submitted — clone VM name: '{clone_vm_name}'")
 
         logger.info(
             "\nStep 5: Wait for clone detail page to load, verify cloned VM is Running"
         )
         logger.info("-" * 80)
-        self.base_ui.page_has_loaded()
-        self.base_ui.take_screenshot("clone_test_clone_vm_detail")
+        clone_details.page_has_loaded()
+        clone_details.take_screenshot("clone_test_clone_vm_detail")
 
         # Polls for the Running/Stopped status badge (up to 6 min)
         # If Running — proceed. If Stopped — start via Actions > Control > Start.
-        self.vm_ui.ensure_cloned_vm_running()
-        self.base_ui.take_screenshot("clone_test_clone_vm_running")
+        clone_details.ensure_cloned_vm_running()
+        clone_details.take_screenshot("clone_test_clone_vm_running")
         logger.info(f"Cloned VM '{clone_vm_name}' is now Running — PASS")
 
         logger.info(
