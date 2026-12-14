@@ -347,7 +347,7 @@ class IPIOCPDeployment(BaseOCPDeployment):
                     f"{self.installer} wait-for install-complete "
                     f"--dir {self.cluster_path} "
                     f"--log-level {log_cli_level}",
-                    timeout=5400,
+                    timeout=3600,
                 )
             else:
                 raise e
