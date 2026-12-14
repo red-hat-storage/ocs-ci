@@ -151,22 +151,23 @@ def get_cr_status_value(cr_data, component):
     return str(value) if value is not None else "UNKNOWN"
 
 
-def validate_consumer_heartbeat(cr_name, namespace, cli_message):
+def validate_consumer_heartbeat(cr_name, namespace, cli_message, hb_before_cli=None):
     """Validate Consumer heartbeat elapsed time.
 
     Parses the CLI message duration and compares it with the CR lastHeartbeat timestamp.
-    Re-reads CR before/after CLI and re-runs CLI if heartbeat changes to avoid race conditions.
+    If heartbeat was read before CLI and changed after, signals caller to retry.
 
     Args:
         cr_name (str): The StorageConsumer CR name
         namespace (str): The namespace of the CR
         cli_message (str): The message from CLI (e.g., "Last heartbeat from the client was 32s ago")
+        hb_before_cli (str): The heartbeat timestamp read BEFORE CLI call, if available
 
     Returns:
         bool: True if validation passes, raises AssertionError if not
 
     Raises:
-        AssertionError: If lastHeartbeat is missing, invalid, or duration mismatch exceeds tolerance
+        AssertionError: If lastHeartbeat is missing, invalid, changed, or duration mismatch exceeds tolerance
     """
     match = re.search(r"was\s+(\d+)\s*(s|m|h)\s+ago", cli_message)
     assert match, f"Cannot parse heartbeat duration from message: {cli_message}"
@@ -189,23 +190,21 @@ def validate_consumer_heartbeat(cr_name, namespace, cli_message):
     unit_seconds = 1 if cli_unit == "s" else (60 if cli_unit == "m" else 3600)
     tolerance = 10 + unit_seconds
 
-    last_hb_before_cli = ocp_consumer.get(resource_name=cr_name).get("status", {}).get("lastHeartbeat")
-    assert last_hb_before_cli, "Consumer CR missing status.lastHeartbeat"
+    last_hb_now = ocp_consumer.get(resource_name=cr_name).get("status", {}).get("lastHeartbeat")
+    assert last_hb_now, "Consumer CR missing status.lastHeartbeat"
 
-    last_hb_after_cli = ocp_consumer.get(resource_name=cr_name).get("status", {}).get("lastHeartbeat")
-
-    if last_hb_after_cli != last_hb_before_cli:
+    if hb_before_cli and last_hb_now != hb_before_cli:
         raise AssertionError(
-            f"Consumer heartbeat changed during validation snapshot. "
-            f"Heartbeat arrived before CLI read. Retry validation."
+            f"Consumer heartbeat changed during CLI call. "
+            f"Before: {hb_before_cli}, After: {last_hb_now}. Retry with fresh CLI snapshot."
         )
 
     try:
-        last_hb_time = datetime.fromisoformat(last_hb_before_cli.replace("Z", "+00:00"))
+        last_hb_time = datetime.fromisoformat(last_hb_now.replace("Z", "+00:00"))
         now = datetime.now(last_hb_time.tzinfo)
     except ValueError:
         raise AssertionError(
-            f"Invalid lastHeartbeat timestamp format: {last_hb_before_cli}"
+            f"Invalid lastHeartbeat timestamp format: {last_hb_now}"
         )
 
     expected_duration_sec = int((now - last_hb_time).total_seconds())
