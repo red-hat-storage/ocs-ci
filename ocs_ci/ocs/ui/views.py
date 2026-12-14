@@ -3945,8 +3945,24 @@ virtualmachine = {
         "//input[@id='vm-name']",
         By.XPATH,
     ),
+    "vm_location_edit_button": (
+        "//button[@data-test-id='vm-creation-location-edit-btn']",
+        By.XPATH,
+    ),
+    "vm_location_project_dropdown": (
+        "//button[@data-test='namespace-dropdown-menu-toggle']",
+        By.XPATH,
+    ),
+    "vm_location_project_search_input": (
+        "//input[@data-test='dropdown-text-filter']",
+        By.XPATH,
+    ),
+    "vm_location_project_option_tmpl": (
+        "//button[normalize-space()='{namespace}']",
+        By.XPATH,
+    ),
     "creation_wizard_next": (
-        "//button[normalize-space(.)='Next']",
+        "//button[normalize-space()='Next']",
         By.XPATH,
     ),
     "guest_os_other_linux": (

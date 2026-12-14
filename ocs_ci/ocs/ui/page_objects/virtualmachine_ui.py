@@ -128,6 +128,32 @@ class VirtualMachineUI(PageNavigator):
         self.do_send_keys(self.vm_loc["vm_name_input"], vm_name)
         logger.info(f"Entered VM name: {vm_name}")
 
+    def select_vm_creation_project(self, namespace):
+        """
+        On the Deployment details step of the VM creation wizard, click the
+        location edit button, open the Project dropdown, filter by namespace,
+        and select the project.
+
+        Args:
+            namespace (str): The namespace/project name to select.
+        """
+        self.scroll_into_view(self.vm_loc["vm_location_edit_button"])
+        self.do_click(self.vm_loc["vm_location_edit_button"])
+        logger.info("Clicked 'Edit VM creation location' button")
+
+        self.do_click(self.vm_loc["vm_location_project_dropdown"])
+        logger.info("Opened Project dropdown in location settings")
+
+        self.do_send_keys(self.vm_loc["vm_location_project_search_input"], namespace)
+        logger.info(f"Entered namespace '{namespace}' in project search filter")
+
+        self.do_click(
+            format_locator(
+                self.vm_loc["vm_location_project_option_tmpl"], namespace=namespace
+            )
+        )
+        logger.info(f"Selected project/namespace: '{namespace}'")
+
     def click_create_virtualmachine(self):
         """
         Click on 'Create VirtualMachine' button (top-right).
