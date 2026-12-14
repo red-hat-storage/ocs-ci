@@ -7748,7 +7748,7 @@ def get_art_fbc_digest(tag):
 
     Args:
         tag (str): Tag of the ART FBC image, for example
-            acm-2.16__v4.22__multiclusterhub-rhel9
+            ``acm-2.16__v4.22__multiclusterhub-rhel9``
 
     Returns:
         str: Image digest, for example sha256:92cae8a8a76996ce48329e18e2f7dd96fc140a5c704e852920884bc4c2f77160
@@ -7776,10 +7776,12 @@ def get_art_fbc_catsrc_image(component):
     """
     Get the ART FBC CatalogSource image of unreleased ACM or MCE.
     The acm_unreleased_image/mce_unreleased_image ENV_DATA can be set to:
-        * a full image reference (contains "/"), used as is
-        * a digest (sha256:...), used as <art-fbc image>@<digest>
-        * a tag of the art-fbc image (e.g. mce-5.1__v4.22__backplane-rhel9-operator),
-          resolved to a digest with 'oc image info'
+
+    * a full image reference (contains "/"), used as is
+    * a digest (sha256:...), used as ``<art-fbc image>@<digest>``
+    * a tag of the art-fbc image (e.g. ``mce-5.1__v4.22__backplane-rhel9-operator``),
+      resolved to a digest with 'oc image info'
+
     If not set, the tag is built from ACM/MCE and OCP versions and resolved the same way.
 
     Args:
