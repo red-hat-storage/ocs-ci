@@ -308,14 +308,13 @@ class TestGetHealthManagedCRs:
     @runs_on_provider
     @polarion_id("OCS-TBD")
     def test_get_health_displays_managed_crs(self):
-        """Validate CR table display, columns, and internal StorageCluster CRs.
+        """Validate CR table display, columns, and status accuracy.
 
         Checks that:
         - The ODF health command displays a CR table
         - The table contains correct columns in correct order
         - Column values align with their headers
-        - Required internal StorageCluster child CRs are displayed
-        - Displayed CRs exist in cluster and their status matches ODF CLI output
+        - Discovered CRs exist in cluster and their status matches ODF CLI output
         """
         logger.test_step("Get health output and verify CR table is displayed")
         output = self.odf_cli_runner.run_get_health()
