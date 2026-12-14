@@ -60,9 +60,11 @@ quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc@sha256:<digest>
 
 `create_mce_catsrc()` (`ocs_ci/utility/multicluster.py`):
 
-1. deletes the `acm-idms` IDMS (created by ocs-ci for earlier versions), if present
-2. applies `ocs_ci/templates/acm-deployment/acm_art_fbc_idms.yaml` (`acm-art-mirror`)
-3. waits for the MachineConfigPools to be updated
+1. applies `ocs_ci/templates/acm-deployment/acm_art_fbc_idms.yaml` (`acm-art-mirror`) and waits for the MachineConfigPools to be updated
+2. only then deletes the `acm-idms` IDMS (created by ocs-ci for earlier versions), if present, and waits for the MachineConfigPools again
+
+If applying `acm-art-mirror` fails, the error is raised, `acm-idms` is kept and the CatalogSource is not created.
+This applies to ACM and MCE installation and to MCE upgrade, which share `create_mce_catsrc()`.
 
 Other IDMS/ICSP on the cluster are not touched.
 

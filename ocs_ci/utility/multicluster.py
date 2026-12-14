@@ -329,25 +329,30 @@ def create_mce_catsrc():
     art_fbc_flow = is_acm_mce_art_fbc_flow()
     if art_fbc_flow:
         log.info("Creating ART FBC ImageDigestMirrorSet for ACM/MCE Deployment")
-        # ACM brew IDMS created by ocs-ci for earlier versions must not be present
+        # Failure to apply the ART IDMS is not ignored, the catalogsource is not created
+        # and the existing ACM brew IDMS is kept
+        exec_cmd(f"oc apply -f {constants.ACM_ART_FBC_IDMS_YAML}")
+        wait_for_machineconfigpool_status(node_type="all")
+        # ACM brew IDMS created by ocs-ci for earlier versions must not be present,
+        # delete it only after the ART IDMS was applied
         exec_cmd(
             f"oc delete {constants.IMAGEDIGESTMIRRORSET} "
             f"{constants.ACM_BREW_IDMS_NAME} --ignore-not-found"
         )
-        idms_yaml = constants.ACM_ART_FBC_IDMS_YAML
-    else:
-        idms_yaml = constants.ACM_BREW_IDMS_YAML
-    # if idms were not created during acm deployment, create it now
-    log.info("Creating ImageDigestMirrorSet for ACM Deployment if not present")
-    try:
-        # attempt to apply the IDMS from the template. `oc apply` is idempotent so
-        # if the resource already exists it will be updated/unchanged instead of erroring.
-        exec_cmd(f"oc apply -f {idms_yaml}")
         wait_for_machineconfigpool_status(node_type="all")
-        log.info("ACM ImageDigestMirrorSet applied (or already present)")
-    except Exception as ex:
-        # If application failed for any reason, log and continue to create catalogsource
-        log.warning(f"Failed to apply ACM ImageDigestMirrorSet: {ex}")
+        log.info("ART FBC ImageDigestMirrorSet applied")
+    else:
+        # if idms were not created during acm deployment, create it now
+        log.info("Creating ImageDigestMirrorSet for ACM Deployment if not present")
+        try:
+            # attempt to apply the IDMS from the template. `oc apply` is idempotent so
+            # if the resource already exists it will be updated/unchanged instead of erroring.
+            exec_cmd(f"oc apply -f {constants.ACM_BREW_IDMS_YAML}")
+            wait_for_machineconfigpool_status(node_type="all")
+            log.info("ACM Brew ImageDigestMirrorSet applied (or already present)")
+        except Exception as ex:
+            # If application failed for any reason, log and continue to create catalogsource
+            log.warning(f"Failed to apply ACM Brew ImageDigestMirrorSet: {ex}")
 
     log.info("Creating Konflux Catalogsource for MCE ")
     mce_konflux_catsrc_yaml_data = templating.load_yaml(
