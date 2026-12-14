@@ -24,6 +24,11 @@ class StorageClusterPage(
     Content of Storage cluster (navigation link) / Storage cluster page (default for Storage / Storage cluster)
     """
 
+    # UI toast texts for Automatic Capacity Scaling (StorageAutoScaler)
+    TOAST_AUTOSCALING_ENABLED = "Automatic capacity scaling is enabled"
+    TOAST_AUTOSCALING_DISABLED = "Automatic capacity scaling is disabled"
+    TOAST_AUTOSCALING_LIMIT_UPDATED = "Automatic capacity scaling limit updated"
+
     def __init__(self):
         BlockAndFile.__init__(self)
         ObjectStorage.__init__(self)

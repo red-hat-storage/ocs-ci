@@ -14,17 +14,13 @@ from ocs_ci.framework.pytest_customization.marks import (
     skipif_lso,
     skipif_bm,
     skipif_managed_service,
-    skipif_hci_provider_and_client,
+    skipif_hci_client,
     skipif_ocs_version,
 )
 from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
 from ocs_ci.helpers import storage_auto_scaler as sas
 
 logger = logging.getLogger(__name__)
-
-TOAST_ENABLED = "Automatic capacity scaling is enabled"
-TOAST_DISABLED = "Automatic capacity scaling is disabled"
-TOAST_LIMIT_UPDATED = "Automatic capacity scaling limit updated"
 
 EXPANSION_LIMIT = "3Ti"
 UPDATED_EXPANSION_LIMIT = "6Ti"
@@ -49,7 +45,7 @@ class TestToastAutoscaling:
     @skipif_lso
     @skipif_bm
     @skipif_managed_service
-    @skipif_hci_provider_and_client
+    @skipif_hci_client
     @skipif_ocs_version("<5.1")
     def test_autoscaling_toast(self, setup_ui_class, no_autoscaler):
         """
@@ -63,11 +59,12 @@ class TestToastAutoscaling:
         # --- Enable ---
         logger.test_step(f"Enable autoscaling with expansion limit {EXPANSION_LIMIT}")
 
+        toast_enabled = page.TOAST_AUTOSCALING_ENABLED
         title, _ = page.enable_capacity_scaling(
-            expansion_limit=EXPANSION_LIMIT, expected_toast=TOAST_ENABLED
+            expansion_limit=EXPANSION_LIMIT, expected_toast=toast_enabled
         )
         page.take_screenshot("autoscaling_enabled")
-        assert TOAST_ENABLED in title, f"Expected '{TOAST_ENABLED}' in toast '{title}'"
+        assert toast_enabled in title, f"Expected '{toast_enabled}' in toast '{title}'"
         assert (
             sas.get_all_storage_autoscaler_names()
         ), "No StorageAutoScaler CR found after enabling autoscaling"
@@ -79,13 +76,14 @@ class TestToastAutoscaling:
 
         # --- Update capacity limit ---
         logger.test_step(f"Update expansion limit to {UPDATED_EXPANSION_LIMIT}")
+        toast_limit_updated = page.TOAST_AUTOSCALING_LIMIT_UPDATED
         title, _ = page.set_capacity_scaling_limit(
-            UPDATED_EXPANSION_LIMIT, expected_toast=TOAST_LIMIT_UPDATED
+            UPDATED_EXPANSION_LIMIT, expected_toast=toast_limit_updated
         )
         page.take_screenshot("capacity_updated")
         assert (
-            TOAST_LIMIT_UPDATED in title
-        ), f"Expected '{TOAST_LIMIT_UPDATED}' in toast '{title}'"
+            toast_limit_updated in title
+        ), f"Expected '{toast_limit_updated}' in toast '{title}'"
         spec = sas.get_storage_autoscaler_spec()
         assert spec.get("storageCapacityLimit") == UPDATED_EXPANSION_LIMIT, (
             f"storageCapacityLimit after update: expected {UPDATED_EXPANSION_LIMIT}, "
@@ -94,11 +92,12 @@ class TestToastAutoscaling:
 
         # --- Disable ---
         logger.test_step("Disable autoscaling")
-        title, _ = page.disable_capacity_scaling(expected_toast=TOAST_DISABLED)
+        toast_disabled = page.TOAST_AUTOSCALING_DISABLED
+        title, _ = page.disable_capacity_scaling(expected_toast=toast_disabled)
         page.take_screenshot("autoscaling_disabled")
         assert (
-            TOAST_DISABLED in title
-        ), f"Expected '{TOAST_DISABLED}' in toast '{title}'"
+            toast_disabled in title
+        ), f"Expected '{toast_disabled}' in toast '{title}'"
         assert (
             not sas.get_all_storage_autoscaler_names()
         ), "StorageAutoScaler CR still present after disabling autoscaling"
