@@ -316,23 +316,26 @@ def strict_quota_buckets(mcg_obj):
     factory.cleanup()
 
 
-@pytest.fixture
-def strict_quota_cli(mcg_obj):
+@pytest.fixture(scope="session")
+def strict_quota_cli_supported(mcg_obj_session):
     """
-    Skip when the NooBaa CLI on the runner cannot ask for strict mode.
+    Whether the NooBaa CLI on the runner can ask for strict mode.
 
     The flag is carried by the operator but reaches the test through whichever
     CLI build the runner happens to have, which can be a release behind. Asking
     the CLI itself keeps the cases dormant on an old build and brings them back
     by themselves on a current one, rather than failing on every run.
+
+    Returns:
+        bool: True when the CLI advertises the flag
+
     """
-    usage = mcg_obj.exec_mcg_cmd(
+    usage = mcg_obj_session.exec_mcg_cmd(
         "obc create --help",
         namespace=config.ENV_DATA["cluster_namespace"],
         ignore_error=True,
     )
-    if STRICT_QUOTA_FLAG not in f"{usage.stdout}{usage.stderr}":
-        pytest.skip(f"The NooBaa CLI on this runner has no {STRICT_QUOTA_FLAG} flag")
+    return STRICT_QUOTA_FLAG in f"{usage.stdout}{usage.stderr}"
 
 
 @pytest.fixture
@@ -391,19 +394,13 @@ class TestMCGStrictQuota(MCGTest):
                 "obc_cli",
                 True,
                 id="obc-cli",
-                marks=[
-                    polarion_id("OCS-8479"),
-                    pytest.mark.usefixtures("strict_quota_cli"),
-                ],
+                marks=polarion_id("OCS-8479"),
             ),
             pytest.param(
                 "bucketclass_cli",
                 True,
                 id="bucketclass-cli",
-                marks=[
-                    polarion_id("OCS-8479"),
-                    pytest.mark.usefixtures("strict_quota_cli"),
-                ],
+                marks=polarion_id("OCS-8479"),
             ),
             pytest.param(
                 "obc_yaml",
@@ -444,12 +441,14 @@ class TestMCGStrictQuota(MCGTest):
         ],
     )
     def test_strict_quota_enablement_surfaces(
-        self, strict_quota_buckets, surface, expected_strict
+        self, strict_quota_buckets, strict_quota_cli_supported, surface, expected_strict
     ):
         """
         Enable strict quota through each supported surface and confirm the
         bucket ends up in the expected enforcement mode and counts correctly.
         """
+        if surface.endswith("_cli") and not strict_quota_cli_supported:
+            pytest.skip(f"The NooBaa CLI on this runner has no {STRICT_QUOTA_FLAG}")
         size = constants.MIN_BUCKET_QUOTA_SIZE
         strict = constants.QUOTA_MODE_STRICT
         asynchronous = constants.QUOTA_MODE_ASYNC
@@ -524,24 +523,10 @@ class TestMCGStrictQuota(MCGTest):
     @polarion_id("OCS-8481")
     @pytest.mark.parametrize(
         argnames="surface",
-        argvalues=[
-            pytest.param(
-                "obc_cli",
-                marks=pytest.mark.usefixtures("strict_quota_cli"),
-            ),
-            pytest.param(
-                "bucketclass_cli",
-                marks=pytest.mark.usefixtures("strict_quota_cli"),
-            ),
-            pytest.param(
-                "bucket_cli",
-                marks=pytest.mark.usefixtures("strict_quota_cli"),
-            ),
-            "obc_yaml",
-        ],
+        argvalues=["obc_cli", "bucketclass_cli", "bucket_cli", "obc_yaml"],
     )
     def test_strict_quota_rejected_without_a_limit(
-        self, mcg_obj, strict_quota_buckets, surface
+        self, mcg_obj, strict_quota_buckets, strict_quota_cli_supported, surface
     ):
         """
         Strict mode with nothing to enforce must be refused.
@@ -549,6 +534,9 @@ class TestMCGStrictQuota(MCGTest):
         The CLI validates this itself and says so. The YAML path is refused by
         the provisioner, which leaves the OBC unbound and reports nothing on it.
         """
+        if surface.endswith("_cli") and not strict_quota_cli_supported:
+            pytest.skip(f"The NooBaa CLI on this runner has no {STRICT_QUOTA_FLAG}")
+
         if surface != "obc_yaml":
             name = create_unique_resource_name("nolimit", surface.replace("_", "-"))
             # Registered before the attempt: if the refusal ever regresses, the
