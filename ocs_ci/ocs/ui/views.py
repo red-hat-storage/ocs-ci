@@ -3979,6 +3979,80 @@ bucket_tab = {
         "//button[@aria-label='Kebab toggle']",
         By.XPATH,
     ),
+    "object_lock_enable_toggle": (
+        "//label[@for='object-lock-switch']//span[contains(@class, 'c-switch__toggle')]",
+        By.XPATH,
+    ),
+    "object_lock_status_label": (
+        "#object-lock-switch-label",
+        By.CSS_SELECTOR,
+    ),
+    "object_lock_enable_confirm_button": (
+        "//div[@role='dialog']//button[contains(@class, 'm-primary')][normalize-space(.)='Enable']",
+        By.XPATH,
+    ),
+    "default_retention_toggle": (
+        "//label[@for='default-retention-switch']//span[contains(@class, 'c-switch__toggle')]",
+        By.XPATH,
+    ),
+    "default_retention_mode_tile": (
+        "//div[@role='dialog']//div[@role='option']"
+        "[.//div[contains(@class, 'c-tile__title') and normalize-space(.)='{}']]",
+        By.XPATH,
+    ),
+    "default_retention_period_input": (
+        "//div[@role='dialog']//input[@aria-label='Retention period']",
+        By.XPATH,
+    ),
+    "default_retention_unit_dropdown": (
+        "//div[@role='dialog']//button[@aria-label='Typeahead single select']",
+        By.XPATH,
+    ),
+    "default_retention_unit_option": (
+        "//ul[@role='listbox']//button[@role='option'][.//span[normalize-space(.)='{}']]",
+        By.XPATH,
+    ),
+    "default_retention_save_button": (
+        "//div[@role='dialog']//button[contains(@class, 'm-primary')][normalize-space(.)='Set']",
+        By.XPATH,
+    ),
+    "default_retention_edit_button": (
+        "//div[.//label[@for='default-retention-switch']]/following-sibling::div//button[normalize-space(.)='Edit']",
+        By.XPATH,
+    ),
+    "object_kebab_set_retention_option": (
+        "//button[@role='menuitem'][.//span[normalize-space(.)='Set Retention']]",
+        By.XPATH,
+    ),
+    "edit_retention_mode_tile": (
+        "//div[@role='dialog']//div[@role='option']"
+        "[.//div[contains(@class, 'c-tile__title') and normalize-space(.)='{}']]",
+        By.XPATH,
+    ),
+    "edit_retention_period_input": (
+        "//div[@role='dialog']//input[@aria-label='Retention period']",
+        By.XPATH,
+    ),
+    "edit_retention_save_button": (
+        "//div[@role='dialog']//button[contains(@class, 'm-primary')][normalize-space(.)='Set']",
+        By.XPATH,
+    ),
+    "set_retention_modal_title": (
+        "//div[@role='dialog']//h1[normalize-space(.)='Set retention']",
+        By.XPATH,
+    ),
+    "modal_close_button": (
+        "//div[contains(@class, 'c-modal-box__close')]//button[@aria-label='Close']",
+        By.XPATH,
+    ),
+    "object_kebab_legal_hold_option": (
+        "//button[@role='menuitem'][.//span[normalize-space(.)='Legal hold']]",
+        By.XPATH,
+    ),
+    "legal_hold_modal_submit_button": (
+        "//div[@role='dialog']//button[contains(@class, 'm-primary')]",
+        By.XPATH,
+    ),
     "object_action_preview": (
         "//button[normalize-space()='Preview']",
         By.XPATH,
