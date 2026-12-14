@@ -555,13 +555,7 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info("-" * 80)
         project_obj = create_project()
         namespace = project_obj.namespace
-
-        self.vm_ui.navigate_to_workloads_pods()
-        self.base_ui.take_screenshot("workloads_pods_page")
-
-        logger.info(f"Selecting namespace '{namespace}' from All Projects dropdown")
-        self.vm_ui.select_project_from_all_projects(namespace)
-        self.base_ui.take_screenshot("namespace_selected")
+        self._test_namespace = namespace
 
         logger.info("\nStep 2: Navigate to Virtualization > VirtualMachines")
         logger.info("-" * 80)
@@ -569,7 +563,7 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.base_ui.page_has_loaded()
         self.base_ui.take_screenshot("virtualmachines_page")
 
-        logger.info("\nStep 3: Click Create, enter VM name, click Next")
+        logger.info("\nStep 3: Click Create, enter VM name, select project, click Next")
         logger.info("-" * 80)
         vm_name = create_unique_resource_name("test", "vm")
         logger.info(f"Generated VM name: {vm_name}")
@@ -577,6 +571,8 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.base_ui.take_screenshot("creation_wizard_opened")
         self.vm_ui.enter_vm_name(vm_name)
         self.base_ui.take_screenshot("vm_name_entered")
+        self.vm_ui.select_vm_creation_project(namespace)
+        self.base_ui.take_screenshot("vm_project_selected")
         self.vm_ui.click_next_button()
         self.base_ui.take_screenshot("deployment_details_next_clicked")
 
@@ -665,7 +661,6 @@ class TestVirtualMachineLifecycle(ManageTest):
 
         # Store on the instance so teardown_vm can clean up even on test failure.
         self._test_vm_name = vm_name
-        self._test_namespace = namespace
 
         return vm_name, namespace
 
