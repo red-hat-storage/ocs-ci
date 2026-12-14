@@ -3831,6 +3831,14 @@ MCE_CATALOGSOURCE_YAML = os.path.join(
     TEMPLATE_DIR, "acm-deployment", "mce_catalogsource.yaml"
 )
 ACM_BREW_IDMS_YAML = os.path.join(TEMPLATE_DIR, "acm-deployment", "acm_brew_idms.yaml")
+ACM_BREW_IDMS_NAME = "acm-idms"
+ACM_ART_FBC_IDMS_YAML = os.path.join(
+    TEMPLATE_DIR, "acm-deployment", "acm_art_fbc_idms.yaml"
+)
+# Unreleased ACM/MCE catalog (ODF 5.1 and higher)
+ART_FBC_IMAGE = "quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc"
+ACM_ART_FBC_BUNDLE = "multiclusterhub-rhel9"
+MCE_ART_FBC_BUNDLE = "backplane-rhel9-operator"
 ACM_HUB_UNRELEASED_PULL_SECRET_TEMPLATE = "pull-secret.yaml.j2"
 ACM_ODF_MULTICLUSTER_ORCHESTRATOR_RESOURCE = "odf-multicluster-orchestrator"
 ACM_ODR_HUB_OPERATOR_RESOURCE = "odr-hub-operator"

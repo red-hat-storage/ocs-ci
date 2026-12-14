@@ -20,8 +20,11 @@ from ocs_ci.ocs.constants import MDR_ROLES, RDR_ROLES, ACM_RANK, MANAGED_CLUSTER
 from ocs_ci.utility import templating
 from ocs_ci.utility.utils import (
     run_cmd,
+    exec_cmd,
     wait_for_machineconfigpool_status,
     get_acm_mce_build_tag,
+    get_art_fbc_catsrc_image,
+    is_acm_mce_art_fbc_flow,
 )
 
 log = logging.getLogger(__name__)
@@ -323,32 +326,46 @@ def create_mce_catsrc():
     3. Wait for Catalogsource to be in READY state
 
     """
+    art_fbc_flow = is_acm_mce_art_fbc_flow()
+    if art_fbc_flow:
+        log.info("Creating ART FBC ImageDigestMirrorSet for ACM/MCE Deployment")
+        # ACM brew IDMS created by ocs-ci for earlier versions must not be present
+        exec_cmd(
+            f"oc delete {constants.IMAGEDIGESTMIRRORSET} "
+            f"{constants.ACM_BREW_IDMS_NAME} --ignore-not-found"
+        )
+        idms_yaml = constants.ACM_ART_FBC_IDMS_YAML
+    else:
+        idms_yaml = constants.ACM_BREW_IDMS_YAML
     # if idms were not created during acm deployment, create it now
     log.info("Creating ImageDigestMirrorSet for ACM Deployment if not present")
     try:
         # attempt to apply the IDMS from the template. `oc apply` is idempotent so
         # if the resource already exists it will be updated/unchanged instead of erroring.
-        run_cmd(f"oc apply -f {constants.ACM_BREW_IDMS_YAML}")
+        exec_cmd(f"oc apply -f {idms_yaml}")
         wait_for_machineconfigpool_status(node_type="all")
-        log.info("ACM Brew ImageDigestMirrorSet applied (or already present)")
+        log.info("ACM ImageDigestMirrorSet applied (or already present)")
     except Exception as ex:
         # If application failed for any reason, log and continue to create catalogsource
-        log.warning(f"Failed to apply ACM Brew ImageDigestMirrorSet: {ex}")
+        log.warning(f"Failed to apply ACM ImageDigestMirrorSet: {ex}")
 
     log.info("Creating Konflux Catalogsource for MCE ")
     mce_konflux_catsrc_yaml_data = templating.load_yaml(
         constants.MCE_CATALOGSOURCE_YAML
     )
-    if not config.ENV_DATA.get("mce_unreleased_image"):
-        mce_image_tag = get_acm_mce_build_tag(
-            constants.MCE_CATSRC_IMAGE, config.ENV_DATA.get("mce_version")
-        )
+    if art_fbc_flow:
+        mce_konflux_catsrc_yaml_data["spec"]["image"] = get_art_fbc_catsrc_image("mce")
     else:
-        mce_image_tag = config.ENV_DATA.get("mce_unreleased_image")
+        if not config.ENV_DATA.get("mce_unreleased_image"):
+            mce_image_tag = get_acm_mce_build_tag(
+                constants.MCE_CATSRC_IMAGE, config.ENV_DATA.get("mce_version")
+            )
+        else:
+            mce_image_tag = config.ENV_DATA.get("mce_unreleased_image")
 
-    mce_konflux_catsrc_yaml_data["spec"][
-        "image"
-    ] = f"{constants.MCE_CATSRC_IMAGE}:{mce_image_tag}"
+        mce_konflux_catsrc_yaml_data["spec"][
+            "image"
+        ] = f"{constants.MCE_CATSRC_IMAGE}:{mce_image_tag}"
 
     mce_konflux_catsrc_yaml_data_manifest = tempfile.NamedTemporaryFile(
         mode="w+", prefix="mce_konflux_catsrc_yaml_data_manifest", delete=False

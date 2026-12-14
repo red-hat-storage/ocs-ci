@@ -7726,6 +7726,93 @@ def get_acm_mce_build_tag(quay_path, version):
     return downstream_tag[0]
 
 
+def is_acm_mce_art_fbc_flow():
+    """
+    Check if unreleased ACM/MCE should be installed from the ART FBC catalog
+    (quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc), which is used
+    starting with OCP 5.1.
+
+    Returns:
+        bool: True if OCP version is 5.1 or higher, False otherwise
+
+    """
+    return (
+        version_module.get_semantic_ocp_version_from_config()
+        >= version_module.VERSION_5_1
+    )
+
+
+def get_art_fbc_digest(tag):
+    """
+    Get the image digest of the ART FBC image with the given tag
+
+    Args:
+        tag (str): Tag of the ART FBC image, for example
+            acm-2.16__v4.22__multiclusterhub-rhel9
+
+    Returns:
+        str: Image digest, for example sha256:92cae8a8a76996ce48329e18e2f7dd96fc140a5c704e852920884bc4c2f77160
+
+    Raises:
+        CommandFailed: If the digest is not found in the 'oc image info' output
+
+    """
+    cmd = (
+        f"oc image info --filter-by-os linux/amd64 "
+        f"{constants.ART_FBC_IMAGE}:{tag} -o json"
+    )
+    pull_secret = os.path.join(constants.DATA_DIR, "pull-secret")
+    if os.path.exists(pull_secret):
+        cmd += f" --registry-config {pull_secret}"
+    digest = json.loads(exec_cmd(cmd).stdout.decode()).get("digest")
+    if not digest:
+        raise CommandFailed(
+            f"Digest not found for image {constants.ART_FBC_IMAGE}:{tag}"
+        )
+    return digest
+
+
+def get_art_fbc_catsrc_image(component):
+    """
+    Get the ART FBC CatalogSource image of unreleased ACM or MCE.
+    The acm_unreleased_image/mce_unreleased_image ENV_DATA can be set to:
+        * a full image reference (contains "/"), used as is
+        * a digest (sha256:...), used as <art-fbc image>@<digest>
+        * a tag of the art-fbc image (e.g. mce-5.1__v4.22__backplane-rhel9-operator),
+          resolved to a digest with 'oc image info'
+    If not set, the tag is built from ACM/MCE and OCP versions and resolved the same way.
+
+    Args:
+        component (str): "acm" or "mce"
+
+    Returns:
+        str: CatalogSource image
+
+    """
+    if component == "acm":
+        version = config.ENV_DATA["acm_version"]
+        bundle = constants.ACM_ART_FBC_BUNDLE
+        override = config.ENV_DATA.get("acm_unreleased_image")
+    elif component == "mce":
+        version = config.ENV_DATA["mce_version"]
+        bundle = constants.MCE_ART_FBC_BUNDLE
+        override = config.ENV_DATA.get("mce_unreleased_image")
+    else:
+        raise ValueError(f"Unsupported component '{component}', use 'acm' or 'mce'")
+    if override and "/" in override:
+        return override
+    if override and override.startswith("sha256:"):
+        digest = override
+    else:
+        if override:
+            tag = override
+        else:
+            ocp_version = version_module.get_semantic_ocp_version_from_config()
+            tag = f"{component}-{version}__v{ocp_version}__{bundle}"
+        digest = get_art_fbc_digest(tag)
+    return f"{constants.ART_FBC_IMAGE}@{digest}"
+
+
 def parse_k8s_timestamp(ts: str) -> datetime:
     """
     Parse RFC3339 timestamp like '2024-10-30T12:34:56Z' to a datetime.
