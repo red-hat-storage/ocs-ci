@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import statistics
 import tempfile
 import threading
@@ -8382,3 +8383,180 @@ def remove_cephfs_client_blocklist(client_addr):
             )
         else:
             raise
+
+
+# CephFS MDS pinning through VolumeAttributesClass (RHSTOR-9488)
+LIBCEPHFS_XATTR_SCRIPT = """
+import sys
+import cephfs
+
+fs = cephfs.LibCephFS(conffile="/etc/ceph/ceph.conf")
+fs.mount()
+try:
+    print("XATTR=%s" % fs.getxattr(sys.argv[1], sys.argv[2]).decode())
+finally:
+    fs.shutdown()
+"""
+
+
+def get_xattr(dm_pod, path, name):
+    """Returns an integer CephFS virtual xattr of a CephFS-relative path."""
+    encoded = base64.b64encode(LIBCEPHFS_XATTR_SCRIPT.encode()).decode()
+    command = f"echo {encoded} | base64 -d | python3 - {shlex.quote(path)} {shlex.quote(name)}"
+    output = dm_pod.exec_sh_cmd_on_pod(command=command)
+    return int(output.strip().split("XATTR=")[-1])
+
+
+def create_direct_mount_pod():
+    """Creates a privileged pod that inherits the Ceph tools client configuration."""
+    tools_spec = pod.get_ceph_tools_pod().get()["spec"]
+    tools_container = tools_spec["containers"][0]
+    container = {
+        "name": "direct-mount",
+        "image": tools_container["image"],
+        "command": tools_container["command"],
+        "args": tools_container.get("args", []),
+        "env": tools_container.get("env", []),
+        "volumeMounts": tools_container.get("volumeMounts", []),
+        "securityContext": {"privileged": True},
+        "tty": True,
+    }
+    pod_dict = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": f"cephfs-vac-dm-{uuid4().hex[:8]}",
+            "namespace": config.ENV_DATA["cluster_namespace"],
+            "labels": {"app": "cephfs-vac-mds-pin"},
+        },
+        "spec": {
+            "containers": [container],
+            "volumes": tools_spec.get("volumes", []),
+            "hostNetwork": True,
+            "dnsPolicy": "ClusterFirstWithHostNet",
+            "restartPolicy": "Never",
+        },
+    }
+    if tools_spec.get("serviceAccountName"):
+        pod_dict["spec"]["serviceAccountName"] = tools_spec["serviceAccountName"]
+    pod_obj = pod.Pod(**pod_dict)
+    pod_obj.create()
+    return pod_obj
+
+
+def wait_for_ceph_conf(dm_pod, timeout=120):
+    """Waits until the ceph client configuration is present in the pod."""
+
+    def conf_exists():
+        return "ceph.conf" in dm_pod.exec_sh_cmd_on_pod(command="ls /etc/ceph")
+
+    TimeoutSampler(timeout, 5, conf_exists).wait_for_func_value(True)
+
+
+def get_subvolume_paths(pvc_obj, toolbox):
+    """Returns (base_path, data_path) of the PVC's subvolume.
+
+    ceph.dir.pin is set on base_path (csi-vol-<uuid>); data_path
+    (csi-vol-<uuid>/<uuid>) is the directory the pod mounts.
+    """
+    attrs = pvc_obj.backed_pv_obj.get()["spec"]["csi"]["volumeAttributes"]
+    data_path = attrs.get("subvolumePath")
+    if not data_path:
+        fs_name = attrs.get("fsName") or get_cephfs_name()
+        group = get_cephfs_subvolumegroup()
+        cmd = (
+            f"ceph fs subvolume getpath {fs_name} "
+            f"{pvc_obj.get_cephfs_subvolume_name} {group}"
+        )
+        data_path = toolbox.exec_ceph_cmd(
+            ceph_cmd=cmd, format=None, out_yaml_format=False
+        ).strip()
+    return os.path.dirname(data_path), data_path
+
+
+def get_subvolume_base_path(pvc_obj, toolbox):
+    """Returns the subvolume base path, which is where ceph.dir.pin is set."""
+    return get_subvolume_paths(pvc_obj, toolbox)[0]
+
+
+def get_subvolume_names(toolbox):
+    """Returns the names of all subvolumes in the CSI subvolume group."""
+    cmd = (
+        f"ceph fs subvolume ls {get_cephfs_name()} "
+        f"--group_name {get_cephfs_subvolumegroup()}"
+    )
+    return {sv["name"] for sv in toolbox.exec_ceph_cmd(ceph_cmd=cmd)}
+
+
+def build_vac_manifest(name, parameters, driver=constants.CEPHFS_PROVISIONER):
+    """Builds a VolumeAttributesClass manifest."""
+    return {
+        "apiVersion": constants.VAC_API_VERSION,
+        "kind": constants.VAC_KIND,
+        "metadata": {"name": name},
+        "driverName": driver,
+        "parameters": parameters,
+    }
+
+
+def apply_manifest(manifest):
+    """Applies a manifest with 'oc apply'."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as fh:
+        json.dump(manifest, fh)
+        tmp_path = fh.name
+    try:
+        exec_cmd(f"oc apply -f {tmp_path}")
+    finally:
+        os.unlink(tmp_path)
+
+
+def patch_pvc_vac(pvc_obj, vac_name):
+    """Points the PVC at a VAC (the PVC spec edit)."""
+    logger.info(f"Patch PVC {pvc_obj.name} with VAC {vac_name}")
+    pvc_obj.ocp.patch(
+        resource_name=pvc_obj.name,
+        params=json.dumps({"spec": {"volumeAttributesClassName": vac_name}}),
+        format_type="merge",
+    )
+
+
+def get_pvc_status(pvc_obj):
+    """Returns the PVC status dictionary."""
+    return pvc_obj.get().get("status", {})
+
+
+def wait_for_vac_applied(pvc_obj, vac_name, timeout=300):
+    """Waits until the VAC is the current one and no modification is pending."""
+
+    def applied():
+        status = get_pvc_status(pvc_obj)
+        return status.get(
+            "currentVolumeAttributesClassName"
+        ) == vac_name and not status.get("modifyVolumeStatus")
+
+    TimeoutSampler(timeout, 5, applied).wait_for_func_value(True)
+
+
+def wait_for_modify_status(pvc_obj, status, target_vac, timeout=300):
+    """Waits for status.modifyVolumeStatus to show status for target_vac."""
+
+    def reached():
+        modify = get_pvc_status(pvc_obj).get("modifyVolumeStatus", {})
+        return (
+            modify.get("status") == status
+            and modify.get("targetVolumeAttributesClassName") == target_vac
+        )
+
+    TimeoutSampler(timeout, 5, reached).wait_for_func_value(True)
+
+
+def wait_for_pvc_event(pvc_obj, reason, timeout=300):
+    """Waits for an event with the given reason on the PVC."""
+
+    def has_event():
+        events = OCP(kind=constants.EVENT, namespace=pvc_obj.namespace).get(
+            field_selector=f"involvedObject.name={pvc_obj.name}"
+        )
+        return any(e.get("reason") == reason for e in events.get("items", []))
+
+    TimeoutSampler(timeout, 5, has_event).wait_for_func_value(True)
