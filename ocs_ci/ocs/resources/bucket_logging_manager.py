@@ -554,7 +554,10 @@ class BucketLoggingManager:
 
         Args:
             logs (list): A list of dicts, deserialized from the JSON logs
-            expected_ops (list): A list of tuples representing operations.
+            expected_ops (list): A list of tuples representing operations,
+                                with BARE object keys (no "/<bucket>/" prefix);
+                                only the log side is normalized, so a legacy
+                                full-URI key here will never match.
                                 I.E [('PUT', 'object1'), ('GET', 'object2')]
             check_intent (bool): Whether to check for intent logs
 
@@ -582,7 +585,16 @@ class BucketLoggingManager:
             )
             logs_set.add(f"{log['op']}-{normalized_key}-{log['http_status']}")
 
-        return expected_ops_set.issubset(logs_set)
+        missing_ops = expected_ops_set - logs_set
+        if missing_ops:
+            # Makes a key-format mismatch distinguishable from logs that are
+            # genuinely missing (otherwise it surfaces as an opaque timeout)
+            logger.info(
+                f"{len(missing_ops)} expected log ops not found. "
+                f"Missing (up to 10): {sorted(missing_ops)[:10]}. "
+                f"Sample of received logs (up to 10): {sorted(logs_set)[:10]}"
+            )
+        return not missing_ops
 
     def _parse_log_file_str(self, log_file_str):
         """
