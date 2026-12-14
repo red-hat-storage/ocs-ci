@@ -313,14 +313,27 @@ class TestGetHealthManagedCRs:
         """
         logger.test_step("Get health output and verify CR table is displayed")
 
+        sc_namespace = self.storage_cluster.namespace
+
         ocp_consumer = OCP(
             api_version="ocs.openshift.io/v1alpha1",
             kind="StorageConsumer",
             namespace=sc_namespace,
         )
-        hb_before_cli = None
+        hb_before_cli_dict = {}
         try:
-            hb_before_cli = ocp_consumer.get(resource_name="internal").get("status", {}).get("lastHeartbeat")
+            all_consumers = ocp_consumer.get(all_namespaces=False)
+            if isinstance(all_consumers, dict) and "items" in all_consumers:
+                for consumer in all_consumers["items"]:
+                    name = consumer.get("metadata", {}).get("name")
+                    hb = consumer.get("status", {}).get("lastHeartbeat")
+                    if name and hb:
+                        hb_before_cli_dict[name] = hb
+            else:
+                name = all_consumers.get("metadata", {}).get("name") if all_consumers else None
+                hb = all_consumers.get("status", {}).get("lastHeartbeat") if all_consumers else None
+                if name and hb:
+                    hb_before_cli_dict[name] = hb
         except Exception:
             pass
 
@@ -370,7 +383,6 @@ class TestGetHealthManagedCRs:
         assert comp_idx < name_idx < obs_idx < status_idx
 
         logger.test_step("Extract and validate CR table")
-        sc_namespace = self.storage_cluster.namespace
 
         cr_lines = extract_cr_lines(combined_output)
         logger.assertion(f"Found {len(cr_lines)} CRs in health output")
@@ -438,8 +450,9 @@ class TestGetHealthManagedCRs:
                 status_match
             ), f"Status mismatch for {kind} {cr_name}: Cluster={cluster_status}, ODF-CLI={cli_observed}"
 
+            hb_for_this_consumer = hb_before_cli_dict.get(cr_name) if component == "Consumer" else None
             expected_message, validator = get_cr_message_value(
-                cr_data, component, cli_message, cr_name=cr_name, namespace=sc_namespace, hb_before_cli=hb_before_cli
+                cr_data, component, cli_message, cr_name=cr_name, namespace=sc_namespace, hb_before_cli=hb_for_this_consumer
             )
             if expected_message is not None:
                 logger.info("  VALIDATION: Message")
