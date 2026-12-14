@@ -150,6 +150,17 @@ class TestFailoverAndRelocateStatefulApp:
         # Step 2: CephFS — verify ReplicationDestination on secondary cluster
         if pvc_interface == constants.CEPHFILESYSTEM:
             config.switch_to_cluster_by_name(secondary_cluster_name)
+            if dr_helpers.is_cg_cephfs_enabled():
+                dr_helpers.wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=appset_wl.workload_namespace,
+                    should_exist=True,
+                )
+                dr_helpers.wait_for_resource_count(
+                    kind=constants.VOLUMESNAPSHOT,
+                    namespace=appset_wl.workload_namespace,
+                    expected_count=appset_wl.workload_pvc_count,
+                )
             dr_helpers.wait_for_replication_destinations_creation(
                 appset_wl.workload_pvc_count, appset_wl.workload_namespace
             )
@@ -220,16 +231,33 @@ class TestFailoverAndRelocateStatefulApp:
 
         # Step 9: Post-failover storage checks
         if pvc_interface == constants.CEPHFILESYSTEM:
-            # Old secondary (now active) — verify ReplicationDestinations deleted
             config.switch_to_cluster_by_name(secondary_cluster_name)
-            dr_helpers.wait_for_replication_destinations_deletion(
-                appset_wl.workload_namespace
-            )
-            # New secondary (old primary) — verify ReplicationDestinations created
-            config.switch_to_cluster_by_name(primary_cluster_name)
-            dr_helpers.wait_for_replication_destinations_creation(
-                appset_wl.workload_pvc_count, appset_wl.workload_namespace
-            )
+            cg_enabled = dr_helpers.is_cg_cephfs_enabled()
+            if cg_enabled:
+                # Old secondary (now active) — verify ReplicationDestinations deleted
+                dr_helpers.wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=appset_wl.workload_namespace,
+                    should_exist=False,
+                )
+                dr_helpers.wait_for_replication_destinations_deletion(
+                    appset_wl.workload_namespace
+                )
+                # New secondary (old primary) — verify ReplicationDestinations created
+                config.switch_to_cluster_by_name(primary_cluster_name)
+                dr_helpers.wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=appset_wl.workload_namespace,
+                    should_exist=True,
+                )
+                dr_helpers.wait_for_replication_destinations_creation(
+                    appset_wl.workload_pvc_count, appset_wl.workload_namespace
+                )
+                dr_helpers.wait_for_resource_count(
+                    kind=constants.VOLUMESNAPSHOT,
+                    namespace=appset_wl.workload_namespace,
+                    expected_count=appset_wl.workload_pvc_count,
+                )
 
         if pvc_interface == constants.CEPHBLOCKPOOL:
             dr_helpers.wait_for_mirroring_status_ok(
@@ -253,9 +281,13 @@ class TestFailoverAndRelocateStatefulApp:
 
         # Step 11: Verify lastGroupSyncTime BEFORE relocate
         before_relocate_last_group_sync_time = []
-        for drpc_obj in drpc_objs:
+        for drpc_obj, post_sync_time in zip(
+            drpc_objs, post_failover_last_group_sync_time
+        ):
             before_relocate_last_group_sync_time.append(
-                dr_helpers.verify_last_group_sync_time(drpc_obj, scheduling_interval)
+                dr_helpers.verify_last_group_sync_time(
+                    drpc_obj, scheduling_interval, post_sync_time
+                )
             )
         logger.info("Verified lastGroupSyncTime before relocate.")
 
@@ -287,11 +319,29 @@ class TestFailoverAndRelocateStatefulApp:
             dr_helpers.wait_for_replication_destinations_deletion(
                 appset_wl.workload_namespace
             )
+            cg_enabled = dr_helpers.is_cg_cephfs_enabled()
+            if cg_enabled:
+                dr_helpers.wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=appset_wl.workload_namespace,
+                    should_exist=False,
+                )
             # New secondary — verify ReplicationDestinations created
             config.switch_to_cluster_by_name(secondary_cluster_name)
             dr_helpers.wait_for_replication_destinations_creation(
                 appset_wl.workload_pvc_count, appset_wl.workload_namespace
             )
+            if cg_enabled:
+                dr_helpers.wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=appset_wl.workload_namespace,
+                    should_exist=True,
+                )
+                dr_helpers.wait_for_resource_count(
+                    kind=constants.VOLUMESNAPSHOT,
+                    namespace=appset_wl.workload_namespace,
+                    expected_count=appset_wl.workload_pvc_count,
+                )
 
         if pvc_interface == constants.CEPHBLOCKPOOL:
             dr_helpers.wait_for_mirroring_status_ok(
