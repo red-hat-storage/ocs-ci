@@ -45,6 +45,10 @@ MIB = 1024**2
 # bucket is filled with eight parts of this size to land exactly on the limit.
 SIZE_LIMIT_PART = 128 * MIB
 SIZE_LIMIT_PARTS = 8
+STRICT_QUOTA_FLAG = "--strict-quota"
+# How the NooBaa CLI, which validates this itself, words the refusal. The OBC
+# provisioner words the same rule differently, so this is not the YAML message.
+NO_LIMIT_ERROR = "Must provide max-size and/or max-objects"
 # An endpoint answers an admission check from a process local cache with a TTL
 # of about a second, so a refusal attempted sooner can be served a stale view
 # that lets the upload through. The TTL is configurable, hence the margin.
@@ -75,10 +79,88 @@ class StrictQuotaBuckets:
     own bucket and everything is removed again on teardown.
     """
 
-    def __init__(self):
+    def __init__(self, mcg_obj):
+        """
+        Args:
+            mcg_obj (MCG): The object the NooBaa CLI commands run through
+
+        """
+        self.mcg_obj = mcg_obj
         self.namespace = config.ENV_DATA["cluster_namespace"]
         self.obc_names = []
         self.bucketclass_names = []
+        self.bucket_names = []
+
+    @staticmethod
+    def _quota_flags(max_size, max_objects, strict):
+        """
+        Build the quota part of a NooBaa CLI create command.
+
+        Args:
+            max_size (str): Value for --max-size, or None to leave it out
+            max_objects (int): Value for --max-objects, or None to leave it out
+            strict (bool): Whether to ask for strict quota mode
+
+        Returns:
+            str: The flags, ready to be appended to the command
+
+        """
+        flags = ""
+        if max_size:
+            flags += f" --max-size={max_size}"
+        if max_objects:
+            flags += f" --max-objects={max_objects}"
+        if strict:
+            flags += f" {STRICT_QUOTA_FLAG}"
+        return flags
+
+    def obc_cli(self, max_size=None, max_objects=None, strict=False, wait=True):
+        """
+        Create an OBC with the NooBaa CLI.
+
+        Args:
+            max_size (str): Size limit such as "1Gi", or None for no size limit
+            max_objects (int): Object limit, or None for no object limit
+            strict (bool): Whether to ask for strict quota mode
+            wait (bool): Whether to wait for the OBC to reach Bound
+
+        Returns:
+            str: Name of the OBC
+
+        """
+        name = create_unique_resource_name("cli", "obc")
+        self.obc_names.append(name)
+        self.mcg_obj.exec_mcg_cmd(
+            f"obc create {name} --exact"
+            f"{self._quota_flags(max_size, max_objects, strict)}",
+            namespace=self.namespace,
+        )
+        if wait:
+            self.wait_for_bound(name)
+        return name
+
+    def bucketclass_cli(self, max_size=None, max_objects=None, strict=False):
+        """
+        Create a placement bucket class with the NooBaa CLI.
+
+        Args:
+            max_size (str): Size limit such as "1Gi", or None for no size limit
+            max_objects (int): Object limit, or None for no object limit
+            strict (bool): Whether to ask for strict quota mode
+
+        Returns:
+            str: Name of the bucket class
+
+        """
+        name = create_unique_resource_name("cli", "bc")
+        self.bucketclass_names.append(name)
+        self.mcg_obj.exec_mcg_cmd(
+            f"bucketclass create {constants.PLACEMENT_BUCKETCLASS} {name} "
+            f"--backingstores={constants.DEFAULT_NOOBAA_BACKINGSTORE}"
+            f"{self._quota_flags(max_size, max_objects, strict)}",
+            namespace=self.namespace,
+        )
+        return name
 
     def bucketclass_yaml(self, max_size=None, max_objects=None, mode=None):
         """
@@ -215,16 +297,42 @@ class StrictQuotaBuckets:
             self._delete(constants.OBC, obc_name)
         for bucketclass_name in self.bucketclass_names:
             self._delete(constants.BUCKETCLASS, bucketclass_name)
+        for bucket_name in self.bucket_names:
+            try:
+                self.mcg_obj.exec_mcg_cmd(
+                    f"bucket delete {bucket_name}", namespace=self.namespace
+                )
+            except CommandFailed as exception:
+                logger.warning(f"Could not delete bucket {bucket_name}: {exception}")
 
 
 @pytest.fixture
-def strict_quota_buckets():
+def strict_quota_buckets(mcg_obj):
     """
     Function scoped factory for strict quota buckets and bucket classes.
     """
-    factory = StrictQuotaBuckets()
+    factory = StrictQuotaBuckets(mcg_obj)
     yield factory
     factory.cleanup()
+
+
+@pytest.fixture
+def strict_quota_cli(mcg_obj):
+    """
+    Skip when the NooBaa CLI on the runner cannot ask for strict mode.
+
+    The flag is carried by the operator but reaches the test through whichever
+    CLI build the runner happens to have, which can be a release behind. Asking
+    the CLI itself keeps the cases dormant on an old build and brings them back
+    by themselves on a current one, rather than failing on every run.
+    """
+    usage = mcg_obj.exec_mcg_cmd(
+        "obc create --help",
+        namespace=config.ENV_DATA["cluster_namespace"],
+        ignore_error=True,
+    )
+    if STRICT_QUOTA_FLAG not in f"{usage.stdout}{usage.stderr}":
+        pytest.skip(f"The NooBaa CLI on this runner has no {STRICT_QUOTA_FLAG} flag")
 
 
 @pytest.fixture
@@ -280,6 +388,24 @@ class TestMCGStrictQuota(MCGTest):
         argnames=["surface", "expected_strict"],
         argvalues=[
             pytest.param(
+                "obc_cli",
+                True,
+                id="obc-cli",
+                marks=[
+                    polarion_id("OCS-8479"),
+                    pytest.mark.usefixtures("strict_quota_cli"),
+                ],
+            ),
+            pytest.param(
+                "bucketclass_cli",
+                True,
+                id="bucketclass-cli",
+                marks=[
+                    polarion_id("OCS-8479"),
+                    pytest.mark.usefixtures("strict_quota_cli"),
+                ],
+            ),
+            pytest.param(
                 "obc_yaml",
                 True,
                 id="obc-yaml",
@@ -328,7 +454,16 @@ class TestMCGStrictQuota(MCGTest):
         strict = constants.QUOTA_MODE_STRICT
         asynchronous = constants.QUOTA_MODE_ASYNC
 
-        if surface == "obc_yaml":
+        if surface == "obc_cli":
+            obc_name = strict_quota_buckets.obc_cli(
+                max_size=size, max_objects=100, strict=True
+            )
+        elif surface == "bucketclass_cli":
+            bucketclass = strict_quota_buckets.bucketclass_cli(
+                max_size=size, strict=True
+            )
+            obc_name = strict_quota_buckets.obc_yaml({"bucketclass": bucketclass})
+        elif surface == "obc_yaml":
             obc_name = strict_quota_buckets.obc_yaml(
                 {
                     constants.QUOTA_MODE_KEY: strict,
@@ -387,10 +522,62 @@ class TestMCGStrictQuota(MCGTest):
 
     @tier1
     @polarion_id("OCS-8481")
-    def test_strict_quota_rejected_without_a_limit(self, strict_quota_buckets):
+    @pytest.mark.parametrize(
+        argnames="surface",
+        argvalues=[
+            pytest.param(
+                "obc_cli",
+                marks=pytest.mark.usefixtures("strict_quota_cli"),
+            ),
+            pytest.param(
+                "bucketclass_cli",
+                marks=pytest.mark.usefixtures("strict_quota_cli"),
+            ),
+            pytest.param(
+                "bucket_cli",
+                marks=pytest.mark.usefixtures("strict_quota_cli"),
+            ),
+            "obc_yaml",
+        ],
+    )
+    def test_strict_quota_rejected_without_a_limit(
+        self, mcg_obj, strict_quota_buckets, surface
+    ):
         """
-        Strict mode with nothing to enforce must leave the OBC unbound.
+        Strict mode with nothing to enforce must be refused.
+
+        The CLI validates this itself and says so. The YAML path is refused by
+        the provisioner, which leaves the OBC unbound and reports nothing on it.
         """
+        if surface != "obc_yaml":
+            name = create_unique_resource_name("nolimit", surface.replace("_", "-"))
+            # Registered before the attempt: if the refusal ever regresses, the
+            # resource is created and teardown still has to remove it.
+            tracked = {
+                "obc_cli": strict_quota_buckets.obc_names,
+                "bucketclass_cli": strict_quota_buckets.bucketclass_names,
+                "bucket_cli": strict_quota_buckets.bucket_names,
+            }
+            tracked[surface].append(name)
+            commands = {
+                "obc_cli": f"obc create {name} --exact {STRICT_QUOTA_FLAG}",
+                "bucketclass_cli": (
+                    f"bucketclass create {constants.PLACEMENT_BUCKETCLASS} {name} "
+                    f"--backingstores={constants.DEFAULT_NOOBAA_BACKINGSTORE} "
+                    f"{STRICT_QUOTA_FLAG}"
+                ),
+                "bucket_cli": f"bucket create {name} {STRICT_QUOTA_FLAG}",
+            }
+            with pytest.raises(CommandFailed) as refusal:
+                mcg_obj.exec_mcg_cmd(
+                    commands[surface], namespace=config.ENV_DATA["cluster_namespace"]
+                )
+            assert NO_LIMIT_ERROR in str(refusal.value), (
+                f"Creating {surface} with strict mode and no limit failed, but not "
+                f"with the expected message. Got: {refusal.value}"
+            )
+            return
+
         obc_name = strict_quota_buckets.obc_yaml(
             {constants.QUOTA_MODE_KEY: constants.QUOTA_MODE_STRICT}, wait=False
         )
