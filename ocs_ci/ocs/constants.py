@@ -3020,6 +3020,23 @@ DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["5.0"] = (
     DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["4.23"]
 )
 
+# the list is based on Documentation for 5.0 without recipe package
+# (From 5.1 recipe will be installed via ramen op not from odf/ocs-client-op)
+# https://ibm-systems-storage.slack.com/archives/C06DWD30QTZ/p1797262799544539?thread_ts=1797256838.960189&cid=C06DWD30QTZ
+DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["5.1"] = [
+    "cephcsi-operator",
+    "mcg-operator",
+    "ocs-client-operator",
+    "ocs-operator",
+    "ocs-tls-profiles",
+    "odf-csi-addons-operator",
+    "odf-dependencies",
+    "odf-external-snapshotter-operator",
+    "odf-operator",
+    "odf-prometheus-operator",
+    "rook-ceph-operator",
+]
+
 # PSI-openstack constants
 NOVA_CLNT_VERSION = "2.0"
 CINDER_CLNT_VERSION = "3.0"
