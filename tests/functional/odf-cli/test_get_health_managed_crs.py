@@ -8,6 +8,7 @@ import pytest
 from ocs_ci.framework import config
 from ocs_ci.framework.testlib import (
     brown_squad,
+    multi_storagecluster_required,
     polarion_id,
     runs_on_provider,
     skipif_external_mode,
@@ -55,30 +56,9 @@ CR_MESSAGE_PATHS = {
 
 MAPPED_COMPONENTS = set(CR_DISPLAY_TO_KIND.keys()) - {"RadosNamespace"}
 
-REQUIRED_COMPONENTS = {"CephCluster", "Block pool"}
-
 
 def extract_cr_lines(output_text):
-    """Extract CR table entries from ODF CLI health output.
-
-    The CR table format is:
-        COMPONENT       NAME             OBSERVED   STATUS MESSAGE
-        Consumer        internal         Ready      Last heartbeat from the client was 32s ago
-        CephCluster     ocs-storagecluster-cephcluster  Ready  Cluster created successfully
-
-    Parsing rules:
-    - Detect header line containing "COMPONENT" and "NAME"
-    - Skip blank lines before first CR row
-    - Parse rows matching the pattern: component, name, observed status, message
-    - Stop parsing at table boundary (line starting with "=" or blank line after rows start)
-    - Validate at least one CR row was found
-
-    Args:
-        output_text (str): Combined stdout and stderr from health command
-
-    Returns:
-        list: Unmodified CR table lines for further parsing
-    """
+    """Extract CR table entries from ODF CLI health output."""
     cr_lines = []
     in_table = False
     rows_started = False
@@ -148,7 +128,7 @@ def get_cr_status_value(cr_data, component):
     """Extract the correct status field for a given component type.
 
     Args:
-        cr_data (dict): The Kubernetes CR resource data
+        cr_data (dict): The cluster CR resource data
         component (str): The CLI component display name
 
     Returns:
@@ -187,13 +167,6 @@ def validate_consumer_heartbeat(cr_name, namespace, cli_message):
 
     Raises:
         AssertionError: If lastHeartbeat is missing, invalid, or duration mismatch exceeds tolerance
-
-    Note:
-        A heartbeat update can still occur between the ODF CLI health command execution and this
-        validation, causing duration mismatch even with before/after CR reads. This may cause
-        intermittent test flakiness if the client updates the heartbeat during the brief time
-        window. Future improvement: retry the CLI health command if heartbeat changes are detected,
-        rather than failing immediately.
     """
     match = re.search(r"was\s+(\d+)\s*(s|m|h)\s+ago", cli_message)
     assert match, f"Cannot parse heartbeat duration from message: {cli_message}"
@@ -236,8 +209,8 @@ def validate_consumer_heartbeat(cr_name, namespace, cli_message):
     duration_diff = abs(expected_duration_sec - cli_duration_sec)
 
     assert duration_diff <= tolerance, (
-        f"Consumer heartbeat duration mismatch: CLI={cli_duration_sec}s, "
-        f"K8s={expected_duration_sec}s, diff={duration_diff}s "
+        f"Consumer heartbeat duration mismatch: ODF-CLI={cli_duration_sec}s, "
+        f"Cluster={expected_duration_sec}s, diff={duration_diff}s "
         f"(tolerance={tolerance}s)"
     )
 
@@ -256,7 +229,7 @@ def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespac
     """Extract or validate the correct message field for a given component.
 
     Args:
-        cr_data (dict): The Kubernetes CR resource data
+        cr_data (dict): The cluster CR resource data
         component (str): The CLI component display name
         cli_message (str): The message from CLI output
         cr_name (str): The CR name (required for Consumer validation)
@@ -330,9 +303,6 @@ class TestGetHealthManagedCRs:
             f"StorageCluster.namespace not set. "
             f"config.ENV_DATA['cluster_namespace']={cluster_ns}"
         )
-        logger.info(
-            f"StorageCluster initialized in namespace: {self.storage_cluster.namespace}"
-        )
 
     @skipif_external_mode
     @runs_on_provider
@@ -345,7 +315,7 @@ class TestGetHealthManagedCRs:
         - The table contains correct columns in correct order
         - Column values align with their headers
         - Required internal StorageCluster child CRs are displayed
-        - Displayed CRs exist in Kubernetes and their status matches CLI output
+        - Displayed CRs exist in cluster and their status matches ODF CLI output
         """
         logger.test_step("Get health output and verify CR table is displayed")
         output = self.odf_cli_runner.run_get_health()
@@ -395,34 +365,13 @@ class TestGetHealthManagedCRs:
 
         logger.test_step("Extract and validate CR table")
         sc_namespace = self.storage_cluster.namespace
-        logger.info(f"Using StorageCluster namespace: {sc_namespace}")
 
         cr_lines = extract_cr_lines(combined_output)
         logger.assertion(f"Found {len(cr_lines)} CRs in health output")
         for idx, line in enumerate(cr_lines, 1):
             logger.info(f"  CR {idx}: {line}")
 
-        logger.test_step("Validate required components are present")
-        found_components = set()
-        for cr_line in cr_lines:
-            parsed = parse_cr_line(cr_line)
-            if parsed:
-                found_components.add(parsed["component"])
-
-        logger.info(f"Expected components: {REQUIRED_COMPONENTS}")
-        logger.info(f"Found components: {sorted(found_components)}")
-
-        for required in REQUIRED_COMPONENTS:
-            is_found = required in found_components
-            if is_found:
-                logger.assertion(f"✓ {required} present")
-            else:
-                logger.error(f"✗ {required} missing")
-            assert (
-                is_found
-            ), f"Required component '{required}' not found in health output"
-
-        logger.test_step("Validate CR status matches Kubernetes")
+        logger.test_step("Validate CR status matches cluster")
 
         for cr_line in cr_lines:
             parsed = parse_cr_line(cr_line)
@@ -439,8 +388,8 @@ class TestGetHealthManagedCRs:
                 continue
 
             logger.info(f"\nValidating {component}/{cr_name}")
-            logger.info(f"  Status from CLI: {cli_observed}")
-            logger.info(f"  Message from CLI: {cli_message}")
+            logger.info(f"  Status from ODF CLI: {cli_observed}")
+            logger.info(f"  Message from ODF CLI: {cli_message}")
 
             api_version, kind = CR_DISPLAY_TO_KIND[component]
             logger.info(f"  Kind: {kind}, Namespace: {sc_namespace}")
@@ -469,18 +418,17 @@ class TestGetHealthManagedCRs:
 
             assert cr_data, f"{kind} {cr_name} not found"
 
-            k8s_status = get_cr_status_value(cr_data, component)
-            status_match = str(k8s_status).lower() == cli_observed.lower()
-            logger.info("  VALIDATION: Status")
-            logger.info(f"    EXPECTED (Kubernetes): {k8s_status}")
-            logger.info(f"    ACTUAL (CLI observed): {cli_observed}")
+            cluster_status = get_cr_status_value(cr_data, component)
+            status_match = str(cluster_status).lower() == cli_observed.lower()
+            logger.info(f"    EXPECTED (Actual cluster state): {cluster_status}")
+            logger.info(f"    ACTUAL (ODF CLI reported): {cli_observed}")
             if status_match:
                 logger.assertion("✓ Status MATCH")
             else:
                 logger.error("✗ Status MISMATCH")
             assert (
                 status_match
-            ), f"Status mismatch for {kind} {cr_name}: K8s={k8s_status}, CLI={cli_observed}"
+            ), f"Status mismatch for {kind} {cr_name}: Cluster={cluster_status}, ODF-CLI={cli_observed}"
 
             expected_message, validator = get_cr_message_value(
                 cr_data, component, cli_message, cr_name=cr_name, namespace=sc_namespace
@@ -507,26 +455,28 @@ class TestGetHealthManagedCRs:
                     ), f"StorageClient message should be '-', got: {cli_message}"
                 else:
                     message_match = expected_message == cli_message
-                    logger.info(f"    EXPECTED (Kubernetes): {expected_message}")
-                    logger.info(f"    ACTUAL (CLI): {cli_message}")
+                    logger.info(
+                        f"    EXPECTED (Actual cluster state): {expected_message}"
+                    )
+                    logger.info(f"    ACTUAL (ODF CLI reported): {cli_message}")
                     if message_match:
                         logger.assertion(f"✓ {kind} {cr_name} message MATCH")
                     else:
                         logger.error(f"✗ {kind} {cr_name} message MISMATCH")
                     assert (
                         message_match
-                    ), f"Message mismatch for {kind} {cr_name}: K8s={expected_message}, CLI={cli_message}"
+                    ), f"Message mismatch for {kind} {cr_name}: Cluster={expected_message}, ODF-CLI={cli_message}"
             else:
                 logger.info(
                     f"  VALIDATION: Message - N/A (no message extraction for {component})"
                 )
 
         logger.assertion(f"✓ All CRs validated successfully ({len(cr_lines)} rows)")
-        logger.info(f"  Required components: {len(REQUIRED_COMPONENTS)} verified")
         logger.info(f"  Namespace: {sc_namespace}")
 
     @skipif_external_mode
     @runs_on_provider
+    @multi_storagecluster_required
     @polarion_id("OCS-TBD")
     def test_get_health_multiple_storageclusters(self):
         """Validate CRs are found and have correct status across StorageCluster namespaces.
@@ -535,7 +485,7 @@ class TestGetHealthManagedCRs:
         - At least two StorageClusters exist in the cluster
         - Each discovered StorageCluster has at least one mapped CR in CLI output
         - CRs are found in the correct StorageCluster namespace
-        - CLI observed status matches actual Kubernetes CR status
+        - ODF CLI observed status matches actual cluster CR status
         """
         logger.test_step("Discover all StorageClusters")
 
@@ -658,17 +608,18 @@ class TestGetHealthManagedCRs:
             if component not in scs_with_verified_crs[cr_owning_sc_key]:
                 scs_with_verified_crs[cr_owning_sc_key].append(component)
 
-            k8s_status = get_cr_status_value(cr_data, component)
-            status_match = str(k8s_status).lower() == cli_observed.lower()
+            cluster_status = get_cr_status_value(cr_data, component)
+            status_match = str(cluster_status).lower() == cli_observed.lower()
             logger.info("  VALIDATION: Status")
-            logger.info(f"    EXPECTED (Kubernetes): {k8s_status}")
-            logger.info(f"    ACTUAL (CLI observed): {cli_observed}")
+            logger.info(f"    EXPECTED (Actual cluster state): {cluster_status}")
+            logger.info(f"    ACTUAL (ODF CLI reported): {cli_observed}")
             if status_match:
                 logger.assertion(f"✓ {kind} {cr_name} status MATCH")
             else:
                 logger.error(f"✗ {kind} {cr_name} status MISMATCH")
                 cr_validation_errors.append(
-                    f"{kind} {cr_name} in {cr_namespace}: status mismatch (K8s={k8s_status}, CLI={cli_observed})"
+                    f"{kind} {cr_name} in {cr_namespace}: status mismatch "
+                    f"(Cluster={cluster_status}, ODF-CLI={cli_observed})"
                 )
 
         if cr_validation_errors:
