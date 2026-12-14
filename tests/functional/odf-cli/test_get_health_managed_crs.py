@@ -845,17 +845,19 @@ class TestGetHealthManagedCRs:
 
         if has_details_header:
             for idx in range(details_idx + 1, len(lines)):
-                if ":" in lines[idx]:
+                line_content = lines[idx].strip()
+                if ":" in line_content:
                     break
-                if lines[idx].strip():
+                if line_content and not all(c in "=-_" for c in line_content):
                     has_details_content = True
                     break
 
         if has_items_header:
             for idx in range(items_idx + 1, len(lines)):
-                if ":" in lines[idx]:
+                line_content = lines[idx].strip()
+                if ":" in line_content:
                     break
-                if lines[idx].strip():
+                if line_content and not all(c in "=-_" for c in line_content):
                     has_items_content = True
                     break
 
