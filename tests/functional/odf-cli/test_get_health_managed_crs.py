@@ -843,11 +843,21 @@ class TestGetHealthManagedCRs:
         has_details_content = False
         has_items_content = False
 
-        if has_details_header and details_idx + 1 < len(lines):
-            has_details_content = bool(lines[details_idx + 1].strip())
+        if has_details_header:
+            for idx in range(details_idx + 1, len(lines)):
+                if ":" in lines[idx]:
+                    break
+                if lines[idx].strip():
+                    has_details_content = True
+                    break
 
-        if has_items_header and items_idx + 1 < len(lines):
-            has_items_content = bool(lines[items_idx + 1].strip())
+        if has_items_header:
+            for idx in range(items_idx + 1, len(lines)):
+                if ":" in lines[idx]:
+                    break
+                if lines[idx].strip():
+                    has_items_content = True
+                    break
 
         logger.info(
             f"Details header: {has_details_header}, Details content: {has_details_content}"
