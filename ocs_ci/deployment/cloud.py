@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 # deployment, so these are safe to retry.
 INSTALLER_CREATE_CLUSTER_RETRY_ERRORS = (
     "Gateway Timeout",
+    "Service Unavailable",
     "Too Many Requests",
 )
 INSTALLER_CREATE_CLUSTER_RETRY_TRIES = 5
@@ -353,11 +354,7 @@ class IPIOCPDeployment(BaseOCPDeployment):
                         "The cluster may not have deployed successfully."
                     )
                     raise
-            elif (
-                "Waiting up to" in str(e)
-                or "artifacts already exist" in str(e)
-                or "Service Unavailable" in str(e)
-            ):
+            elif "Waiting up to" in str(e) or "artifacts already exist" in str(e):
                 logger.info(
                     "Cluster install incomplete — waiting for bootstrap to finish"
                 )
