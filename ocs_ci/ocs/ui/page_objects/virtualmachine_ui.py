@@ -128,6 +128,32 @@ class VirtualMachineUI(PageNavigator):
         self.do_send_keys(self.vm_loc["vm_name_input"], vm_name)
         logger.info(f"Entered VM name: {vm_name}")
 
+    def select_vm_creation_project(self, namespace):
+        """
+        On the Deployment details step of the VM creation wizard, click the
+        location edit button, open the Project dropdown, filter by namespace,
+        and select the project.
+
+        Args:
+            namespace (str): The namespace/project name to select.
+        """
+        self.scroll_into_view(self.vm_loc["vm_location_edit_button"])
+        self.do_click(self.vm_loc["vm_location_edit_button"])
+        logger.info("Clicked 'Edit VM creation location' button")
+
+        self.do_click(self.vm_loc["vm_location_project_dropdown"])
+        logger.info("Opened Project dropdown in location settings")
+
+        self.do_send_keys(self.vm_loc["vm_location_project_search_input"], namespace)
+        logger.info(f"Entered namespace '{namespace}' in project search filter")
+
+        self.do_click(
+            format_locator(
+                self.vm_loc["vm_location_project_option_tmpl"], namespace=namespace
+            )
+        )
+        logger.info(f"Selected project/namespace: '{namespace}'")
+
     def click_create_virtualmachine(self):
         """
         Click on 'Create VirtualMachine' button (top-right).
@@ -200,22 +226,36 @@ class VirtualMachineUI(PageNavigator):
         self.do_click(self.vm_loc["compute_size_small_option"])
         logger.info("Selected compute size: small: 1 CPUs, 2 GiB Memory")
 
+    def is_boot_volume_present(self):
+        """
+        Check if a centos-stream boot volume row is present on the Boot source page.
+
+        Returns:
+            bool: True if a centos-stream volume row is present and displayed, False otherwise.
+        """
+        locator = self.vm_loc["boot_volume_centos_stream_options"]
+        elements = self.get_elements(locator)
+        present = bool(elements and any(el.is_displayed() for el in elements))
+        logger.info(
+            f"Boot volume 'centos-stream' presence check on Boot source page: {present}"
+        )
+        return present
+
     def select_boot_volume_centos_stream_latest(self):
         """
         On the Boot source page click on the centos-stream volume row with the
-        highest version number (e.g. centos-stream11 is preferred over centos-stream10).
+        highest version number (e.g. centos-stream1.x).
         """
         options_locator = self.vm_loc["boot_volume_centos_stream_options"]
         wait_for_element_to_be_visible(locator=options_locator, timeout=30)
         elements = self.get_elements(options_locator)
         if not elements:
             raise RuntimeError(
-                "No centos-stream* boot volume rows found on Boot source page"
+                "No centos-stream boot volume rows found on Boot source page"
             )
 
         def _version(el):
             text = el.text.strip()
-            # text is e.g. 'centos-stream10'; extract the trailing integer
             suffix = text.replace("centos-stream", "")
             return int(suffix) if suffix.isdigit() else 0
 
@@ -223,6 +263,30 @@ class VirtualMachineUI(PageNavigator):
         selected_text = latest.text.strip()
         latest.click()
         logger.info(f"Clicked boot volume: {selected_text} (latest centos-stream)")
+
+    def customize_rootdisk_storageclass_vm(self):
+        """
+        On the Customization page of the VM creation wizard, navigate to the
+        Storage tab, open the kebab menu for rootdisk, click Edit, change the
+        StorageClass dropdown to the option ending with '-vm', and click Save.
+        """
+        self.do_click(self.vm_loc["customization_storage_tab"])
+        logger.info("Clicked 'Storage' tab on Customization page")
+
+        self.do_click(self.vm_loc["rootdisk_kebab_button"])
+        logger.info("Clicked rootdisk kebab actions button")
+
+        self.do_click(self.vm_loc["rootdisk_kebab_edit"])
+        logger.info("Clicked 'Edit' in rootdisk kebab menu")
+
+        self.do_click(self.vm_loc["edit_disk_storageclass_dropdown"])
+        logger.info("Opened StorageClass dropdown in Edit disk dialog")
+
+        self.do_click(self.vm_loc["edit_disk_storageclass_vm_option"])
+        logger.info("Selected StorageClass option ending with '-vm'")
+
+        self.do_click(self.vm_loc["edit_disk_save_button"])
+        logger.info("Clicked Save in Edit disk dialog")
 
     def click_create_virtualmachine_submit(self):
         """
