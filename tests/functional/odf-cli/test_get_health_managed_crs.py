@@ -219,7 +219,7 @@ def validate_consumer_heartbeat(cr_name, namespace, cli_message, hb_before_cli=N
     return True
 
 
-def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespace=None):
+def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespace=None, hb_before_cli=None):
     """Extract or validate the correct message field for a given component.
 
     Args:
@@ -228,6 +228,7 @@ def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespac
         cli_message (str): The message from CLI output
         cr_name (str): The CR name (required for Consumer validation)
         namespace (str): The CR namespace (required for Consumer validation)
+        hb_before_cli (str): Consumer heartbeat read before CLI call (optional)
 
     Returns:
         tuple: (expected_message, validator_func) where validator_func is callable to validate the message
@@ -240,7 +241,7 @@ def get_cr_message_value(cr_data, component, cli_message, cr_name=None, namespac
         ), "Consumer validation requires cr_name and namespace"
 
         def validator(msg):
-            return validate_consumer_heartbeat(cr_name, namespace, msg)
+            return validate_consumer_heartbeat(cr_name, namespace, msg, hb_before_cli=hb_before_cli)
 
         return (cli_message, validator)
 
@@ -311,6 +312,18 @@ class TestGetHealthManagedCRs:
         - Discovered CRs exist in cluster and their status matches ODF CLI output
         """
         logger.test_step("Get health output and verify CR table is displayed")
+
+        ocp_consumer = OCP(
+            api_version="ocs.openshift.io/v1alpha1",
+            kind="StorageConsumer",
+            namespace=sc_namespace,
+        )
+        hb_before_cli = None
+        try:
+            hb_before_cli = ocp_consumer.get(resource_name="internal").get("status", {}).get("lastHeartbeat")
+        except Exception:
+            pass
+
         output = self.odf_cli_runner.run_get_health()
         logger.assertion(
             f"Health command exit code: expected=0, actual={output.returncode}"
@@ -426,7 +439,7 @@ class TestGetHealthManagedCRs:
             ), f"Status mismatch for {kind} {cr_name}: Cluster={cluster_status}, ODF-CLI={cli_observed}"
 
             expected_message, validator = get_cr_message_value(
-                cr_data, component, cli_message, cr_name=cr_name, namespace=sc_namespace
+                cr_data, component, cli_message, cr_name=cr_name, namespace=sc_namespace, hb_before_cli=hb_before_cli
             )
             if expected_message is not None:
                 logger.info("  VALIDATION: Message")
