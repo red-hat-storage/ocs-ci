@@ -7,6 +7,7 @@ from ocs_ci.framework.testlib import MCGTest
 from ocs_ci.framework.pytest_customization.marks import (
     ignore_leftover_label,
     mcg,
+    polarion_id,
     red_squad,
     runs_on_provider,
     skipif_external_mode,
@@ -309,6 +310,7 @@ class TestNbToNbLogBasedReplication(MCGTest):
         return factory
 
     @tier1
+    @polarion_id("OCS-8489")
     def test_replication_and_deletion_sync(
         self,
         mcg_obj_session,
