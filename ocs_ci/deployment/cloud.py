@@ -37,7 +37,6 @@ logger = logging.getLogger(__name__)
 # deployment, so these are safe to retry.
 INSTALLER_CREATE_CLUSTER_RETRY_ERRORS = (
     "Gateway Timeout",
-    "Service Unavailable",
     "Too Many Requests",
 )
 INSTALLER_CREATE_CLUSTER_RETRY_TRIES = 5
@@ -354,7 +353,14 @@ class IPIOCPDeployment(BaseOCPDeployment):
                         "The cluster may not have deployed successfully."
                     )
                     raise
-            elif "Waiting up to" in str(e):
+            elif (
+                "Waiting up to" in str(e)
+                or "artifacts already exist" in str(e)
+                or "Service Unavailable" in str(e)
+            ):
+                logger.info(
+                    "Cluster install incomplete — waiting for bootstrap to finish"
+                )
                 if (
                     config.ENV_DATA["platform"] == constants.IBMCLOUD_PLATFORM
                     and config.ENV_DATA["deployment_type"] == constants.IPI_DEPL_TYPE
@@ -364,7 +370,7 @@ class IPIOCPDeployment(BaseOCPDeployment):
                     f"{self.installer} wait-for install-complete "
                     f"--dir {self.cluster_path} "
                     f"--log-level {log_cli_level}",
-                    timeout=3600,
+                    timeout=5400,
                 )
             else:
                 raise e
