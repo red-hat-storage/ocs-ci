@@ -504,6 +504,19 @@ CEPH_DAEMON_LABEL_BY_COMPONENT = {
     "mds": MDS_APP_LABEL,
     "rgw": RGW_APP_LABEL,
 }
+# Transient errors raised by the Ceph CLI in the toolbox pod while the monitor
+# client is still hunting for a monitor, e.g. right after an ODF upgrade or a
+# cephx key rotation. The cluster itself is healthy, the command just needs to
+# be retried.
+CEPH_TRANSIENT_AUTH_ERRORS = (
+    "handle_auth_bad_method",
+    "RADOS permission denied",
+    "error connecting to the cluster",
+)
+# Retry parameters used when a Ceph CLI command hits CEPH_TRANSIENT_AUTH_ERRORS
+CEPH_TRANSIENT_AUTH_RETRY_TRIES = 30
+CEPH_TRANSIENT_AUTH_RETRY_DELAY = 15
+
 # CephX authentication key rotation (Rook CephCluster spec.security.cephx)
 CEPHX_KEY_IDENTIFIER_ANNOTATION = "cephx-key-identifier"
 CEPHX_STATUS_ANNOTATION = "cephx-status"

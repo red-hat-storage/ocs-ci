@@ -322,11 +322,23 @@ class Pod(OCS):
         """
         return self.pod_data.get("metadata").get("labels")
 
+    @retry(
+        CommandFailed,
+        tries=constants.CEPH_TRANSIENT_AUTH_RETRY_TRIES,
+        delay=constants.CEPH_TRANSIENT_AUTH_RETRY_DELAY,
+        backoff=1,
+        text_in_exception=constants.CEPH_TRANSIENT_AUTH_ERRORS,
+    )
     def exec_ceph_cmd(
         self, ceph_cmd, format="json-pretty", out_yaml_format=True, timeout=600
     ):
         """
         Execute a Ceph command on the Ceph tools pod
+
+        Transient monitor auth failures (``handle_auth_bad_method`` / RADOS
+        permission denied raised while the mon client is hunting, e.g. right
+        after an upgrade or a cephx key rotation) are retried. Any other
+        failure is raised immediately.
 
         Args:
             ceph_cmd (str): The Ceph command to execute on the Ceph tools pod
@@ -340,6 +352,7 @@ class Pod(OCS):
 
         Raises:
             CommandFailed: In case the pod is not a toolbox pod
+
         """
         if "rook-ceph-tools" not in self.labels.values():
             raise CommandFailed("Ceph commands can be executed only on toolbox pod")
