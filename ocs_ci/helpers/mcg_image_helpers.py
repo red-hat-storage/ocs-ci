@@ -4,17 +4,14 @@ ships.
 """
 
 import logging
+import re
 
-from ocs_ci.framework import config
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.ocp import OCP
-from ocs_ci.ocs.resources.pod import get_noobaa_pods, get_pod_logs
+from ocs_ci.ocs.resources.mcg import MCG
+from ocs_ci.ocs.resources.pod import get_pod_logs
 
 logger = logging.getLogger(__name__)
-
-NOOBAA_CORE_MODULE_DIR = "/root/node_modules/noobaa-core"
-NODE_RDKAFKA_DIR = f"{NOOBAA_CORE_MODULE_DIR}/node_modules/node-rdkafka"
-LIBRDKAFKA_DIR = f"{NODE_RDKAFKA_DIR}/deps/librdkafka"
 
 # Paths the slim image must not ship, from the In Scope section of RHSTOR-9572
 # and the per-path audit on ODFRFE-226.
@@ -24,64 +21,13 @@ REMOVED_PATHS = (
     "/usr/bin/oc",
     "/usr/bin/kubectl",
     "/usr/bin/npm",
-    "/usr/local/bin/npm",
-    "/usr/bin/vim",
-    "/usr/share/vim",
     "/usr/bin/strace",
-    "/usr/bin/lsof",
     "/usr/bin/wget",
     "/usr/bin/nc",
     "/usr/bin/tar",
-    "/usr/share/doc/nodejs",
-    f"{NOOBAA_CORE_MODULE_DIR}/build/Release/obj.target",
-    f"{NODE_RDKAFKA_DIR}/build/Release/obj.target",
-    f"{LIBRDKAFKA_DIR}/examples",
-    f"{LIBRDKAFKA_DIR}/src",
+    *constants.MCG_CORE_SLIM_REMOVED_PATHS,
+    *constants.MCG_CORE_HARDENING_FORBIDDEN_ARTIFACT_DIRS,
 )
-
-# Paths that RHSTOR-9572 listed but the 5.1 image still ships, tracked by
-# DFBUGS-13253. Excluded so the test reports real regressions rather than a
-# known defect. Delete entries here as the fix lands to put them back under
-# test; when the tuple is empty, delete it and its uses.
-KNOWN_LEFTOVERS_DFBUGS_13253 = (
-    "/usr/bin/lsof",
-    "/usr/share/doc/nodejs",
-    f"{NOOBAA_CORE_MODULE_DIR}/build/Release/obj.target",
-    f"{NODE_RDKAFKA_DIR}/build/Release/obj.target",
-)
-
-# Directory fragments holding the leftover compiler output that DFBUGS-13253
-# covers. Used to filter the open artifact search so it still catches new
-# leftovers appearing anywhere else.
-KNOWN_LEFTOVER_DIRS_DFBUGS_13253 = (
-    "obj.target",
-    f"{LIBRDKAFKA_DIR}/src-cpp",
-    f"{LIBRDKAFKA_DIR}/tests",
-)
-
-# Commands the runtime needs. node runs the product, the rest are what an
-# engineer needs to look at a live pod now that the debug tooling is gone.
-REQUIRED_BINARIES = (
-    "node",
-    "bash",
-    "sh",
-    "openssl",
-    "ps",
-    "less",
-    "cat",
-    "grep",
-    "sed",
-    "find",
-)
-
-REQUIRED_FILES = (
-    "/etc/rsyslog.conf",
-    "/etc/logrotate.d/noobaa-logrotate",
-)
-
-# Compiled add-ons most at risk from the move to a minimal base image.
-NATIVE_ADDON_DIR = f"{NOOBAA_CORE_MODULE_DIR}/build/Release"
-NODE_RDKAFKA_REQUIRE_PATH = NODE_RDKAFKA_DIR
 
 # Phrases in a pod log that mean something failed to load or was missing.
 LOADER_ERROR_PATTERNS = (
@@ -93,19 +39,13 @@ LOADER_ERROR_PATTERNS = (
 
 def get_mcg_core_containers():
     """
-    Find every running container that uses the MCG core image. Covers
-    noobaa-core, noobaa-endpoint, noobaa-bg-workers and pv-pool agent pods.
+    Find every container that runs the MCG core image and can be inspected.
 
     Returns:
         list: tuples of (Pod object, container name)
 
     """
-    containers = []
-    for pod_obj in get_noobaa_pods():
-        for container in pod_obj.get().get("spec", {}).get("containers", []):
-            if constants.MCG_CORE_IMAGE_NAME in container.get("image", ""):
-                containers.append((pod_obj, container["name"]))
-    return containers
+    return MCG.get_mcg_core_image_containers()[0]
 
 
 def get_mcg_core_image():
@@ -126,22 +66,54 @@ def get_mcg_core_image():
     return None
 
 
-def get_mcg_core_image_size():
+def get_deployed_mcg_core_image_ids():
     """
-    Read the on-disk size of the MCG core image from the container runtime, as
-    reported in node .status.images. This needs no registry credentials and is
-    the size the cluster actually paid for.
+    Collect the image IDs the running MCG core containers were started from.
+    Taken from the container statuses, so an older image left in the node cache
+    cannot be mistaken for the deployed one.
 
     Returns:
-        int: image size in bytes, or None when no node reports the image
+        set: imageID values, typically repository@sha256:<digest> references
 
     """
+    image_ids = set()
+    for pod_obj, container_name in get_mcg_core_containers():
+        statuses = pod_obj.get().get("status", {}).get("containerStatuses") or []
+        for status in statuses:
+            if status["name"] == container_name and status.get("imageID"):
+                image_ids.add(status["imageID"])
+    return image_ids
+
+
+def get_mcg_core_image_size():
+    """
+    Read the on-disk size of the deployed MCG core image from the container
+    runtime, as reported in node .status.images. This needs no registry
+    credentials and is the size the cluster actually paid for.
+
+    The node entry is matched on the sha256 digest the running containers
+    report, so a stale mcg-core image still cached on the node, for example
+    after an upgrade, is not measured instead.
+
+    Returns:
+        int: image size in bytes, or None when no node reports the deployed
+            image
+
+    """
+    digests = {
+        image_id.split("sha256:")[-1]
+        for image_id in get_deployed_mcg_core_image_ids()
+        if "sha256:" in image_id
+    }
+    if not digests:
+        logger.warning("No running MCG core container reports a sha256 image ID")
+        return None
+
     nodes = OCP(kind=constants.NODE).get().get("items", [])
     for node in nodes:
         for image in node.get("status", {}).get("images") or []:
-            if any(
-                constants.MCG_CORE_IMAGE_NAME in name for name in image.get("names", [])
-            ):
+            names = image.get("names") or []
+            if any(digest in name for digest in digests for name in names):
                 return image["sizeBytes"]
     return None
 
@@ -151,6 +123,9 @@ def probe_paths(pod_obj, container_name, paths):
     Check which of the given paths exist inside a container, and how big they
     are. Uses shell built-ins only, because the usual tools may themselves have
     been removed from the image.
+
+    A dangling symlink counts as present, so a link left behind after its
+    target was removed is still reported.
 
     Args:
         pod_obj (Pod): the pod to look inside
@@ -162,8 +137,8 @@ def probe_paths(pod_obj, container_name, paths):
 
     """
     probe = " ".join(
-        f"if [ -e {path} ]; then echo PRESENT {path} $(du -sb {path} "
-        f"2>/dev/null | cut -f1); fi;"
+        f"if [ -e {path} ] || [ -L {path} ]; then "
+        f"echo PRESENT {path} $(du -sb {path} 2>/dev/null | cut -f1); fi;"
         for path in paths
     )
     output = pod_obj.exec_cmd_on_pod(
@@ -206,7 +181,28 @@ def find_build_artifacts(pod_obj, container_name):
     return [line.strip() for line in output.splitlines() if line.startswith("/")]
 
 
-def get_missing_binaries(pod_obj, container_name, binaries=REQUIRED_BINARIES):
+def is_under_known_leftover_dir(path):
+    """
+    Check whether a path is one of the directory roots DFBUGS-13253 covers, or
+    sits inside one. Matching on the directory root rather than on a bare name
+    keeps an artifact appearing elsewhere in the image visible.
+
+    Args:
+        path (str): absolute path found by the artifact search
+
+    Returns:
+        bool: True when the path is excluded by DFBUGS-13253
+
+    """
+    return any(
+        path == known or path.startswith(f"{known}/")
+        for known in constants.MCG_CORE_SLIM_KNOWN_LEFTOVER_DIRS_DFBUGS_13253
+    )
+
+
+def get_missing_binaries(
+    pod_obj, container_name, binaries=constants.MCG_CORE_HARDENING_REQUIRED_BINARIES
+):
     """
     Check that each required command exists and is runnable in the container.
 
@@ -240,6 +236,9 @@ def get_loader_errors_in_logs(patterns=LOADER_ERROR_PATTERNS):
     Read the logs of every container running the MCG core image and look for
     phrases that mean a shared library or add-on failed to load.
 
+    The logs are fetched unfiltered and matched here, so a failed log read
+    raises instead of looking like a clean log.
+
     Args:
         patterns (iterable): phrases that indicate a load failure
 
@@ -248,17 +247,12 @@ def get_loader_errors_in_logs(patterns=LOADER_ERROR_PATTERNS):
 
     """
     matches = {}
-    grep_expression = "|".join(patterns)
+    expression = re.compile("|".join(re.escape(pattern) for pattern in patterns))
     for pod_obj, container_name in get_mcg_core_containers():
-        hits = get_pod_logs(
-            pod_name=pod_obj.name,
-            container=container_name,
-            grep=grep_expression,
-            regex=True,
-            first_match_only=False,
-        )
-        if hits.strip():
-            matches[f"{pod_obj.name}/{container_name}"] = hits.splitlines()
+        logs = get_pod_logs(pod_name=pod_obj.name, container=container_name)
+        hits = [line for line in logs.splitlines() if expression.search(line)]
+        if hits:
+            matches[f"{pod_obj.name}/{container_name}"] = hits
     return matches
 
 
@@ -273,18 +267,9 @@ def get_mcg_container_restart_counts():
 
     """
     restarts = {}
-    pods = OCP(
-        kind=constants.POD,
-        namespace=config.ENV_DATA["cluster_namespace"],
-        selector=constants.NOOBAA_APP_LABEL,
-    ).get()
-    for pod_data in pods.get("items", []):
-        images = {
-            container["name"]: container.get("image", "")
-            for container in pod_data["spec"]["containers"]
-        }
-        for status in pod_data.get("status", {}).get("containerStatuses") or []:
-            if constants.MCG_CORE_IMAGE_NAME in images.get(status["name"], ""):
-                name = f"{pod_data['metadata']['name']}/{status['name']}"
-                restarts[name] = status["restartCount"]
+    for pod_obj, container_name in get_mcg_core_containers():
+        statuses = pod_obj.get().get("status", {}).get("containerStatuses") or []
+        for status in statuses:
+            if status["name"] == container_name:
+                restarts[f"{pod_obj.name}/{container_name}"] = status["restartCount"]
     return restarts

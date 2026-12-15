@@ -1081,15 +1081,6 @@ NOOBAA_CORE_STATEFULSET = "noobaa-core"
 NOOBAA_BG_WORKERS_STATEFULSET = "noobaa-bg-workers"
 NOOBAA_CORE_POD = "noobaa-core-0"
 
-# MCG core image size. RHSTOR-9572 slimmed the image for ODF 5.1 and the goal
-# was a 50% reduction. Sizes are what the container runtime reports in
-# node .status.images[].sizeBytes, which needs no registry credentials.
-# The baseline was measured on an ODF 5.0.2-1 amd64 cluster.
-MCG_CORE_IMAGE_NAME = "mcg-core"
-MCG_CORE_ODF50_IMAGE_SIZE_BYTES = 3077955234
-MCG_CORE_MAX_IMAGE_SIZE_BYTES = 1288490188  # 1.2 GiB
-MCG_CORE_MIN_SIZE_REDUCTION_PCT = 50
-
 # Noobaa db secret
 NOOBAA_DB_SECRET = "noobaa-db-pg-cluster-app"
 NOOBAA_S3_SERVING_CERT = "noobaa-s3-serving-cert"
@@ -4477,11 +4468,16 @@ MCG_CORE_IMAGE_EXPECTED_POD_COMPONENTS = [
     "noobaa-bg-workers",
 ]
 
+# The noobaa-core module tree inside the image, and the compiled add-ons it holds
+MCG_CORE_IMAGE_NOOBAA_CORE_DIR = "/root/node_modules/noobaa-core"
+MCG_CORE_IMAGE_NATIVE_ADDON_DIR = f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/build/Release"
+
 # Vendored librdkafka tree; the hardening dropped its build leftovers (below) but
 # kept the tree itself, so its presence is a positive control for those checks
-MCG_CORE_IMAGE_LIBRDKAFKA_DIR = (
-    "/root/node_modules/noobaa-core/node_modules/node-rdkafka/deps/librdkafka"
+MCG_CORE_IMAGE_NODE_RDKAFKA_DIR = (
+    f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/node_modules/node-rdkafka"
 )
+MCG_CORE_IMAGE_LIBRDKAFKA_DIR = f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/deps/librdkafka"
 
 # Non-essential tools the hardening removed
 MCG_CORE_HARDENING_FORBIDDEN_BINARIES = [
@@ -4525,6 +4521,8 @@ MCG_CORE_HARDENING_REQUIRED_BINARIES = [
     "sleep",
     "base64",
     "openssl",
+    "ps",
+    "less",
 ]
 
 # Essential paths that must survive the hardening
@@ -4532,5 +4530,45 @@ MCG_CORE_HARDENING_REQUIRED_PATHS = [
     "/usr/sbin/rsyslogd",
     "/usr/sbin/logrotate",
     "/usr/local/bin/node",
-    "/root/node_modules/noobaa-core/build/Release",
+    MCG_CORE_IMAGE_NATIVE_ADDON_DIR,
+]
+
+# Essential configuration files that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_FILES = [
+    "/etc/rsyslog.conf",
+    "/etc/logrotate.d/noobaa-logrotate",
+]
+
+# MCG core image size reduction (RHSTOR-9572): the extra build leftovers and
+# debug tools the slim ODF 5.1 image dropped, on top of the hardening lists
+# above.
+MCG_CORE_SLIM_REMOVED_PATHS = [
+    "/usr/bin/vim",
+    "/usr/share/vim",
+    "/usr/bin/lsof",
+    "/usr/local/bin/npm",
+    "/usr/share/doc/nodejs",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+]
+
+# Paths RHSTOR-9572 listed but the 5.1 image still ships, tracked by
+# DFBUGS-13253. Excluded from the removed-path check so it reports real
+# regressions rather than a known defect. Delete entries here as the fix lands
+# to put them back under test; when the list is empty, delete it and its uses.
+MCG_CORE_SLIM_KNOWN_LEFTOVERS_DFBUGS_13253 = [
+    "/usr/bin/lsof",
+    "/usr/share/doc/nodejs",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+]
+
+# Directory roots holding the leftover compiler output DFBUGS-13253 covers.
+# Filters the open artifact search so it still catches new leftovers appearing
+# anywhere else.
+MCG_CORE_SLIM_KNOWN_LEFTOVER_DIRS_DFBUGS_13253 = [
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/src-cpp",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/tests",
 ]
