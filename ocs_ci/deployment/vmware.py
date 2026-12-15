@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import gzip
+from ipaddress import ip_address, ip_network
 from shutil import rmtree, copyfile
 from subprocess import TimeoutExpired
 import time
@@ -41,6 +42,7 @@ from ocs_ci.ocs.exceptions import (
     CommandFailed,
     RDMDiskNotFound,
     PassThroughEnabledDeviceNotFound,
+    TimeoutExpiredError,
     UnexpectedDeploymentConfiguration,
 )
 from ocs_ci.ocs.node import (
@@ -72,6 +74,7 @@ from ocs_ci.utility.templating import (
     json_to_dict,
 )
 from ocs_ci.utility.utils import (
+    TimeoutSampler,
     clone_repo,
     convert_yaml2tfvars,
     create_directory_path,
@@ -2423,7 +2426,36 @@ class VSPHEREAgentAI(VSPHEREBASE):
             password = config.ENV_DATA["vsphere_password"]
             vsphere = VSPHERE(server, user, password)
             vm_list = vsphere.get_vms_by_string(self.cluster_name)
-            vm_ip_list = vsphere.get_vms_ips(vm_list)
+            if not vm_list:
+                raise RuntimeError(f"No vSphere VMs found for {self.cluster_name}")
+
+            machine_network = ip_network(config.ENV_DATA["machine_cidr"], strict=False)
+            wait_time = config.DEPLOYMENT.get("vsphere_vm_start_timeout", 900)
+            logger.info("Waiting for vSphere guest IPs in %s", machine_network)
+            samples = TimeoutSampler(wait_time, 3, vsphere.get_vms_ips, vm_list)
+            try:
+                for vm_ip_list in samples:
+                    try:
+                        addresses = [ip_address(ip) for ip in vm_ip_list]
+                    except ValueError:
+                        addresses = []
+                    if len(addresses) == len(vm_list) and all(
+                        address in machine_network
+                        and not address.is_loopback
+                        and not address.is_unspecified
+                        and not address.is_link_local
+                        and not address.is_multicast
+                        for address in addresses
+                    ):
+                        break
+                    logger.debug("vSphere reported guest IPs: %s", vm_ip_list)
+            except TimeoutExpiredError as exc:
+                raise TimeoutExpiredError(
+                    wait_time,
+                    f"Timed out after {wait_time}s waiting for all vSphere VMs for "
+                    f"{self.cluster_name} to report usable guest IPs in {machine_network}. "
+                    f"Last reported IPs: {samples.last_result!r}",
+                ) from exc
             populate_containers_policy(vm_ip_list)
 
             self.agent_workflow.wait_agents_available(
