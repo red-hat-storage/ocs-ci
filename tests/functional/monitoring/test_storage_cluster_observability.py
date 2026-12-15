@@ -8,7 +8,7 @@ import re
 import pytest
 
 from ocs_ci.framework import config
-from ocs_ci.framework.pytest_customization.marks import blue_squad, jira
+from ocs_ci.framework.pytest_customization.marks import blue_squad, polarion_id
 from ocs_ci.framework.testlib import tier2, skipif_managed_service, skipif_external_mode
 from ocs_ci.ocs import constants, monitoring, metrics
 from ocs_ci.ocs.ocp import OCP
@@ -17,7 +17,7 @@ from ocs_ci.ocs.ocp import OCP
 logger = logging.getLogger(__name__)
 
 
-@jira("RHSTOR-9642")
+@polarion_id("OCS-8506")
 @blue_squad
 @tier2
 @skipif_managed_service
