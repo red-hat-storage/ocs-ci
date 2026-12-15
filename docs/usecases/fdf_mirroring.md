@@ -19,7 +19,7 @@ A pull secret with authentication for both source and destination registries. Th
 The pull secret must include authentication for:
 
 **Source registries** (where images are pulled from):
-- `cp.stg.icr.io` - FDF catalog registry
+- `preprod.icr.io` - FDF catalog registry
 - `registry.redhat.io` - Red Hat base images
 - `icr.io/cpopen` - FDF operator images
 
@@ -110,7 +110,7 @@ from ocs_ci.deployment.disconnected import mirror_fdf_catalog_via_oc_mirror
 
 # Mirror FDF catalog and images
 results = mirror_fdf_catalog_via_oc_mirror(
-    catalog_image="cp.stg.icr.io/cp/df/isf-data-foundation-catalog:v4.20",
+    catalog_image="preprod.icr.io/cp/df/isf-data-foundation-catalog:v4.20",
     mirror_registry="your-registry.com:5000/fdf",
     configure_registries=True  # Optional: configure registries.conf
 )
@@ -152,14 +152,14 @@ sudo tee /etc/containers/registries.conf.d/ocs-ci-fdf-mirrors.conf > /dev/null <
 [[registry]]
 location="registry.redhat.io"
 [[registry.mirror]]
-location="cp.stg.icr.io/cp/df"
+location="preprod.icr.io/cp/df"
 mirror-by-digest-only = false
 pull-from-mirror = "all"
 
 [[registry]]
 location="icr.io/cpopen"
 [[registry.mirror]]
-location="cp.stg.icr.io/cp/df"
+location="preprod.icr.io/cp/df"
 mirror-by-digest-only = false
 pull-from-mirror = "all"
 short-name-mode = "permissive"
@@ -167,7 +167,7 @@ short-name-mode = "permissive"
 [[registry]]
 location="cp.icr.io/cp/df/"
 [[registry.mirror]]
-location="cp.stg.icr.io/cp/df"
+location="preprod.icr.io/cp/df"
 mirror-by-digest-only = false
 pull-from-mirror = "all"
 short-name-mode = "permissive"
