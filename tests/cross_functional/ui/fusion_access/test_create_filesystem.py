@@ -14,6 +14,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     yellow_squad,
     fusion_access_required,
     ignore_leftovers,
+    pre_fdf_upgrade,
 )
 from ocs_ci.framework import config
 from ocs_ci.ocs import ocp, constants
@@ -148,6 +149,7 @@ class TestFDFSANConnection(ManageTest):
         self.setup_ui_class_factory = setup_ui_class_factory
 
     @pytest.mark.polarion_id("OCS-5500")
+    @pre_fdf_upgrade
     def test_connect_san_storage_and_create_filesystem(
         self,
     ):
