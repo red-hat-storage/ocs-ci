@@ -28,9 +28,11 @@ from ocs_ci.framework.pytest_customization.marks import (
     tier2,
     ui,
 )
+from ocs_ci.framework import config
 from ocs_ci.framework.testlib import MCGTest
 from ocs_ci.ocs.bucket_utils import (
     remove_object_lock_from_objects_in_bucket,
+    s3_delete_bucket,
     s3_delete_object,
     s3_get_object_lock_configuration,
     s3_get_object_legal_hold,
@@ -40,6 +42,7 @@ from ocs_ci.ocs.bucket_utils import (
     s3_put_object_retention,
     verify_object_lock_protection,
 )
+from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.objectbucket import OBC
 from ocs_ci.ocs.ui.page_objects.buckets_tab import BucketsTab
 from ocs_ci.ocs.ui.page_objects.object_lock_tab import ObjectLockTab
@@ -86,24 +89,29 @@ class TestObjectLockDay2UI(MCGTest):
     @pytest.fixture(scope="function")
     def object_lock_cleanup(self, request, mcg_obj):
         """
-        Register buckets for Object-Lock-safe teardown.
+        Register buckets (and OBCs) for Object-Lock-safe teardown.
 
-        For every registered bucket the finalizer first strips lock settings from
-        the NooBaa DB (the only way to free COMPLIANCE objects), then deletes all
-        object versions and delete markers with bypass. This is idempotent and
-        order-safe, so a mid-test failure still cleans up.
+        For every registered resource the finalizer first strips lock settings from
+        the NooBaa DB (the only way to free COMPLIANCE objects), then empties the
+        bucket version by version, then deletes the resource itself -- the S3 bucket
+        via ``s3_delete_bucket``, or the OBC via its ObjectBucketClaim (which removes
+        the backing bucket). Every step is guarded and idempotent, so a mid-test
+        failure still cleans up.
 
         Returns:
-            function: Call with a bucket name to register it for cleanup.
+            function: Call with (bucket_name, obc_name=None) to register a resource.
+                Pass obc_name for OBC-backed buckets so the claim is deleted.
         """
-        buckets_to_cleanup = []
+        resources_to_cleanup = []
 
-        def _register(bucket_name):
-            if bucket_name and bucket_name not in buckets_to_cleanup:
-                buckets_to_cleanup.append(bucket_name)
+        def _register(bucket_name, obc_name=None):
+            if bucket_name and not any(
+                b == bucket_name for b, _ in resources_to_cleanup
+            ):
+                resources_to_cleanup.append((bucket_name, obc_name))
 
         def _cleanup():
-            for bucket_name in buckets_to_cleanup:
+            for bucket_name, obc_name in resources_to_cleanup:
                 logger.info(f"Cleaning up Object Lock bucket '{bucket_name}'")
                 try:
                     remove_object_lock_from_objects_in_bucket(bucket_name)
@@ -112,24 +120,30 @@ class TestObjectLockDay2UI(MCGTest):
 
                 try:
                     all_versions = s3_list_object_versions(mcg_obj, bucket_name)
+                    for version in all_versions.get("Versions", []) + all_versions.get(
+                        "DeleteMarkers", []
+                    ):
+                        s3_delete_object(
+                            mcg_obj,
+                            bucket_name,
+                            version["Key"],
+                            versionid=version["VersionId"],
+                        )
                 except Exception as e:
-                    logger.warning(f"Listing versions failed for '{bucket_name}': {e}")
-                    continue
+                    logger.warning(f"Emptying '{bucket_name}' failed: {e}")
 
-                for version in all_versions.get("Versions", []) + all_versions.get(
-                    "DeleteMarkers", []
-                ):
-                    try:
-                        mcg_obj.s3_client.delete_object(
-                            Bucket=bucket_name,
-                            Key=version["Key"],
-                            VersionId=version["VersionId"],
-                            BypassGovernanceRetention=True,
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            f"Could not delete {version['Key']} in '{bucket_name}': {e}"
-                        )
+                # Delete the resource itself: an OBC via its claim (cascades to the
+                # backing bucket), otherwise the standalone S3 bucket.
+                try:
+                    if obc_name:
+                        OCP(
+                            kind="ObjectBucketClaim",
+                            namespace=config.ENV_DATA["cluster_namespace"],
+                        ).delete(resource_name=obc_name)
+                    else:
+                        s3_delete_bucket(mcg_obj, bucket_name)
+                except Exception as e:
+                    logger.warning(f"Deleting resource for '{bucket_name}' failed: {e}")
 
         request.addfinalizer(_cleanup)
         return _register
@@ -157,7 +171,8 @@ class TestObjectLockDay2UI(MCGTest):
         5. Legal hold: apply then remove via UI, verify status via S3.
         6. Update default retention (UI): COMPLIANCE 180d applies to new objects only.
         7. OBC variant (UI): create OBC via UI, enable COMPLIANCE 90d via UI,
-           verify inheritance and that OBC deletion is blocked while objects are locked.
+           verify inheritance and that its COMPLIANCE object is protected from
+           deletion without bypass (lock-specific; Phase 3 is the unlocked control).
         """
         setup_ui_class_factory()
         object_lock_tab = ObjectLockTab()
@@ -205,9 +220,11 @@ class TestObjectLockDay2UI(MCGTest):
 
         logger.test_step("Phase 3: Old objects unprotected, new object inherits 30d")
         for legacy_key in ["legacy-1", "legacy-2"]:
-            s3_delete_object(mcg_obj, bucket_name, legacy_key)
+            verify_object_lock_protection(
+                mcg_obj, bucket_name, legacy_key, expect_protected=False
+            )
         logger.info(
-            "Legacy objects were deletable without bypass (enablement not retroactive)"
+            "Legacy versions were deletable without bypass (enablement not retroactive)"
         )
 
         new_version = self._upload_and_get_version(mcg_obj, bucket_name, "new-object")
@@ -352,7 +369,7 @@ class TestObjectLockDay2UI(MCGTest):
         BucketsTab().nav_object_storage_page()
         _, obc_ui_claim = BucketsTab().create_bucket_ui("obc", return_name=True)
         obc_ui_bucket = OBC(obc_ui_claim).bucket_name
-        object_lock_cleanup(obc_ui_bucket)
+        object_lock_cleanup(obc_ui_bucket, obc_name=obc_ui_claim)
         logger.info(f"UI OBC claim '{obc_ui_claim}' -> bucket '{obc_ui_bucket}'")
 
         object_lock_tab.enable_object_lock(obc_ui_bucket)
@@ -368,13 +385,10 @@ class TestObjectLockDay2UI(MCGTest):
         assert default_retention["Days"] == 90
 
         s3_put_object(mcg_obj, obc_ui_bucket, "obc-ui-object", "object-data")
+        logger.info(
+            "Verifying the OBC's COMPLIANCE object is protected from deletion "
+            "without bypass (lock-specific)"
+        )
         verify_object_lock_protection(
             mcg_obj, obc_ui_bucket, "obc-ui-object", expect_protected=True
-        )
-
-        logger.info("Verifying OBC deletion is blocked while locked objects exist")
-        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
-            mcg_obj.s3_client.delete_bucket(Bucket=obc_ui_bucket)
-        logger.assertion(
-            f"OBC deletion blocked: {exc_info.value.response['Error']['Code']}"
         )

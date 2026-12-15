@@ -19,11 +19,15 @@ class ObjectLockTab(BucketsTab):
 
         Args:
             bucket_name (str): Name of the bucket to open.
+
+        Returns:
+            ObjectLockTab: self, to allow chaining.
         """
         self.navigate_to_bucket(bucket_name)
         logger.info(f"Opening Properties tab for bucket '{bucket_name}'")
         self.do_click(self.bucket_tab["properties_tab"], enable_screenshot=True)
         self.page_has_loaded()
+        return self
 
     def enable_object_lock(self, bucket_name=None):
         """
@@ -112,8 +116,16 @@ class ObjectLockTab(BucketsTab):
         the button never enables.
 
         Returns:
-            bool: True if "Set" is enabled (clickable), False if disabled.
+            bool: True only if the "Set" button is present and enabled; False if it is
+            present but disabled, or not rendered at all.
         """
+        if not self.check_element_presence(
+            self.bucket_tab["edit_retention_save_button"][::-1],
+            timeout=15,
+            use_fallback=False,
+        ):
+            logger.info("Set retention button not present")
+            return False
         disabled = self.get_element_attribute(
             self.bucket_tab["edit_retention_save_button"], "disabled", safe=True
         )
@@ -205,10 +217,14 @@ class ObjectLockTab(BucketsTab):
         Args:
             object_key (str): The object key visible in the object browser.
             bucket_name (str, optional): If provided, navigate to the bucket first.
+
+        Returns:
+            ObjectLockTab: self, to allow chaining.
         """
         if bucket_name:
             self.navigate_to_bucket(bucket_name)
         self._open_object_action_modal(object_key, "object_kebab_set_retention_option")
+        return self
 
     def edit_object_retention(self, mode, period, unit="Days", submit=True):
         """
@@ -275,10 +291,14 @@ class ObjectLockTab(BucketsTab):
         Args:
             object_key (str): The object key visible in the object browser.
             bucket_name (str, optional): If provided, navigate to the bucket first.
+
+        Returns:
+            ObjectLockTab: self, to allow chaining.
         """
         if bucket_name:
             self.navigate_to_bucket(bucket_name)
         self._open_object_action_modal(object_key, "object_kebab_legal_hold_option")
+        return self
 
     def apply_object_legal_hold(self):
         """
