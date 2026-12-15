@@ -1,7 +1,7 @@
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.acm.acm import import_clusters_with_acm
 from ocs_ci.ocs.ocp import OCP
-from ocs_ci.framework.pytest_customization.marks import purple_squad
+from ocs_ci.framework.pytest_customization.marks import polarion_id, purple_squad
 from ocs_ci.framework.testlib import acm_import
 from ocs_ci.framework import config
 import logging
@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 @purple_squad
 @acm_import
+@polarion_id("OCS-0000")
 def test_acm_import():
     def apply_idms(cluster):
         index = cluster.MULTICLUSTER["multicluster_index"]
