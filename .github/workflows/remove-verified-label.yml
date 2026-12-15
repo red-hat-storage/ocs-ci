@@ -1,0 +1,24 @@
+name: Remove verified label on PR update
+
+on:
+  pull_request_target:
+    types: [synchronize]   # new commits or force-push
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  remove-verified:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove 'verified' label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if gh pr view "$PR" --json labels -q '.labels[].name' | grep -qx verified; then
+            gh pr edit "$PR" --remove-label verified
+            gh pr comment "$PR" --body "New changes were pushed, so the \`verified\` label was removed. Please re-verify."
+          fi
