@@ -8,6 +8,7 @@ import tempfile
 
 from ocs_ci.framework import config as ocsci_config, config
 from ocs_ci.ocs import constants
+from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.catalog_source import CatalogSource
 from ocs_ci.ocs.utils import (
     get_non_acm_cluster_indexes,
@@ -318,6 +319,72 @@ def get_multicluster_upgrade_parametrizer():
     ]()
 
 
+def apply_acm_art_fbc_idms():
+    """
+    Apply ART FBC ImageDigestMirrorSet (acm-art-mirror) on the current cluster
+    and delete the ACM brew IDMS (acm-idms), which must not be present.
+
+    Each step is skipped (including waiting for the MachineConfigPools) if it is
+    already done: acm-art-mirror already exists, acm-idms does not exist.
+    The ART IDMS is applied first and the failure to apply it is not ignored,
+    so the existing ACM brew IDMS is kept if the ART IDMS can not be applied.
+
+    """
+    if OCP(
+        kind=constants.IMAGEDIGESTMIRRORSET,
+        resource_name=constants.ACM_ART_FBC_IDMS_NAME,
+    ).is_exist():
+        log.info(
+            f"ImageDigestMirrorSet {constants.ACM_ART_FBC_IDMS_NAME} already exists"
+        )
+    else:
+        exec_cmd(f"oc apply -f {constants.ACM_ART_FBC_IDMS_YAML}")
+        wait_for_machineconfigpool_status(node_type="all")
+        log.info(f"ImageDigestMirrorSet {constants.ACM_ART_FBC_IDMS_NAME} applied")
+    if OCP(
+        kind=constants.IMAGEDIGESTMIRRORSET,
+        resource_name=constants.ACM_BREW_IDMS_NAME,
+    ).is_exist():
+        exec_cmd(
+            f"oc delete {constants.IMAGEDIGESTMIRRORSET} {constants.ACM_BREW_IDMS_NAME}"
+        )
+        wait_for_machineconfigpool_status(node_type="all")
+        log.info(f"ImageDigestMirrorSet {constants.ACM_BREW_IDMS_NAME} deleted")
+
+
+def apply_acm_art_fbc_idms_to_acm_and_imported_clusters(cluster_names):
+    """
+    Apply ART FBC ImageDigestMirrorSet (acm-art-mirror) on all ACM clusters (active
+    and passive) and on the clusters imported to ACM, if the ACM hub is unreleased
+    and ART FBC flow is used (OCP 5.1 and higher).
+
+    Args:
+        cluster_names (list): names of the clusters imported to ACM
+
+    """
+    acm_indexes = get_all_acm_indexes()
+    acm_unreleased = False
+    for acm_index in acm_indexes:
+        with config.RunWithConfigContext(acm_index):
+            if config.ENV_DATA.get("acm_hub_unreleased") and is_acm_mce_art_fbc_flow():
+                acm_unreleased = True
+                break
+    if not acm_unreleased:
+        return
+    cluster_indexes = list(acm_indexes)
+    for cluster_name in cluster_names:
+        cluster_index = config.get_cluster_index_by_name(cluster_name)
+        if cluster_index not in cluster_indexes:
+            cluster_indexes.append(cluster_index)
+    for cluster_index in cluster_indexes:
+        log.info(
+            "Applying ART FBC ImageDigestMirrorSet on cluster "
+            f"{config.get_cluster_name_by_index(cluster_index)}"
+        )
+        with config.RunWithConfigContext(cluster_index):
+            apply_acm_art_fbc_idms()
+
+
 def create_mce_catsrc():
     """
     Create MCE CatalogSource in the marketplace namespace
@@ -330,17 +397,7 @@ def create_mce_catsrc():
     if art_fbc_flow:
         log.info("Creating ART FBC ImageDigestMirrorSet for ACM/MCE Deployment")
         # Failure to apply the ART IDMS is not ignored, the catalogsource is not created
-        # and the existing ACM brew IDMS is kept
-        exec_cmd(f"oc apply -f {constants.ACM_ART_FBC_IDMS_YAML}")
-        wait_for_machineconfigpool_status(node_type="all")
-        # ACM brew IDMS created by ocs-ci for earlier versions must not be present,
-        # delete it only after the ART IDMS was applied
-        exec_cmd(
-            f"oc delete {constants.IMAGEDIGESTMIRRORSET} "
-            f"{constants.ACM_BREW_IDMS_NAME} --ignore-not-found"
-        )
-        wait_for_machineconfigpool_status(node_type="all")
-        log.info("ART FBC ImageDigestMirrorSet applied")
+        apply_acm_art_fbc_idms()
     else:
         # if idms were not created during acm deployment, create it now
         log.info("Creating ImageDigestMirrorSet for ACM Deployment if not present")

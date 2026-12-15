@@ -3832,6 +3832,7 @@ MCE_CATALOGSOURCE_YAML = os.path.join(
 )
 ACM_BREW_IDMS_YAML = os.path.join(TEMPLATE_DIR, "acm-deployment", "acm_brew_idms.yaml")
 ACM_BREW_IDMS_NAME = "acm-idms"
+ACM_ART_FBC_IDMS_NAME = "acm-art-mirror"
 ACM_ART_FBC_IDMS_YAML = os.path.join(
     TEMPLATE_DIR, "acm-deployment", "acm_art_fbc_idms.yaml"
 )

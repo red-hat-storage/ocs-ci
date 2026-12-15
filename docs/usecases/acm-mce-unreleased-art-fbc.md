@@ -27,8 +27,10 @@ Released ACM/MCE are installed from the default catalog and are not affected.
 | IDMS | `acm-idms` (`acm_brew_idms.yaml`) | `acm-art-mirror` (`acm_art_fbc_idms.yaml`), existing `acm-idms` is deleted |
 | CatalogSource names | `acm-dev-catalog`, `mce-dev-catalog` | unchanged |
 
-The gate is `is_acm_mce_art_fbc_flow()` in `ocs_ci/utility/utils.py`:
-`get_semantic_ocp_version_from_config() >= 5.1`.
+The gate is `is_acm_mce_art_fbc_flow()` in `ocs_ci/utility/utils.py`: OCP version >= 5.1.
+In a multicluster run the OCP version of the active ACM hub cluster is used, so the hub and the managed
+clusters (for example a cluster where MCE is deployed) all get `acm-art-mirror` and none of them gets `acm-idms`,
+regardless of the cluster context the code runs in. In a single cluster run the OCP version of that cluster is used.
 
 ### Image tag and digest
 
@@ -60,13 +62,28 @@ quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc@sha256:<digest>
 
 `create_mce_catsrc()` (`ocs_ci/utility/multicluster.py`):
 
-1. applies `ocs_ci/templates/acm-deployment/acm_art_fbc_idms.yaml` (`acm-art-mirror`) and waits for the MachineConfigPools to be updated
-2. only then deletes the `acm-idms` IDMS (created by ocs-ci for earlier versions), if present, and waits for the MachineConfigPools again
+1. applies `ocs_ci/templates/acm-deployment/acm_art_fbc_idms.yaml` (`acm-art-mirror`) and waits for the MachineConfigPools to be updated, skipped if `acm-art-mirror` already exists
+2. only then deletes the `acm-idms` IDMS (created by ocs-ci for earlier versions) and waits for the MachineConfigPools again, skipped if `acm-idms` does not exist
+
+An already existing `acm-art-mirror` is not re-applied, so its content is not updated.
+When both IDMS are already in the expected state, no time is spent waiting for the MachineConfigPools.
 
 If applying `acm-art-mirror` fails, the error is raised, `acm-idms` is kept and the CatalogSource is not created.
 This applies to ACM and MCE installation and to MCE upgrade, which share `create_mce_catsrc()`.
 
 Other IDMS/ICSP on the cluster are not touched.
+
+### ACM clusters and clusters imported to ACM
+
+If the ACM hub is unreleased (`acm_hub_unreleased: true`) and the art-fbc flow is on, the same steps
+(`apply_acm_art_fbc_idms()`) are also run on all ACM clusters (active and passive) and on every cluster
+imported to the hub, before the import
+(`import_clusters_with_acm()` and `import_recovery_clusters_with_acm()` in `ocs_ci/ocs/acm/acm.py`).
+They then get `acm-art-mirror` and no `acm-idms`, even if no ACM/MCE is deployed on them.
+Clusters that already have `acm-art-mirror` are skipped.
+
+In a multicluster run with ACM cluster(s) the OCP version of the (first) ACM cluster decides if the art-fbc flow is used.
+If there is no ACM cluster in the run (for example MCE only), the OCP version of the current cluster is used.
 
 ---
 
