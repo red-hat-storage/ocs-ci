@@ -4,7 +4,6 @@ Test cases for RHSTOR-9642 StorageCluster Observability Monitoring.
 """
 
 import logging
-import math
 import re
 import pytest
 
@@ -24,7 +23,10 @@ logger = logging.getLogger(__name__)
 @skipif_managed_service
 @skipif_external_mode
 def test_storage_cluster_observability(cr_status_phase_prometheus):
-    """Validate StorageCluster health, CR status phase metrics, and Prometheus alert rules."""
+    """Validate StorageCluster health, CR status phase metrics, and Prometheus alert rules.
+
+    Requires PR1 (RHSTOR-9642 infrastructure PR) to be merged for fixture and helper definitions.
+    """
 
     cluster_namespace = config.ENV_DATA.get("cluster_namespace")
     assert cluster_namespace, "cluster_namespace not configured in ENV_DATA"
@@ -174,18 +176,19 @@ def test_storage_cluster_observability(cr_status_phase_prometheus):
             rule_severity == cr_config.severity
         ), f"Alert {cr_config.alert}: severity '{rule_severity}' != '{cr_config.severity}'"
 
-        rule_for = matching_rule.get("for", "")
+        rule_duration = matching_rule.get("duration")
         assert (
-            rule_for == "10m"
-        ), f"Alert {cr_config.alert}: duration '{rule_for}' != '10m'"
+            rule_duration == 600
+        ), f"Alert {cr_config.alert}: duration '{rule_duration}' != 600 (10m)"
 
-        rule_expr = matching_rule.get("expr", "")
+        rule_expr = matching_rule.get("query", "")
         assert (
             cr_config.metric in rule_expr
         ), f"Alert {cr_config.alert}: metric {cr_config.metric} not in expression"
+        primary_expr = re.split(r"\s+unless\s+", rule_expr, maxsplit=1)[0]
         assert (
-            "== 2" in rule_expr
-        ), f"Alert {cr_config.alert}: failure condition '== 2' not in expression"
+            "== 2" in primary_expr
+        ), f"Alert {cr_config.alert}: failure condition '== 2' not in primary expression"
 
         if cr_config.alert != "OCSCephClusterPhaseFailure":
             suppression_pattern = (
