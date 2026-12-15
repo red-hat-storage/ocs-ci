@@ -377,6 +377,12 @@ def apply_acm_art_fbc_idms_to_acm_and_imported_clusters(cluster_names):
         if cluster_index not in cluster_indexes:
             cluster_indexes.append(cluster_index)
     for cluster_index in cluster_indexes:
+        if config.clusters[cluster_index].DEPLOYMENT.get("disconnected", False):
+            log.info(
+                f"Skipping ART FBC ImageDigestMirrorSet on disconnected cluster "
+                f"{config.get_cluster_name_by_index(cluster_index)}"
+            )
+            continue
         log.info(
             "Applying ART FBC ImageDigestMirrorSet on cluster "
             f"{config.get_cluster_name_by_index(cluster_index)}"

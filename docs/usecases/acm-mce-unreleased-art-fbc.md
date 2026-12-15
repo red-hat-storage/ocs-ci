@@ -80,7 +80,9 @@ If the ACM hub is unreleased (`acm_hub_unreleased: true`) and the art-fbc flow i
 imported to the hub, before the import
 (`import_clusters_with_acm()` and `import_recovery_clusters_with_acm()` in `ocs_ci/ocs/acm/acm.py`).
 They then get `acm-art-mirror` and no `acm-idms`, even if no ACM/MCE is deployed on them.
-Clusters that already have `acm-art-mirror` are skipped.
+Clusters that already have `acm-art-mirror` are skipped, disconnected clusters are not touched.
+The tests that applied `acm-idms` to all clusters before the import (`test_acm_import`, `test_deploy_rdr`)
+skip it when the art-fbc flow is used.
 
 In a multicluster run with ACM cluster(s) the OCP version of the (first) ACM cluster decides if the art-fbc flow is used.
 If there is no ACM cluster in the run (for example MCE only), the OCP version of the current cluster is used.
