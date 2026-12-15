@@ -1,14 +1,6 @@
 """
-Day-2 Object Lock enablement testing for MCG/NooBaa via the ODF Console UI.
+Object Lock enablement testing for MCG/NooBaa via the ODF Console UI.
 
-A single comprehensive test that enables Object Lock day-2 through the UI and
-verifies, across both UI and the S3 API, old-vs-new object behavior, default
-retention inheritance, COMPLIANCE immutability, legal hold independence, default
-retention updates, and the OBC variants.
-
-Object uploads are done via the S3 API (reliable version-id capture) while the UI
-drives day-2 enablement, per-object retention/legal-hold actions, and read-back
-verification, matching each scenario's CLI/UI split.
 """
 
 import logging
@@ -91,13 +83,6 @@ class TestObjectLockDay2UI(MCGTest):
         """
         Register buckets (and OBCs) for Object-Lock-safe teardown.
 
-        For every registered resource the finalizer first strips lock settings from
-        the NooBaa DB (the only way to free COMPLIANCE objects), then empties the
-        bucket version by version, then deletes the resource itself -- the S3 bucket
-        via ``s3_delete_bucket``, or the OBC via its ObjectBucketClaim (which removes
-        the backing bucket). Every step is guarded and idempotent, so a mid-test
-        failure still cleans up.
-
         Returns:
             function: Call with (bucket_name, obc_name=None) to register a resource.
                 Pass obc_name for OBC-backed buckets so the claim is deleted.
@@ -120,20 +105,26 @@ class TestObjectLockDay2UI(MCGTest):
 
                 try:
                     all_versions = s3_list_object_versions(mcg_obj, bucket_name)
-                    for version in all_versions.get("Versions", []) + all_versions.get(
-                        "DeleteMarkers", []
-                    ):
+                except Exception as e:
+                    logger.warning(f"Listing versions for '{bucket_name}' failed: {e}")
+                    all_versions = {}
+
+                for version in all_versions.get("Versions", []) + all_versions.get(
+                    "DeleteMarkers", []
+                ):
+                    try:
                         s3_delete_object(
                             mcg_obj,
                             bucket_name,
                             version["Key"],
                             versionid=version["VersionId"],
                         )
-                except Exception as e:
-                    logger.warning(f"Emptying '{bucket_name}' failed: {e}")
+                    except Exception as e:
+                        logger.warning(
+                            f"Deleting version '{version['VersionId']}' of "
+                            f"'{version['Key']}' in '{bucket_name}' failed: {e}"
+                        )
 
-                # Delete the resource itself: an OBC via its claim (cascades to the
-                # backing bucket), otherwise the standalone S3 bucket.
                 try:
                     if obc_name:
                         OCP(
