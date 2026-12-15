@@ -467,3 +467,80 @@ def validate_no_prometheus_rule_failures(threading_lock=None):
 
     logger.info(f"prometheus rule failures check: {test_results}")
     return all(test_results.values())
+
+
+def get_cr_status_phase_metrics(prometheus, namespace=None):
+    """
+    Retrieve CR status phase metrics from Prometheus.
+
+    Args:
+        prometheus (PrometheusAPI): Prometheus API instance
+        namespace (str): Optional namespace to filter metrics (default: None)
+
+    Returns:
+        dict: Dictionary mapping metric names to query results.
+            Values are either:
+            - A list of series (query succeeded, metric may or may not exist)
+            - None (query failed due to exception)
+
+    """
+    result = {}
+    for cr in metrics.CR_STATUS_PHASES:
+        try:
+            query = cr.metric
+            if namespace:
+                query = f'{query}{{namespace="{namespace}"}}'
+            series = prometheus.query(query)
+            result[cr.metric] = series
+        except Exception as e:
+            logger.warning(f"Failed to query {cr.metric}: {e}")
+            result[cr.metric] = None
+    return result
+
+
+def validate_storage_cluster_health(namespace=None):
+    """
+    Validate StorageCluster phase and ReconcileComplete condition.
+
+    Args:
+        namespace (str): Optional namespace (default: None)
+
+    Returns:
+        list: Empty list if healthy, list of problem strings if issues found
+
+    """
+    problems = []
+    try:
+        if namespace is None:
+            namespace = config.ENV_DATA["cluster_namespace"]
+        ocp = OCP(kind=constants.STORAGECLUSTER, namespace=namespace)
+        clusters = ocp.get()
+        cluster_items = clusters.get("items", [])
+        if not cluster_items:
+            problems.append("No StorageCluster found")
+            return problems
+        if len(cluster_items) != 1:
+            problems.append(
+                f"Expected exactly 1 StorageCluster, found {len(cluster_items)}"
+            )
+            return problems
+        cluster = cluster_items[0]
+        status = cluster.get("status", {})
+        phase = status.get("phase")
+        if phase != constants.STATUS_READY:
+            problems.append(
+                f"StorageCluster phase is {phase}, expected {constants.STATUS_READY}"
+            )
+        conditions = status.get("conditions", [])
+        reconcile_condition = next(
+            (c for c in conditions if c.get("type") == "ReconcileComplete"), None
+        )
+        if not reconcile_condition:
+            problems.append("ReconcileComplete condition not found")
+        elif reconcile_condition.get("status") != "True":
+            problems.append(
+                f"ReconcileComplete condition status is {reconcile_condition.get('status')}, expected True"
+            )
+    except Exception as e:
+        problems.append(f"Error checking StorageCluster health: {e}")
+    return problems
