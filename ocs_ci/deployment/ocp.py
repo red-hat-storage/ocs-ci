@@ -9,13 +9,20 @@ import json
 import pytest
 import yaml
 
+from semantic_version import Version
+
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.openshift_ops import OCP
 from ocs_ci.utility import utils, templating, system, version
 from ocs_ci.utility.deployment import get_ocp_release_image
 from ocs_ci.deployment.disconnected import mirror_ocp_release_images
-from ocs_ci.utility.utils import create_directory_path, exec_cmd
+from ocs_ci.utility.utils import (
+    create_directory_path,
+    exec_cmd,
+    add_chrony_to_ocp_deployment,
+    get_ocp_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +133,24 @@ class OCPDeployment:
         with open(ssh_key, "r") as fs:
             lines = fs.readlines()
             return lines[0].rstrip("\n") if lines else ""
+
+    def configure_chrony(self):
+        """
+        Configure the chrony MachineConfig manifests with a dynamically
+        resolved NTP server. Common to any platform/deployment-type that
+        drops manifests into cluster_path/openshift before the installer
+        consumes them (e.g. vSphere UPI and IPI).
+
+        Assumes the installer manifests (self.cluster_path/openshift) have
+        already been generated.
+        """
+        if self.sno:
+            logger.info("Skipping chrony configuration for SNO deployment")
+            return
+        if Version.coerce(get_ocp_version()) < Version.coerce("4.5"):
+            logger.info("Skipping chrony configuration, not supported on OCP < 4.5")
+            return
+        add_chrony_to_ocp_deployment()
 
     def deploy_prereq(self):
         """
