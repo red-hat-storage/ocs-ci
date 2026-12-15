@@ -16,6 +16,7 @@ from ocs_ci.ocs.ocp import OCP
 from ocs_ci.deployment.metallb import MetalLBInstaller
 from ocs_ci.deployment.cnv import CNVInstaller
 from ocs_ci.deployment.deployment import Deployment
+from ocs_ci.deployment.mce import MCEInstaller
 from ocs_ci.ocs.acm_upgrade import ACMUpgrade
 from ocs_ci.framework.testlib import (
     skipif_ocs_version,
@@ -470,8 +471,12 @@ class OperatorUpgrade(ProviderUpgrade):
         This method is for acm operator upgrade
         """
         if not Deployment().acm_operator_installed():
-            log.info("ACM operator is unavailable")
-            log.info("Upgrade mce operator")
+            log.info("ACM operator is unavailable, upgrading standalone MCE")
+            try:
+                MCEInstaller().upgrade_mce()
+            except Exception as e:
+                log.error(f"MCE operator upgrade failed: {e}")
+            return
         try:
             self.acm_hub_upgrade_obj.run_upgrade()
         except Exception as e:
@@ -480,9 +485,7 @@ class OperatorUpgrade(ProviderUpgrade):
     def run_operators_upgrade(self):
         """
         This method is for upgrade of all operators required for provider clusters,
-        ACM, Metallb, Cnv, lso
-
-        To do: MCE
+        ACM/MCE, Metallb, Cnv, lso
 
         """
         try:
@@ -738,6 +741,9 @@ class ProviderClusterOperatorUpgrade(ProviderUpgrade):
             prune_old_df_repo_idms(force_delete_pods=True)
             # Bump OCS version on clients (catalog source only; channel unchanged per RHSTOR-8681)
             operator_upgrade.bump_ocs_version_on_clients()
+            # Upgrade ACM/MCE before OCS (which triggers OCP upgrade) so OLM doesn't
+            # block minor-version OCP upgrades due to the old MCE CSV's maxOpenShiftVersion
+            operator_upgrade.run_acm_operator_upgrade()
             ocs_upgrade.run_ocs_upgrade()
 
             hosted_clients = HostedClients()
