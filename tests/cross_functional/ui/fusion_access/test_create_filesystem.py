@@ -47,21 +47,33 @@ class TestFDFSANConnection(ManageTest):
     """
 
     @pytest.fixture(autouse=True)
-    def setup_san_cluster(self):
+    def setup_san_cluster(self, request):
         """
         Pre-setup for SAN cluster creation.
 
         Performs the following steps before test execution:
-        1. Sets the target namespace.
-        2. Reads the entitlement key.
-        3. Builds a base64-encoded auth string for cp.icr.io.
-        4. Constructs the docker config JSON.
-        5. Creates/updates the dockerconfigjson secret and
+        1. Clears any stale pre-upgrade LUN group cache entry so a failed
+           preparation cannot leave a usable identity for post-upgrade checks.
+        2. Sets the target namespace.
+        3. Reads the entitlement key.
+        4. Builds a base64-encoded auth string for cp.icr.io.
+        5. Constructs the docker config JSON.
+        6. Creates/updates the dockerconfigjson secret and
            verifies it exists.
-        6. Runs iSCSI LUN discovery on all worker nodes so that LUNs are visible
+        7. Runs iSCSI LUN discovery on all worker nodes so that LUNs are visible
            on the UI when the test runs.
 
+        Args:
+            request: Pytest request used to clear/repopulate the LUN group cache
         """
+        # Invalidate stale cache before fallible prep; repopulated only after
+        # successful verification in the test body.
+        request.config.cache.set(CACHE_KEY_LUN_GROUP, None)
+        logger.info(
+            f"Cleared pytest cache key '{CACHE_KEY_LUN_GROUP}' before "
+            "pre-upgrade SAN preparation"
+        )
+
         # Set target namespace
         ns = constants.IBM_STORAGE_SCALE_NAMESPACE
 

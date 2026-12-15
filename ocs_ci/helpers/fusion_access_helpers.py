@@ -26,8 +26,9 @@ def discover_and_login_san_iscsi_on_workers(wait_for_luns_seconds=120):
     Raises:
         ValueError: If san_iscsi_ip / san_iscsi_iqn are missing or invalid
     """
-    iscsi_ip = config.ENV_DATA.get("san_iscsi_ip")
-    iscsi_iqn = config.ENV_DATA.get("san_iscsi_iqn")
+    san_details = config.AUTH.get("san_details", {})
+    iscsi_ip = san_details.get("san_iscsi_ip")
+    iscsi_iqn = san_details.get("san_iscsi_iqn")
 
     if not re.fullmatch(r"[\d]{1,3}(\.[\d]{1,3}){3}", iscsi_ip or ""):
         raise ValueError(f"san_iscsi_ip '{iscsi_ip}' is not a valid IPv4 address")
@@ -41,7 +42,7 @@ def discover_and_login_san_iscsi_on_workers(wait_for_luns_seconds=120):
         f"| xargs -I {{}} -- oc debug {{}} -- bash -c "
         f'\'chroot /host iscsiadm -m discovery -t st -p "{iscsi_ip}"; '
         f'chroot /host iscsiadm --mode node --target "{iscsi_iqn}" '
-        f'--portal "{iscsi_ip}" -l\' 2> /dev/null',
+        f'--portal "{iscsi_ip}" -l || [ $? -eq 15 ]\' 2> /dev/null',
         shell=True,
         out_yaml_format=False,
         secrets=[iscsi_ip, iscsi_iqn],

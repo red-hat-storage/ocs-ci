@@ -77,6 +77,15 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info("Starting VirtualMachine Creation Test")
         logger.info("=" * 80)
 
+        # Invalidate stale cache before fallible prep; repopulated only after
+        # the VM reaches Running below.
+        request.config.cache.set(CACHE_KEY_VM_NAME, None)
+        request.config.cache.set(CACHE_KEY_VM_NAMESPACE, None)
+        logger.info(
+            f"Cleared pytest cache keys '{CACHE_KEY_VM_NAME}' and "
+            f"'{CACHE_KEY_VM_NAMESPACE}' before pre-upgrade VM preparation"
+        )
+
         logger.info("\nStep 1: Create new project")
         logger.info("-" * 80)
         project_obj = create_project()

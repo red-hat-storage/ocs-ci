@@ -9,7 +9,6 @@ Pre-upgrade tests must have recorded names in pytest cache.
 """
 
 import logging
-
 import pytest
 
 from ocs_ci.framework.pytest_customization.marks import (
@@ -23,10 +22,8 @@ from ocs_ci.framework.testlib import ManageTest, ui
 from ocs_ci.helpers.fusion_access_helpers import (
     discover_and_login_san_iscsi_on_workers,
 )
-from ocs_ci.ocs import constants
-from ocs_ci.ocs.ocp import OCP
+from ocs_ci.ocs.cnv.virtual_machine import VirtualMachine
 from ocs_ci.ocs.ui.page_objects.fusion_access_ui import FusionAccessUI
-from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +67,8 @@ class TestFilesystemPostFDFUpgrade(ManageTest):
         3. Navigate to Storage > External systems > SAN Storage.
         4. Assert Scale connection is green and the LUN group row is Healthy/OK.
         """
+        # Pre-upgrade clears this key before fallible prep and sets it only after
+        # successful verification, so a failed prep cannot leave a stale identity.
         lun_group_name = request.config.cache.get(CACHE_KEY_LUN_GROUP, None)
         assert lun_group_name, (
             "No pre-upgrade LUN group name in pytest cache; "
@@ -115,9 +114,11 @@ class TestVirtualMachinePostFDFUpgrade(ManageTest):
 
         Steps:
         1. Load VM name and namespace from pytest cache (set by pre-upgrade test).
-        2. Assert the VirtualMachine CR exists.
-        3. Wait until printableStatus is Running.
+        2. Construct VirtualMachine and assert the CR exists via get().
+        3. Wait until the VM reaches Running via wait_for_vm_status().
         """
+        # Pre-upgrade clears these keys before fallible prep and sets them only
+        # after the VM is Running, so a failed prep cannot leave a stale identity.
         vm_name = request.config.cache.get(CACHE_KEY_VM_NAME, None)
         namespace = request.config.cache.get(CACHE_KEY_VM_NAMESPACE, None)
         assert vm_name and namespace, (
@@ -129,27 +130,13 @@ class TestVirtualMachinePostFDFUpgrade(ManageTest):
             f"Post-FDF-upgrade: verifying VM '{vm_name}' in namespace '{namespace}'"
         )
 
-        vm_ocp = OCP(
-            kind=constants.VIRTUAL_MACHINE,
-            namespace=namespace,
-            resource_name=vm_name,
-        )
-        assert vm_ocp.is_exist(resource_name=vm_name), (
+        vm = VirtualMachine(vm_name=vm_name, namespace=namespace)
+        assert vm.get(), (
             f"VirtualMachine '{vm_name}' not found in namespace '{namespace}' "
             "after FDF upgrade"
         )
-
-        status = None
-        for sample in TimeoutSampler(timeout=600, sleep=15, func=vm_ocp.get):
-            status = (sample.get("status") or {}).get("printableStatus")
-            logger.info(f"VirtualMachine '{vm_name}' printableStatus={status}")
-            if status == constants.STATUS_RUNNING:
-                break
-
-        assert status == constants.STATUS_RUNNING, (
-            f"VirtualMachine '{vm_name}' in '{namespace}' is not Running after "
-            f"FDF upgrade (status={status})"
-        )
+        logger.info(f"Post-FDF-upgrade: waiting for VM '{vm_name}' to reach Running")
+        vm.wait_for_vm_status(timeout=600)
         logger.info(
             f"Post-FDF-upgrade: VM '{vm_name}' exists and is Running in '{namespace}'"
         )
