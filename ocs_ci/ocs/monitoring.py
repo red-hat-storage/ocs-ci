@@ -511,6 +511,8 @@ def validate_storage_cluster_health(namespace=None):
     """
     problems = []
     try:
+        if namespace is None:
+            namespace = config.ENV_DATA["cluster_namespace"]
         ocp = OCP(kind=constants.STORAGECLUSTER, namespace=namespace)
         clusters = ocp.get()
         cluster_items = clusters.get("items", [])
