@@ -4568,7 +4568,10 @@ MCG_CORE_SLIM_KNOWN_LEFTOVERS_DFBUGS_13253 = [
 # anywhere else.
 MCG_CORE_SLIM_KNOWN_LEFTOVER_DIRS_DFBUGS_13253 = [
     f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/.deps",
     f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/.deps",
+    f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/node_modules/heapdump/build/Release",
     f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/src-cpp",
     f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/tests",
 ]
