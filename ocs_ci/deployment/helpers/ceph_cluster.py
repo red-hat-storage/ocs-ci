@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import logging
@@ -10,7 +11,9 @@ from ocs_ci.deployment.baremetal import (
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.exceptions import CommandFailed
 from ocs_ci.ocs.node import get_nodes, get_node_internal_ip, Node
+from ocs_ci.ocs.ocp import OCP
 from ocs_ci.framework import config
+from ocs_ci.utility.utils import TimeoutSampler
 from ocs_ci.deployment.helpers.lso_helpers import add_disk_for_vsphere_platform
 
 logger = logging.getLogger(__name__)
@@ -506,8 +509,48 @@ def get_wipe_devices_from_other_clusters_flag():
         .get("managedResources", {})
         .get("cephCluster", {})
         .get("cleanupPolicy", {})
-        .get("wipeDevicesFromOtherClusters")
+        .get(constants.WIPE_DEVICES_FLAG)
     )
+
+
+def set_wipe_devices_from_other_clusters_flag(value, timeout=180):
+    """
+    Set the ``wipeDevicesFromOtherClusters`` flag on the StorageCluster CR and
+    wait for it to propagate to the CephCluster CR.
+
+    Args:
+        value (bool or None): The value to set. ``None`` removes the flag.
+        timeout (int): Time in seconds to wait for the CephCluster propagation
+
+    Raises:
+        TimeoutExpiredError: If the flag was not propagated to the CephCluster
+            within the timeout
+
+    """
+    from ocs_ci.ocs.resources.storage_cluster import get_storage_cluster
+
+    patch = {
+        "spec": {
+            "managedResources": {
+                "cephCluster": {"cleanupPolicy": {constants.WIPE_DEVICES_FLAG: value}}
+            }
+        }
+    }
+    logger.info(f"Setting StorageCluster {constants.WIPE_DEVICES_FLAG} to {value}")
+    assert get_storage_cluster().patch(
+        resource_name=constants.DEFAULT_STORAGE_CLUSTER,
+        params=json.dumps(patch),
+        format_type="merge",
+    ), f"Failed to set {constants.WIPE_DEVICES_FLAG} on the StorageCluster"
+
+    ceph_cluster = OCP(
+        kind=constants.CEPH_CLUSTER, namespace=config.ENV_DATA["cluster_namespace"]
+    )
+    for ceph_cluster_data in TimeoutSampler(timeout, 10, ceph_cluster.get):
+        cleanup_policy = ceph_cluster_data["items"][0]["spec"].get("cleanupPolicy", {})
+        if bool(cleanup_policy.get(constants.WIPE_DEVICES_FLAG)) == bool(value):
+            logger.info(f"CephCluster {constants.WIPE_DEVICES_FLAG} is {value}")
+            return
 
 
 def verify_no_wipe_devices_from_other_clusters():
