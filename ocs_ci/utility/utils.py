@@ -611,6 +611,8 @@ def run_cmd_multicluster(
         "i/o timeout",
         "websocket: close 1006",
         "Service Unavailable",
+        "connect: connection timed out",
+        "connect: connection refused",
     ),
 )
 def exec_cmd(
