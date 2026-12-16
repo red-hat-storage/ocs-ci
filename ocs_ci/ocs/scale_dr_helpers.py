@@ -66,6 +66,10 @@ MMEXPORTFS_FILESYSTEM_SECTIONS = (
     MMEXPORTFS_SG_DISKS,
 )
 
+# Field of an SG_DISKS row holding the NSD name, as in
+# ``%%home%%:60_SG_DISKS:lungroup1:1:localdisk_0x6005076810810...:``
+MMEXPORTFS_DISK_NAME_FIELD = 4
+
 # LocalDisk status.conditions[].type == "LocalDiskIO" reports its verdict through
 # the reason, not the type, so both values have to be matched on the reason.
 LOCALDISK_IO_CONDITION = "LocalDiskIO"
@@ -195,7 +199,9 @@ def validate_dr_labels(
         gpfs_cluster_id (str): Expected storageid prefix and dr-primary value.
             When None the prefix is only checked for not being a placeholder.
         check_dr_primary (bool): Whether the resource is expected to carry the
-            scale.spectrum.ibm.com/dr-primary label.
+            scale.spectrum.ibm.com/dr-primary label. The label holds the GPFS
+            cluster id of the site that is DR primary for the resource, so it
+            equals the local storageid prefix only on the primary site.
 
     Returns:
         dict: The DR labels found on the resource.
@@ -254,7 +260,12 @@ def validate_dr_labels(
                 f"{resource_description} is missing label "
                 f"{constants.VGR_DR_PRIMARY_LABEL}"
             )
-        if found_dr_primary != storage_id_prefix:
+        # On the site that is DR primary the label is the local GPFS cluster
+        # id, so it has to equal the storageid prefix. On the secondary the
+        # Scale operator writes a state instead of a cluster id, which is what
+        # a healthy standby site looks like after a relocate, so the equality
+        # can only be asserted when the label is a cluster id at all.
+        if found_dr_primary.isdigit() and found_dr_primary != storage_id_prefix:
             raise UnexpectedBehaviour(
                 f"{resource_description} has dr-primary {found_dr_primary} but "
                 f"its storageid prefix is {storage_id_prefix}"
@@ -523,8 +534,8 @@ def validate_filesystem_recovery_data(filesystem_names, gpfs_cluster_id=None):
     Raises:
         UnexpectedBehaviour: If an FSRD is mislabelled or describes the wrong
             filesystem.
-        ResourceWrongStatusException: If an FSRD was never exported or is
-            missing a required section.
+        ResourceWrongStatusException: If an FSRD was never exported, is
+            missing a required section, or lists a disk with no NSD name.
 
     """
     gpfs_cluster_id = gpfs_cluster_id or get_gpfs_cluster_id()
@@ -584,6 +595,23 @@ def validate_filesystem_recovery_data(filesystem_names, gpfs_cluster_id=None):
                 f"{described}, expected only {filesystem_name}"
             )
 
+        # A truncated SG_DISKS row still names the filesystem, so it satisfies
+        # the checks above while carrying no NSD at all. Without a disk name
+        # the recovery site has nothing to import, so the row is rejected here
+        # rather than silently dropped by get_mmexportfs_disks().
+        nameless_disk_rows = [
+            fields
+            for fields in sections[MMEXPORTFS_SG_DISKS]
+            if len(fields) <= MMEXPORTFS_DISK_NAME_FIELD
+            or not fields[MMEXPORTFS_DISK_NAME_FIELD]
+        ]
+        if nameless_disk_rows:
+            raise ResourceWrongStatusException(
+                f"{description} mmexportfs output has "
+                f"{len(nameless_disk_rows)} {MMEXPORTFS_SG_DISKS} row(s) with "
+                "no NSD name, the recovery site has no disk to import"
+            )
+
         logger.info(
             f"{description} is exported and carries all required sections "
             f"{list(MMEXPORTFS_REQUIRED_SECTIONS)}"
@@ -612,9 +640,10 @@ def get_mmexportfs_disks(filesystem_name):
     )
     sections = parse_mmexportfs(fsrd.get("spec", {}).get("mmexportfs", ""))
     return {
-        fields[4].replace("_", "-")
+        fields[MMEXPORTFS_DISK_NAME_FIELD].replace("_", "-")
         for fields in sections.get(MMEXPORTFS_SG_DISKS, [])
-        if len(fields) > 4
+        if len(fields) > MMEXPORTFS_DISK_NAME_FIELD
+        and fields[MMEXPORTFS_DISK_NAME_FIELD]
     }
 
 
@@ -754,9 +783,21 @@ def validate_dr_resource_parity(filesystem_names, storageclass_names):
                 "filesystems": validate_filesystem_dr_labels(
                     filesystem_names, gpfs_cluster_id=gpfs_cluster_id
                 ),
-                "storageclasses": validate_storageclass_dr_labels(
-                    storageclass_names, gpfs_cluster_id=gpfs_cluster_id
-                ),
+                # Keyed by StorageClass name, but holding the
+                # groupreplicationid of the filesystem it is backed by rather
+                # than the filesystem name. Two sites can name their
+                # filesystems identically while those filesystems are not the
+                # same one, and only the id pairs them.
+                "storageclasses": {
+                    storageclass_name: get_expected_group_replication_id(
+                        backing_filesystem
+                    )
+                    for storageclass_name, backing_filesystem in (
+                        validate_storageclass_dr_labels(
+                            storageclass_names, gpfs_cluster_id=gpfs_cluster_id
+                        ).items()
+                    )
+                },
                 "vgrcs": validate_volume_group_replication_class(
                     filesystem_names, gpfs_cluster_id=gpfs_cluster_id
                 ),
@@ -776,7 +817,7 @@ def validate_dr_resource_parity(filesystem_names, storageclass_names):
         )
 
     first_cluster, *other_clusters = list(per_cluster)
-    for resource_type in ("filesystems", "vgrcs"):
+    for resource_type in ("filesystems", "storageclasses", "vgrcs"):
         reference = per_cluster[first_cluster][resource_type]
         for cluster_name in other_clusters:
             compared = per_cluster[cluster_name][resource_type]
