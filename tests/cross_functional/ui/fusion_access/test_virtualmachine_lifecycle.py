@@ -21,6 +21,7 @@ from ocs_ci.framework.testlib import (
     ManageTest,
     ui,
 )
+from ocs_ci.deployment.cnv import CNVInstaller
 from ocs_ci.helpers.helpers import create_project, create_unique_resource_name
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.exceptions import CommandFailed
@@ -411,6 +412,9 @@ class TestVirtualMachineLifecycle(ManageTest):
             pexpect.spawn: The open pexpect child process, already at a shell
             prompt and ready to receive commands.
         """
+        # Download and extract the virtctl binary to bin_dir. Skips if already present.
+        CNVInstaller().download_and_extract_virtctl_binary()
+
         virtctl_console_cmd = f"virtctl console {vm_name} --namespace {namespace}"
         logger.info(f"Launching: {virtctl_console_cmd}")
 
