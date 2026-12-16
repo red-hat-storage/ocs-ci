@@ -98,21 +98,36 @@ def assert_vac(name, parameters, driver=constants.CEPHFS_PROVISIONER):
     assert vac["parameters"] == parameters, f"VAC {name} has {vac['parameters']}"
 
 
-def wait_for_provisioner_log(pattern, timeout=300):
-    """Waits until a CephFS provisioner log line matches the regex pattern."""
+def wait_for_provisioner_log(pattern, identifiers, start_time, timeout=300):
+    """Waits for a provisioner log line of this modification.
+
+    A line counts only if it matches the regex pattern, was logged since
+    start_time and mentions one of the identifiers (PVC name, PV name or volume
+    uuid), so lines of earlier parametrized cases or other PVCs are ignored.
+
+    Args:
+        pattern (str): Regex the log line must match
+        identifiers (list): Strings of which at least one must be in the line
+        start_time (float): time.time() taken right before the modification
+        timeout (int): Seconds to wait
+    """
 
     def found():
+        since = f"{int(time.time() - start_time) + 10}s"
         for prov_pod in get_cephfsplugin_provisioner_pods():
             output = get_pod_logs(
                 prov_pod.name,
                 namespace=config.ENV_DATA["cluster_namespace"],
                 all_containers=True,
-                since="30m",
+                since=since,
                 grep=pattern,
                 regex=True,
+                case_senitive=True,
+                first_match_only=False,
             )
-            if output and output.strip():
-                return True
+            for line in (output or "").splitlines():
+                if any(identifier in line for identifier in identifiers):
+                    return True
         return False
 
     TimeoutSampler(timeout, 10, found).wait_for_func_value(True)
@@ -498,11 +513,20 @@ class TestCephFSVACMDSPin(ManageTest):
         wait_for_dir_pin(direct_mount_pod, base_path, 1)
 
         logger.test_step(f"Point the PVC to the invalid VAC {parameters}")
+        modify_start = time.time()
         helpers.patch_pvc_vac(pvc_obj, vac_invalid)
 
         logger.test_step("Verify the PVC is Infeasible and the provisioner logs it")
         helpers.wait_for_modify_status(pvc_obj, "Infeasible", vac_invalid)
-        wait_for_provisioner_log("InvalidArgument")
+        wait_for_provisioner_log(
+            "InvalidArgument",
+            identifiers=[
+                pvc_obj.name,
+                pvc_obj.backed_pv,
+                pvc_obj.get_cephfs_subvolume_name.replace("csi-vol-", ""),
+            ],
+            start_time=modify_start,
+        )
         time.sleep(30)
         modify = helpers.get_pvc_status(pvc_obj).get("modifyVolumeStatus", {})
         assert modify.get("status") == "Infeasible", "Infeasible PVC was retried"

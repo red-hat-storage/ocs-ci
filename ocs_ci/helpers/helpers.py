@@ -8440,7 +8440,21 @@ def create_direct_mount_pod():
     if tools_spec.get("serviceAccountName"):
         pod_dict["spec"]["serviceAccountName"] = tools_spec["serviceAccountName"]
     pod_obj = pod.Pod(**pod_dict)
-    pod_obj.create()
+    try:
+        pod_obj.create()
+    except Exception:
+        # create() creates the pod and then reloads it; if the reload fails
+        # the caller never receives the pod, so remove the privileged pod here
+        logger.exception(
+            f"Failed to create direct-mount pod {pod_dict['metadata']['name']}, "
+            "deleting it"
+        )
+        exec_cmd(
+            f"oc delete pod {pod_dict['metadata']['name']} "
+            f"-n {pod_dict['metadata']['namespace']} --ignore-not-found --wait=false",
+            ignore_error=True,
+        )
+        raise
     return pod_obj
 
 
