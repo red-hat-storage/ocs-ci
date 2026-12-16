@@ -1937,6 +1937,20 @@ ALERT_MDSXATTR = "CephXattrSetLatency"
 ALERT_CEPHX_KEY_GENERATION_FAILED = "CephxKeyGenerationFailed"
 OCS_CEPHX_DAEMON_KEY_ROTATION_MISMATCH_METRIC = "ocs_cephx_daemon_key_rotation_mismatch"
 CEPHX_CREATED_WITH_FEATURES_ANNOTATION = "ocs.openshift.io/created-with-cephx-features"
+ALERT_OCSCephBlockPoolPhaseFailure = "OCSCephBlockPoolPhaseFailure"
+ALERT_OCSCephBlockPoolRadosNamespacePhaseFailure = (
+    "OCSCephBlockPoolRadosNamespacePhaseFailure"
+)
+ALERT_OCSCephFilesystemPhaseFailure = "OCSCephFilesystemPhaseFailure"
+ALERT_OCSCephFilesystemSubVolumeGroupPhaseFailure = (
+    "OCSCephFilesystemSubVolumeGroupPhaseFailure"
+)
+ALERT_OCSCephClusterPhaseFailure = "OCSCephClusterPhaseFailure"
+ALERT_OCSCephNFSPhaseFailure = "OCSCephNFSPhaseFailure"
+ALERT_OCSCephNVMeOFGatewayPhaseFailure = "OCSCephNVMeOFGatewayPhaseFailure"
+ALERT_OCSCephRBDMirrorPhaseFailure = "OCSCephRBDMirrorPhaseFailure"
+ALERT_OCSCephObjectStoreUserPhaseFailure = "OCSCephObjectStoreUserPhaseFailure"
+ALERT_OCSNooBaaPhaseFailure = "OCSNooBaaPhaseFailure"
 CEPHX_CREATED_AT_DF_VERSION_ANNOTATION = "ocs.openshift.io/created-at-df-version"
 DESIRED_CEPHX_KEY_GEN_ENV = "DESIRED_CEPHX_KEY_GEN"
 DEFAULT_DESIRED_CEPHX_KEY_GEN = 2
