@@ -17,7 +17,10 @@ from ocs_ci.ocs import constants
 from ocs_ci.ocs.cluster import is_hci_provider_cluster
 from ocs_ci.ocs.ui.page_objects.alerting import Runbook
 from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
-from ocs_ci.utility.version import get_semantic_running_odf_version, get_semantic_version
+from ocs_ci.utility.version import (
+    get_semantic_running_odf_version,
+    get_semantic_version,
+)
 
 
 logger = logging.getLogger(__name__)
