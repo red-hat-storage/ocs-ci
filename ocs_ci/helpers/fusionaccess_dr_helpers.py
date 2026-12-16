@@ -25,9 +25,7 @@ from ocs_ci.framework import config
 from ocs_ci.helpers import dr_helpers
 from ocs_ci.helpers.cnv_helpers import (
     cal_md5sum_vm,
-    check_fio_status,
     run_dd_io,
-    run_fio,
 )
 from ocs_ci.ocs import constants, defaults
 from ocs_ci.ocs.dr.dr_workload import validate_data_integrity
@@ -37,6 +35,7 @@ from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.drpc import DRPC
 from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
 from ocs_ci.utility.retry import retry
+from ocs_ci.utility.utils import run_cmd
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +59,19 @@ APPSET_APP_TYPES = (APP_TYPE_APPSET_VM, APP_TYPE_BUSYBOX_APPSET)
 # expresses the RPO - has to be zero for every protected application.
 ZERO_RPO_SCHEDULING_INTERVALS = ("0m", "0")
 
-# systemd unit name used for the continuously running VM IO workload
+# Name used to derive the file/script/pid paths of the continuously running
+# VM IO loop (see start_continuous_vm_io)
 CONTINUOUS_IO_SERVICE_NAME = "fusionaccess_dr_io"
+
+# Paths used by the continuous IO loop inside the VM. The DR CNV workloads
+# boot a Cirros guest, which has no package manager, no systemd and no
+# qemu-guest-agent, so the generic fio/systemd based helpers in
+# ocs_ci.helpers.cnv_helpers (used by other, non-DR CNV tests) cannot be
+# reused here. A plain busybox-compatible shell loop with dd, backgrounded
+# over SSH with nohup, is used instead - see _start_continuous_dd_io_loop.
+CONTINUOUS_IO_SCRIPT_PATH = f"/tmp/{CONTINUOUS_IO_SERVICE_NAME}.sh"
+CONTINUOUS_IO_PID_FILE = f"/tmp/{CONTINUOUS_IO_SERVICE_NAME}.pid"
+CONTINUOUS_IO_LOG_PATH = f"/tmp/{CONTINUOUS_IO_SERVICE_NAME}.log"
 
 # Number of 1KiB blocks written by dd for every data baseline file in a VM
 DD_IO_BLOCK_COUNT = "10240"
@@ -295,22 +305,75 @@ def switch_to_app_primary(app):
     return primary_cluster
 
 
-def start_continuous_vm_io(apps, runtime=86400, size="1G", rate="1m"):
+def _start_continuous_dd_io_loop(vm_obj, file_path, size, interval, username=None):
     """
-    Start a never ending FIO workload inside every VM based application.
+    Launch a never ending dd based IO loop on a VM, detached from the SSH
+    session with ``nohup`` so it keeps running after that session ends.
 
-    The IO is run from a systemd unit configured with ``Restart=always`` so it
-    survives the VM restarts that happen on every relocation and keeps the
-    cluster under load for the whole duration of the test. That is why this
-    only has to be called once, before the first relocation: ``run_fio`` reads
-    the guest OS from the VM spec, a query bound to the cluster the VM object
-    was built against, so it must run while the VMs are still on that cluster.
+    This does not survive the VM being recreated, which is what happens on
+    every relocation - Cirros has no systemd (or any other init system) to
+    restart it on boot, so the loop has to be relaunched with this function
+    again after every relocation. See :func:`start_continuous_vm_io`.
+
+    Args:
+        vm_obj (obj): The virtual machine object.
+        file_path (str): Full path of the file the loop repeatedly overwrites.
+        size (str): Number of 1KiB blocks dd writes on every iteration.
+        interval (int): Seconds to sleep between iterations.
+        username (str, optional): SSH username, see :func:`verify_continuous_vm_io`.
+
+    """
+    loop_script = (
+        "while true; do "
+        f"dd if=/dev/urandom of={file_path} bs=1024 count={size} 2>/dev/null; "
+        f"sleep {interval}; "
+        "done"
+    )
+    vm_obj.run_ssh_cmd(
+        f"printf '%s' '{loop_script}' > {CONTINUOUS_IO_SCRIPT_PATH}",
+        username=username,
+    )
+    vm_obj.run_ssh_cmd(
+        f"nohup sh {CONTINUOUS_IO_SCRIPT_PATH} > {CONTINUOUS_IO_LOG_PATH} 2>&1 & "
+        f"echo $! > {CONTINUOUS_IO_PID_FILE}",
+        username=username,
+    )
+
+
+def _check_continuous_dd_io_status(vm_obj, username=None):
+    """
+    Check whether the loop started by :func:`_start_continuous_dd_io_loop` is
+    still running.
+
+    Args:
+        vm_obj (obj): The virtual machine object.
+        username (str, optional): SSH username, see :func:`verify_continuous_vm_io`.
+
+    Returns:
+        bool: True if the loop's process is still alive, False otherwise
+
+    """
+    output = vm_obj.run_ssh_cmd(
+        f"kill -0 $(cat {CONTINUOUS_IO_PID_FILE}) && echo RUNNING",
+        username=username,
+    )
+    return "RUNNING" in output
+
+
+def start_continuous_vm_io(apps, size=DD_IO_BLOCK_COUNT, interval=5):
+    """
+    Start a never ending dd based IO workload inside every VM based application.
+
+    The loop is backgrounded with ``nohup`` so it keeps running after this
+    function's SSH session ends, keeping the cluster under load. It does not
+    survive the VM being recreated, which happens on every relocation, so
+    this has to be called again after every relocation, not just once before
+    the first one - see :func:`_start_continuous_dd_io_loop`.
 
     Args:
         apps (list): List of FusionAccessDRApp instances
-        runtime (int): FIO runtime in seconds for a single service invocation
-        size (str): Size of the FIO test file inside the VM
-        rate (str): IO rate limit passed to FIO
+        size (str): Number of 1KiB blocks dd writes on every loop iteration
+        interval (int): Seconds to sleep between loop iterations
 
     """
     vm_apps = [app for app in apps if app.is_vm]
@@ -318,20 +381,19 @@ def start_continuous_vm_io(apps, runtime=86400, size="1G", rate="1m"):
     with config.RunWithConfigContext(config.cur_index):
         for app in vm_apps:
             switch_to_app_primary(app)
-            logger.info(f"Starting FIO service on VM of application {app}")
-            run_fio(
+            logger.info(f"Starting continuous dd IO loop on VM of application {app}")
+            _start_continuous_dd_io_loop(
                 vm_obj=app.vm_obj,
+                file_path=f"/{CONTINUOUS_IO_SERVICE_NAME}.dat",
                 size=size,
-                runtime=runtime,
-                rate=rate,
-                filename=f"/{CONTINUOUS_IO_SERVICE_NAME}.dat",
-                fio_service_name=CONTINUOUS_IO_SERVICE_NAME,
+                interval=interval,
+                username=app.vm_username,
             )
 
 
 def verify_continuous_vm_io(apps, stage):
     """
-    Verify the continuous FIO workload is still running inside every VM.
+    Verify the continuous dd IO workload is still running inside every VM.
 
     The VM username is passed explicitly. Letting it be looked up from the VM
     spec would run an ``oc`` query bound to the cluster the VM object was built
@@ -349,16 +411,15 @@ def verify_continuous_vm_io(apps, stage):
         for app in [app for app in apps if app.is_vm]:
             switch_to_app_primary(app)
             try:
-                io_running = check_fio_status(
+                io_running = _check_continuous_dd_io_status(
                     vm_obj=app.vm_obj,
-                    fio_service_name=CONTINUOUS_IO_SERVICE_NAME,
                     username=app.vm_username,
                 )
             except CommandFailed as ex:
-                # systemctl status exits non zero for a unit which is not active
+                # kill -0 exits non zero when the loop's process is gone
                 logger.error(
                     f"Could not read the status of the {CONTINUOUS_IO_SERVICE_NAME} "
-                    f"service on VM {app.workload.vm_name} of application {app}: {ex}"
+                    f"IO loop on VM {app.workload.vm_name} of application {app}: {ex}"
                 )
                 io_running = False
             logger.assertion(
@@ -513,15 +574,73 @@ def verify_app_resources_deleted(app, timeout=1800):
     )
 
 
-def relocate_app(app):
+def cleanup_released_pvs(apps):
     """
-    Relocate a single application to its current secondary managed cluster.
+    Delete every PV left Released in the namespace of every app, on the
+    current cluster, working around a known IBM Storage Scale CSI driver bug.
+
+    The CSI provisioner's DeleteVolume call for a PV backed by a global VGR's
+    external replication always fails with "unable to get filesystem Name for
+    FsUUID", so the PV is left Released forever after its PVC is deleted
+    instead of being garbage collected. The known workaround is to strip the
+    PV's finalizers and delete it directly.
 
     Args:
-        app (FusionAccessDRApp): Application to relocate
+        apps (list): List of FusionAccessDRApp instances
+
+    """
+    namespaces = {app.namespace for app in apps}
+    pv_ocp = OCP(kind=constants.PV)
+    pvs = pv_ocp.get(dont_raise=True, silent=True) or {}
+    for pv in pvs.get("items", []):
+        claim_ref = pv.get("spec", {}).get("claimRef") or {}
+        if claim_ref.get("namespace") not in namespaces:
+            continue
+        if pv.get("status", {}).get("phase") != constants.STATUS_RELEASED:
+            continue
+        pv_name = pv["metadata"]["name"]
+        # Re-check right before acting: the CSI provisioner keeps retrying
+        # DeleteVolume in the background and may succeed on its own between
+        # listing PVs above and getting here, so the PV may already be gone
+        # or no longer Released by now: This is known bug in CNSA and until we get it using the WA
+        current_pv = pv_ocp.get(resource_name=pv_name, dont_raise=True, silent=True)
+        if not current_pv:
+            logger.info(f"PV {pv_name} is already gone; skipping")
+            continue
+        if current_pv.get("status", {}).get("phase") != constants.STATUS_RELEASED:
+            logger.info(f"PV {pv_name} is no longer Released; skipping")
+            continue
+        logger.info(
+            f"PV {pv_name} ({claim_ref.get('namespace')}/{claim_ref.get('name')}) "
+            f"is stuck Released due to a known CNSA bug; stripping its "
+            f"finalizers and deleting it"
+        )
+        run_cmd(  # IgnoreDeprecation
+            f"oc patch pv {pv_name} --type=merge "
+            f'-p \'{{"metadata":{{"finalizers":null}}}}\''
+        )
+        run_cmd(
+            f"oc delete pv {pv_name} --wait=false --ignore-not-found"
+        )  # IgnoreDeprecation
+
+
+def initiate_relocate_app(app):
+    """
+    Patch the DRPC of a single application to Relocate, without waiting for
+    it to complete.
+
+    Every application protected in a Fusion Access Metro-DR cycle shares the
+    same underlying IBM Storage Scale filesystem/global VGR, which only
+    relocates once every DRPC referencing it has been patched to Relocate -
+    waiting for one application's DRPC to settle before patching the next
+    would deadlock forever. Use :func:`relocate_dr_apps`, which calls this for
+    every application first and only then waits for each DRPC to settle.
+
+    Args:
+        app (FusionAccessDRApp): Application to initiate the relocation of
 
     Returns:
-        tuple: (old primary cluster name, new primary cluster name)
+        tuple: (old primary cluster name, new primary cluster name, DRPC object)
 
     """
     old_primary = get_app_primary_cluster(app)
@@ -533,28 +652,51 @@ def relocate_app(app):
         namespace=app.namespace,
         workload_type=app.workload_type,
         workload_placement_name=app.placement_name,
+        wait_for_relocate=False,
     )
     if app.is_discovered_app:
-        # Discovered Apps are not reconciled by ACM, the resources on the old
-        # primary have to be removed by the test, which dr_helpers.relocate()
-        # does when it is handed the workload instance.
         relocate_kwargs.update(
             discovered_apps=True,
             old_primary=old_primary,
             workload_instance=app.workload,
         )
-    dr_helpers.relocate(**relocate_kwargs)
-    return old_primary, target_cluster
+    drpc_obj = dr_helpers.relocate(**relocate_kwargs)
+    return old_primary, target_cluster, drpc_obj
 
 
 def relocate_dr_apps(apps, cycle):
     """
     Run one complete relocation cycle for every protected application.
 
-    Each application is relocated to its current secondary cluster, the
-    resources are verified to be gone from the cluster it came from and to be
-    running on the cluster it moved to, and the DRPC is verified to settle in
-    the ``Completed`` progression state.
+    Every application's DRPC is patched to Relocate first; only once all of
+    them have been patched does this wait for each to reach the Relocating
+    phase - see :func:`initiate_relocate_app` for why. Discovered Apps are not
+    reconciled by ACM: Ramen parks their DRPC progression at
+    WaitForUserToCleanUp until the test removes the resources from the old
+    primary, which ``dr_helpers.do_discovered_apps_cleanup()`` does (without
+    waiting for it to complete). That cleanup has to run before waiting for
+    the Relocating phase below, not after, since the DRPC can never reach it
+    otherwise. Just like the Relocate patches, the deletion is triggered for
+    every Discovered App first and only then waited on (via
+    :func:`verify_app_resources_deleted`, further below): all of them share
+    the same underlying replication, which only demotes once every
+    application's resources have been deleted from the old primary, so
+    waiting on one before the rest have even been deleted would deadlock.
+
+    Before verifying resources are gone from the old primary, and again
+    before verifying they are running on the new primary, every global VGR
+    there is also confirmed to have reached the role CNSA sets on it (its
+    ``spec.replicationState`` and ``dr-state`` label - see
+    :func:`verify_vgr_labels`) and then patched with
+    :func:`update_vgr_status_state` on CNSA's behalf - see that function's
+    docstring for why skipping this step leaves the PVCs stuck Terminating
+    forever. Only after the old primary's VGR is confirmed Secondary are its
+    applications' resources waited on to actually disappear, which is also
+    what unblocks the Discovered Apps' deletion triggered above - waiting on
+    it any earlier would hit the same deadlock. The resources are then
+    verified to be gone from the cluster it came from and to be running on
+    the cluster it moved to, and the DRPC is verified to settle in the
+    ``Completed`` progression state.
 
     Args:
         apps (list): List of FusionAccessDRApp instances
@@ -570,26 +712,84 @@ def relocate_dr_apps(apps, cycle):
         f"Relocation cycle {cycle}: relocating {len(apps)} applications from "
         f"{old_primary} to {new_primary}"
     )
+    drpc_objs = {}
     for app in apps:
-        app_old_primary, app_new_primary = relocate_app(app)
+        app_old_primary, app_new_primary, drpc_obj = initiate_relocate_app(app)
         assert (app_old_primary, app_new_primary) == (old_primary, new_primary), (
             f"Application {app} is not placed like the other protected applications, "
             f"it was relocated from {app_old_primary} to {app_new_primary} while the "
             f"rest moved from {old_primary} to {new_primary}"
         )
+        drpc_objs[app] = drpc_obj
+
+    logger.info(
+        f"Relocation cycle {cycle}: running post relocate cleanup on {old_primary}"
+    )
+    discovered_apps = [app for app in apps if app.is_discovered_app]
+    for app in discovered_apps:
+        # Waits for the DRPC's WaitForUserToCleanUp progression itself, then
+        # triggers removal of the application's resources from old_primary,
+        # without waiting for it to complete - see the docstring above for
+        # why every Discovered App's deletion must be triggered before any of
+        # them are waited on.
+        dr_helpers.do_discovered_apps_cleanup(
+            drpc_name=app.placement_name,
+            old_primary=old_primary,
+            workload_namespace=app.workload.workload_namespace,
+            workload_dir=app.workload.workload_dir,
+            vrg_name=app.workload.discovered_apps_placement_name,
+            wait_for_completion=False,
+        )
+    logger.info(
+        f"Relocation cycle {cycle}: waiting for every DRPC to reach the Relocating phase"
+    )
+    for app, drpc_obj in drpc_objs.items():
+        logger.info(
+            f"Wait for {constants.DRPC}: {drpc_obj.resource_name} to reach "
+            f"{constants.STATUS_RELOCATING} phase"
+        )
+        drpc_obj.wait_for_phase(constants.STATUS_RELOCATING, timeout=1200, sleep=15)
+
     verify_drpc_relocate_consensus(apps, new_primary)
+
+    logger.info(
+        f"Relocation cycle {cycle}: unblocking VGR secondary transition on {old_primary}"
+    )
+    config.switch_to_cluster_by_name(old_primary)
+    for vgr in get_global_vgrs():
+        vgr_name = vgr["metadata"]["name"]
+        retry(AssertionError, tries=10, delay=5, backoff=1)(
+            _assert_vgr_spec_replication_state
+        )(vgr_name, constants.VGR_STATE_SECONDARY)
+        retry(AssertionError, tries=40, delay=15, backoff=1)(verify_vgr_labels)(
+            vgr_name, dr_state="unmounted", dr_primary=None
+        )
+        update_vgr_status_state(vgr_name, state=constants.VGR_STATE_SECONDARY)
+        verify_vgr_replication_state(vgr_name, constants.VGR_STATE_SECONDARY)
 
     logger.info(
         f"Relocation cycle {cycle}: verifying resources are removed from {old_primary}"
     )
-    config.switch_to_cluster_by_name(old_primary)
     for app in apps:
         verify_app_resources_deleted(app)
+    cleanup_released_pvs(apps)
+
+    logger.info(
+        f"Relocation cycle {cycle}: unblocking VGR primary transition on {new_primary}"
+    )
+    config.switch_to_cluster_by_name(new_primary)
+    for vgr in get_global_vgrs():
+        vgr_name = vgr["metadata"]["name"]
+        retry(AssertionError, tries=40, delay=15, backoff=1)(
+            verify_vgr_replication_state
+        )(vgr_name, constants.VGR_STATE_PRIMARY)
+        retry(AssertionError, tries=40, delay=15, backoff=1)(verify_vgr_labels)(
+            vgr_name, dr_state="active", dr_primary=None
+        )
 
     logger.info(
         f"Relocation cycle {cycle}: verifying applications are running on {new_primary}"
     )
-    config.switch_to_cluster_by_name(new_primary)
     for app in apps:
         verify_app_resources_created(app)
     verify_vrg_data_conditions(apps, stage=f"relocation {cycle}")
@@ -830,8 +1030,12 @@ def verify_relocation_prerequisites(apps, source_cluster, recovery_cluster):
     """
     Verify the state expected before the first Relocate: the workloads run on
     the source cluster, whose global VGRs are Primary and whose VRGs are
-    DataReady and DataProtected, while the global VGRs of the recovery cluster
-    are Secondary.
+    DataReady and DataProtected.
+
+    The recovery cluster has no global VGR at all at this point - CNSA only
+    creates it once a Relocate/Failover actually moves a workload there, so
+    unlike ``verify_vgr_roles`` (which runs after a relocation has happened)
+    this does not check the recovery cluster's VGR state.
 
     Args:
         apps (list): List of FusionAccessDRApp instances
@@ -843,10 +1047,7 @@ def verify_relocation_prerequisites(apps, source_cluster, recovery_cluster):
 
     """
     with config.RunWithConfigContext(config.cur_index):
-        for cluster_name, role in (
-            (source_cluster, constants.VGR_STATE_PRIMARY),
-            (recovery_cluster, constants.VGR_STATE_SECONDARY),
-        ):
+        for cluster_name, role in ((source_cluster, constants.VGR_STATE_PRIMARY),):
             config.switch_to_cluster_by_name(cluster_name)
             vgrs = get_global_vgrs()
             assert vgrs, f"No global VGR found on cluster {cluster_name}"
@@ -1125,6 +1326,26 @@ def get_vgr_replication_state(
     return state
 
 
+def _assert_vgr_spec_replication_state(vgr_name, state):
+    """
+    Assert a VGR's ``spec.replicationState`` matches ``state``, for use with
+    :func:`ocs_ci.utility.retry.retry` while CNSA/Ramen propagate the role
+    requested by the DRPC action into the VGR's spec.
+
+    Args:
+        vgr_name (str): Name of the VGR
+        state (str): Expected replicationState, Primary or Secondary
+
+    Raises:
+        AssertionError: If spec.replicationState does not match yet
+
+    """
+    actual = get_vgr_replication_state(vgr_name)
+    assert (
+        actual.lower() == state.lower()
+    ), f"VGR {vgr_name} spec.replicationState is {actual!r}, not {state} yet"
+
+
 def _normalize_vgr_state(state):
     """
     Map a VGR state to its canonical spelling, ignoring the case.
@@ -1232,6 +1453,17 @@ def update_vgr_status_state(
 
     The command is run through :class:`OCP`, so it goes to the cluster of the
     current context in a multicluster run.
+
+    ``csi-addons-controller-manager`` is the controller that normally
+    reconciles a VGR's status once CNSA confirms, through the ``dr-state``
+    label (see :func:`verify_vgr_labels`), that a site is prepared for a new
+    role. It is scaled to 0 replicas in this environment, so that
+    confirmation never reaches Ramen, which then never clears the
+    ``pvc-vr-protection`` finalizer of the PVCs backed by the VGR, leaving
+    them stuck Terminating forever. Until CNSA/that controller handles this
+    itself, the test has to patch the status subresource manually on its
+    behalf - call this only after :func:`verify_vgr_labels` has confirmed
+    CNSA actually prepared the site for the role being set here.
 
     Args:
         vgr_name (str): Name of the VGR

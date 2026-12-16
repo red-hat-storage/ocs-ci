@@ -3,6 +3,7 @@ import logging
 import pytest
 
 from ocs_ci.deployment.cnv import CNVInstaller
+from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import (
     fusion_access_required,
     mdr,
@@ -80,7 +81,8 @@ class TestFusionAccessMultipleRelocationCycles:
 
         """
         logger.test_step("Download the virtctl binary used to reach the VMs")
-        CNVInstaller().download_and_extract_virtctl_binary()
+        with config.RunWithPrimaryConfigContext():
+            CNVInstaller().download_and_extract_virtctl_binary()
 
         logger.test_step(
             "Deploy ApplicationSet VM, Discovered Apps VM, Recipe protected "
@@ -126,8 +128,15 @@ class TestFusionAccessMultipleRelocationCycles:
             current_site = fa_dr_helpers.relocate_dr_apps(apps, cycle)
 
             logger.test_step(
-                f"Relocation {cycle}/{RELOCATION_CYCLES}: verify IO is still "
-                f"running on {current_site}"
+                f"Relocation {cycle}/{RELOCATION_CYCLES}: restart the continuous "
+                f"IO workload on every VM, since relocation recreates the VM "
+                f"and does not preserve the previous loop's process"
+            )
+            fa_dr_helpers.start_continuous_vm_io(apps)
+
+            logger.test_step(
+                f"Relocation {cycle}/{RELOCATION_CYCLES}: verify IO is running "
+                f"on {current_site}"
             )
             fa_dr_helpers.verify_continuous_vm_io(apps, stage=f"relocation {cycle}")
 

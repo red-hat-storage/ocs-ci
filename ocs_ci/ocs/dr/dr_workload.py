@@ -1236,6 +1236,12 @@ class CnvWorkload(DRWorkload):
 
         """
         self._deploy_prereqs()
+        # VirtualMachine()/VirtualMachineInstance() pin the active cluster
+        # context at construction time, and every oc command issued through
+        # them afterwards is forced back to that pinned context. The VM only
+        # ever lives on the preferred primary managed cluster, so switch
+        # there before building vm_obj.
+        config.switch_to_cluster_by_name(self.preferred_primary_cluster)
         self.vm_obj = VirtualMachine(
             vm_name=self.vm_name, namespace=self.workload_namespace
         )

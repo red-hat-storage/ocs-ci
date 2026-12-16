@@ -8183,6 +8183,7 @@ def create_workload_factory():
         switch_ctx=None,
         skip_mirroring_validation=False,
         custom_sc=False,
+        workload_key_suffix="",
     ):
         """
         Args:
@@ -8196,6 +8197,10 @@ def create_workload_factory():
             skip_mirroring_validation (bool): If True, skip mirroring status validation after deployment.
                 Useful when deploying multiple workloads and validation will be done later.
             custom_sc (bool): True to create and use custom Pool and Storage Class
+            workload_key_suffix (str): Suffix appended to the ENV_DATA workload
+                dictionary key, e.g. "_fusion_access" to look up
+                "dr_workload_subscription_fusion_access" instead of
+                "dr_workload_subscription"
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -8224,7 +8229,9 @@ def create_workload_factory():
             ) or (not is_mdr_specific):
                 workload_key = "dr_workload_subscription_placement"
                 workload_key += f"_{interface}"
-            workload_details = ocsci_config.ENV_DATA[workload_key][index]
+            workload_details = ocsci_config.ENV_DATA[workload_key + workload_key_suffix][
+                index
+            ]
             workload = BusyBox(
                 workload_details=workload_details,
                 workload_dir=workload_details["workload_dir"],
@@ -8254,7 +8261,9 @@ def create_workload_factory():
                 ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
             ) or (not is_mdr_specific):
                 workload_key += f"_{interface}"
-            workload_details = ocsci_config.ENV_DATA[workload_key][index]
+            workload_details = ocsci_config.ENV_DATA[workload_key + workload_key_suffix][
+                index
+            ]
             workload = BusyBox_AppSet(
                 workload_dir=workload_details["workload_dir"],
                 workload_pod_count=workload_details["pod_count"],
@@ -8315,6 +8324,7 @@ def create_workload_factory():
         switch_ctx=None,
         skip_mirroring_validation=False,
         custom_sc=False,
+        workload_key_suffix="",
     ):
         return _create_resources(
             num_of_subscription,
@@ -8324,6 +8334,7 @@ def create_workload_factory():
             switch_ctx,
             skip_mirroring_validation,
             custom_sc,
+            workload_key_suffix,
         )
 
     return factory, _teardown
@@ -8478,6 +8489,7 @@ def cnv_dr_workload(request):
         num_of_vm_appset_push=0,
         num_of_vm_appset_pull=0,
         vm_type=constants.VM_VOLUME_PVC,
+        workload_key_suffix="",
     ):
         """
         Args:
@@ -8485,6 +8497,10 @@ def cnv_dr_workload(request):
             num_of_vm_appset_push (int): Number of ApplicationSet Push type workload to be created
             num_of_vm_appset_pull (int): Number of ApplicationSet Pull type workload to be created
             vm_type (str): Vm type that needs to be created
+            workload_key_suffix (str): Suffix appended to the ENV_DATA workload
+                dictionary key, e.g. "_fusion_access" to look up
+                "dr_cnv_workload_appset_pull_fusion_access" instead of
+                "dr_cnv_workload_appset_pull"
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -8546,7 +8562,9 @@ def cnv_dr_workload(request):
 
         for workload_type, data_key, num_of_vm in workload_types[vm_type]:
             for index in range(num_of_vm):
-                workload_details = ocsci_config.ENV_DATA[data_key][index]
+                workload_details = ocsci_config.ENV_DATA[data_key + workload_key_suffix][
+                    index
+                ]
                 workload = CnvWorkload(
                     workload_type=workload_type,
                     workload_dir=workload_details["workload_dir"],
@@ -8613,6 +8631,7 @@ def discovered_apps_dr_workload(request):
         multi_ns=False,
         workloads=None,
         custom_sc=False,
+        workload_key_suffix="",
     ):
         """
         Args:
@@ -8623,6 +8642,10 @@ def discovered_apps_dr_workload(request):
             multi_ns (bool): True for Multi Namespace
             custom_sc (bool): False by default, will create and use custom Pool and Storage Class
                 when set to True for discovered apps workload
+            workload_key_suffix (str): Suffix appended to the ENV_DATA workload
+                dictionary key, e.g. "_fusion_access" to look up
+                "dr_workload_discovered_apps_rbd_fusion_access" instead of
+                "dr_workload_discovered_apps_rbd"
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -8653,7 +8676,7 @@ def discovered_apps_dr_workload(request):
             else:
                 workload_key = "dr_workload_discovered_apps_mongodb_rbd"
 
-        workload_details_list = ocsci_config.ENV_DATA[workload_key]
+        workload_details_list = ocsci_config.ENV_DATA[workload_key + workload_key_suffix]
         if pvc_interface == constants.CEPHBLOCKPOOL:
             pvc_type = constants.RBD_INTERFACE
         elif pvc_interface == constants.CEPHFILESYSTEM:
@@ -8738,7 +8761,7 @@ def discovered_apps_dr_workload(request):
 
         if bool(recipe):
             for index in range(recipe):
-                workload_details = ocsci_config.ENV_DATA[workload_key][index]
+                workload_details = workload_details_list[index]
                 workload_namespace = (
                     create_unique_resource_name("workload-rp", "dist")[:20]
                     + "-"
@@ -8845,6 +8868,7 @@ def discovered_apps_dr_workload_cnv(request):
         shared_drpc_protection=False,
         vm_type=constants.VM_VOLUME_PVC,
         dr_policy_name=None,
+        workload_key_suffix="",
     ):
         """
         Args:
@@ -8857,6 +8881,10 @@ def discovered_apps_dr_workload_cnv(request):
                                         a workload using the existing DRPC in the same namespace
             vm_type (str): VM deployment type
             dr_policy_name (str): Name of the DRPolicy to use. If None, uses the default.
+            workload_key_suffix (str): Suffix appended to the ENV_DATA workload
+                dictionary key, e.g. "_fusion_access" to look up
+                "dr_cnv_discovered_apps_fusion_access" instead of
+                "dr_cnv_discovered_apps"
         Raises:
             ResourceNotDeletedException: In case workload resources are not deleted
 
@@ -8876,6 +8904,7 @@ def discovered_apps_dr_workload_cnv(request):
             workload_key = "dr_cnv_discovered_apps_shared"
         if custom_sc:
             workload_key = "dr_cnv_discovered_apps_using_custom_pool_and_sc"
+        workload_key += workload_key_suffix
 
         for index in range(pvc_vm):
             workload_details = ocsci_config.ENV_DATA[workload_key][index]

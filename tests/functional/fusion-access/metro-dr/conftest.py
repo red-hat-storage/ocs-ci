@@ -11,8 +11,52 @@ from ocs_ci.helpers.fusionaccess_dr_helpers import (
     FusionAccessDRApp,
 )
 from ocs_ci.ocs import constants
+from ocs_ci.ocs.ocp import OCP
+from ocs_ci.ocs.utils import get_non_acm_cluster_config
+from ocs_ci.utility.utils import run_cmd
 
 logger = logging.getLogger(__name__)
+
+
+@pytest.fixture(autouse=True)
+def cnv_hyperconverged_installed_on_fusionaccess_dr_clusters():
+    """
+    Skip Fusion Access Metro-DR tests if the HyperConverged CR
+    (hyperconvergeds.hco.kubevirt.io) is not present on every Fusion Access
+    managed cluster, since every test in this directory deploys CNV VM
+    workloads.
+
+    """
+    missing = []
+    restore_index = config.cur_index
+    try:
+        for cluster_config in get_non_acm_cluster_config():
+            cluster_name = cluster_config.ENV_DATA.get("cluster_name")
+            config.switch_ctx(cluster_config.MULTICLUSTER["multicluster_index"])
+            hco_obj = OCP(
+                kind=constants.HYPERCONVERGED,
+                namespace=constants.CNV_NAMESPACE,
+            )
+            if not hco_obj.is_exist(resource_name=constants.KUBEVIRT_HYPERCONVERGED):
+                logger.info(
+                    f"HyperConverged resource '{constants.KUBEVIRT_HYPERCONVERGED}' "
+                    f"not found on cluster '{cluster_name}'"
+                )
+                missing.append(cluster_name)
+            else:
+                logger.info(
+                    f"HyperConverged resource '{constants.KUBEVIRT_HYPERCONVERGED}' "
+                    f"found on cluster '{cluster_name}'"
+                )
+    finally:
+        config.switch_ctx(restore_index)
+
+    if missing:
+        pytest.skip(
+            f"HyperConverged resource '{constants.KUBEVIRT_HYPERCONVERGED}' "
+            f"(hyperconvergeds.hco.kubevirt.io) is not present on managed "
+            f"cluster(s): {', '.join(missing)}"
+        )
 
 
 def pytest_collection_modifyitems(items):
@@ -38,6 +82,7 @@ def pytest_collection_modifyitems(items):
 
 @pytest.fixture()
 def fusionaccess_dr_workloads(
+    request,
     cnv_dr_workload,
     discovered_apps_dr_workload_cnv,
     discovered_apps_dr_workload,
@@ -54,8 +99,93 @@ def fusionaccess_dr_workloads(
     cases can drive all of them through one uniform interface.
 
     Teardown of the deployed workloads is handled by the wrapped fixtures.
+    Every Fusion Access Metro-DR application is protected by a single, global,
+    externally managed VolumeGroupReplication (see fusionaccess_dr_helpers),
+    which has no functioning controller to confirm a PVC is safe to garbage
+    collect. Because of that, a PVC that was (re)created on a managed cluster
+    by a DR relocation - rather than by the application's own ACM Subscription
+    - is never picked up by ACM's Subscription garbage collection, so the
+    wrapped fixtures' teardown can wait forever for a PVC deletion that was
+    never actually requested. Separately, CnvWorkload.delete_workload() does
+    not reliably delete the VM itself for ApplicationSet based apps, leaving
+    the wrapped teardown waiting on its pod indefinitely. An extra finalizer
+    is registered here that explicitly requests deletion (without waiting -
+    the wrapped fixtures' teardown already waits) of every VM and PVC of
+    every deployed application, on every managed cluster, as a Fusion Access
+    specific safety net.
 
     """
+    apps = []
+
+    def _patch_stuck_pvs_and_delete_pvcs(namespace):
+        """
+        Strip the finalizers off any PV stuck Terminating/Released whose PVC
+        in ``namespace`` is itself stuck Terminating, then re-delete the PVC.
+
+        Left over from a previous run whose owning VRG/controller is gone and
+        will never confirm the PV is safe to release - same root cause as the
+        docstring above.
+
+        """
+        pvc_ocp = OCP(kind=constants.PVC, namespace=namespace)
+        pv_ocp = OCP(kind=constants.PV)
+        pvcs = pvc_ocp.get(dont_raise=True, silent=True) or {}
+        for pvc in pvcs.get("items", []):
+            pvc_name = pvc["metadata"]["name"]
+            if not pvc["metadata"].get("deletionTimestamp"):
+                continue
+            pv_name = pvc.get("spec", {}).get("volumeName")
+            if not pv_name:
+                continue
+            pv = pv_ocp.get(resource_name=pv_name, dont_raise=True, silent=True)
+            if not pv:
+                continue
+            pv_phase = pv.get("status", {}).get("phase")
+            pv_terminating = bool(pv["metadata"].get("deletionTimestamp"))
+            if pv_phase != constants.STATUS_RELEASED and not pv_terminating:
+                continue
+            logger.info(
+                f"PVC {pvc_name} in {namespace} is stuck Terminating and its "
+                f"PV {pv_name} is stuck {pv_phase or 'Terminating'}; stripping "
+                f"the PV's finalizers and re-deleting the PVC"
+            )
+            run_cmd(  # IgnoreDeprecation
+                f"oc patch pv {pv_name} --type=merge "
+                f'-p \'{{"metadata":{{"finalizers":null}}}}\''
+            )
+            run_cmd(  # IgnoreDeprecation
+                f"oc delete pvc {pvc_name} -n {namespace} --wait=false "
+                f"--ignore-not-found"
+            )
+
+    def _force_delete_app_resources():
+        namespaces = {app.namespace for app in apps}
+        vm_namespaces = {app.namespace for app in apps if app.is_vm}
+        if not namespaces:
+            return
+        restore_index = config.cur_index
+        try:
+            for cluster in get_non_acm_cluster_config():
+                config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+                for namespace in vm_namespaces:
+                    # The wrapped fixtures' CnvWorkload.delete_workload() does
+                    # not reliably delete the VM itself for ApplicationSet
+                    # based apps, leaving it running forever and the wrapped
+                    # teardown waiting on its pod indefinitely.
+                    run_cmd(  # IgnoreDeprecation
+                        f"oc delete {constants.VIRTUAL_MACHINE} --all "
+                        f"-n {namespace} --wait=false --ignore-not-found"
+                    )
+                for namespace in namespaces:
+                    run_cmd(  # IgnoreDeprecation
+                        f"oc delete pvc --all -n {namespace} --wait=false "
+                        f"--ignore-not-found"
+                    )
+                    _patch_stuck_pvs_and_delete_pvcs(namespace)
+        finally:
+            config.switch_ctx(restore_index)
+
+    request.addfinalizer(_force_delete_app_resources)
 
     def factory(
         num_of_appset_push_vm=0,
@@ -87,8 +217,6 @@ def fusionaccess_dr_workloads(
             list: FusionAccessDRApp objects, one per deployed application
 
         """
-        apps = []
-
         num_of_appset_vm = num_of_appset_push_vm + num_of_appset_pull_vm
         if num_of_appset_vm:
             logger.info(
@@ -100,6 +228,7 @@ def fusionaccess_dr_workloads(
                 num_of_vm_appset_push=num_of_appset_push_vm,
                 num_of_vm_appset_pull=num_of_appset_pull_vm,
                 vm_type=vm_type,
+                workload_key_suffix="_fusion_access",
             )
             apps.extend(
                 FusionAccessDRApp(workload, APP_TYPE_APPSET_VM)
@@ -112,7 +241,9 @@ def fusionaccess_dr_workloads(
                 f"workloads of type {vm_type}"
             )
             discovered_vm_workloads = discovered_apps_dr_workload_cnv(
-                pvc_vm=num_of_discovered_vm, vm_type=vm_type
+                pvc_vm=num_of_discovered_vm,
+                vm_type=vm_type,
+                workload_key_suffix="_fusion_access",
             )
             apps.extend(
                 FusionAccessDRApp(workload, APP_TYPE_DISCOVERED_VM)
@@ -128,6 +259,7 @@ def fusionaccess_dr_workloads(
                 kubeobject=0,
                 recipe=num_of_recipe_apps,
                 pvc_interface=pvc_interface,
+                workload_key_suffix="_fusion_access",
             )
             apps.extend(
                 FusionAccessDRApp(workload, APP_TYPE_DISCOVERED_RECIPE)
@@ -142,6 +274,7 @@ def fusionaccess_dr_workloads(
                 num_of_subscription=num_of_busybox_apps,
                 num_of_appset=0,
                 pvc_interface=pvc_interface,
+                workload_key_suffix="_fusion_access",
             )
             apps.extend(
                 FusionAccessDRApp(workload, APP_TYPE_BUSYBOX_SUBSCRIPTION)
