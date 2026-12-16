@@ -8216,6 +8216,16 @@ def create_workload_factory():
             ocs_version = version.get_semantic_ocs_version_from_config()
             appset_model = "pull" if ocs_version >= version.VERSION_4_16 else "push"
 
+        # Capture baseline replaying count before deploying so the mirroring
+        # check can tolerate pre-existing images from other workloads.
+        baseline_replaying = {}
+        if (
+            ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
+            and pvc_interface == constants.CEPHBLOCKPOOL
+            and not skip_mirroring_validation
+        ):
+            baseline_replaying = dr_helpers.get_replaying_images_count()
+
         for index in range(num_of_subscription):
             workload_key = "dr_workload_subscription"
             is_mdr_specific = ocsci_config.ENV_DATA.get(workload_key, False)
@@ -8281,7 +8291,10 @@ def create_workload_factory():
             and pvc_interface == constants.CEPHBLOCKPOOL
             and not skip_mirroring_validation
         ):
-            dr_helpers.wait_for_mirroring_status_ok(replaying_images=total_pvc_count)
+            dr_helpers.wait_for_mirroring_status_ok(
+                replaying_images=total_pvc_count,
+                baseline_replaying_images=baseline_replaying,
+            )
         return instances
 
     def _teardown():

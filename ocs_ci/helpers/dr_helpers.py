@@ -502,16 +502,19 @@ def check_mirroring_status_ok(
     replaying_groups=None,
     cephblockpoolradosns=None,
     storageclient_uid=None,
+    baseline_replaying_images=0,
 ):
     """
     Check if mirroring status has health OK and expected number of replaying images and groups.
 
     Args:
-        replaying_images (int): Expected number of images in replaying state
+        replaying_images (int): Expected number of NEW images in replaying state (excluding baseline)
         replaying_groups (int): Expected number of groups in replaying state.
             Applicable when CG is enabled.
         cephblockpoolradosns (string): The name of the cephblockpoolradosnamespace
         storageclient_uid(string): The uid of the storageclient in the client cluster where the application is running.
+        baseline_replaying_images (int): Pre-existing replaying images count before workload deployment.
+            The check verifies current == baseline + replaying_images. Default is 0.
             Applicable for provider - client configuration.
 
     Returns:
@@ -599,19 +602,24 @@ def check_mirroring_status_ok(
             return False
 
     if replaying_images:
+        # Expected total = new workload images + pre-existing baseline images.
+        # Using a baseline allows the check to tolerate other workloads already
+        # mirroring on the cluster (e.g. VM workloads from a parallel test).
+        expected_total = replaying_images + baseline_replaying_images
         # Replaying images count can be higher due to presence of dummy images
         # This does not apply for clusters with ODF 4.12 and above.
         # See https://bugzilla.redhat.com/show_bug.cgi?id=2132359
         if ocs_version >= version.VERSION_4_12:
-            expected_value = [replaying_images]
+            expected_value = [expected_total]
         else:
-            expected_value = range(replaying_images, replaying_images + 3)
+            expected_value = range(expected_total, expected_total + 3)
 
         current_value = mirroring_status.get("states").get("replaying")
 
         if current_value not in expected_value:
             logger.warning(
-                f"Unexpected states. Current replaying count is {current_value} but expected {expected_value}"
+                f"Unexpected states. Current replaying count is {current_value} but expected "
+                f"{expected_value} (baseline={baseline_replaying_images}, new={replaying_images})"
             )
             # Continue test if the bug https://issues.redhat.com/browse/DFBUGS-1525 is hit
             current_stopped_value = mirroring_status.get("states").get("stopped")
@@ -619,11 +627,13 @@ def check_mirroring_status_ok(
             if current_stopped_value in expected_value:
                 logger.warning("Counting 'stopped' value due to the bug DFBUGS-1525")
                 return True
-            # Fail fast if count exceeds expected range - indicates leftover resources
+            # Fail fast if count exceeds expected range - indicates more leftover resources
+            # than accounted for in the baseline
             if current_value > max(expected_value):
                 raise UnexpectedBehaviour(
-                    f"Replaying count ({current_value}) exceeds expected ({max(expected_value)}). "
-                    f"Clean up leftover DRPCs and namespaces before retrying."
+                    f"Replaying count ({current_value}) exceeds expected ({max(expected_value)}) "
+                    f"(baseline={baseline_replaying_images}, new={replaying_images}). "
+                    f"Re-capture the baseline or clean up leftover DRPCs and namespaces."
                 )
             return False
 
@@ -642,18 +652,97 @@ def check_mirroring_status_ok(
     return True
 
 
+def get_replaying_images_count():
+    """
+    Get the current replaying images count per non-ACM cluster.
+
+    Used to capture a baseline before deploying new workloads so that
+    wait_for_mirroring_status_ok can tolerate pre-existing mirroring images
+    from other workloads already running on the cluster.
+
+    Returns:
+        dict: Mapping of cluster_name to current replaying images count.
+            Returns 0 for any cluster where the count cannot be determined.
+    """
+    restore_index = config.cur_index
+    dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
+    if dr_cluster_relations:
+        non_acm_cluster_config = get_non_acm_cluster_and_non_provider_cluster_config()
+    else:
+        non_acm_cluster_config = get_non_acm_cluster_config()
+
+    baseline = {}
+    for cluster in non_acm_cluster_config:
+        config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+        cluster_name = cluster.ENV_DATA["cluster_name"]
+        try:
+            ocs_version = version.get_semantic_ocs_version_from_config()
+            if ocs_version >= version.VERSION_4_19:
+                rns_names = [
+                    item["metadata"]["name"]
+                    for item in ocp.OCP(
+                        kind=constants.CEPHBLOCKPOOLRADOSNS,
+                        namespace=config.ENV_DATA["cluster_namespace"],
+                    ).get()["items"]
+                ]
+                cephbpradosns = next(
+                    (n for n in rns_names if "-builtin-implicit" in n), None
+                )
+                if not cephbpradosns:
+                    raise ValueError(
+                        "builtin-implicit CephBlockPoolRadosNamespace not found"
+                    )
+                cbp_obj = ocp.OCP(
+                    kind=constants.CEPHBLOCKPOOLRADOSNS,
+                    namespace=config.ENV_DATA["cluster_namespace"],
+                    resource_name=cephbpradosns,
+                )
+            else:
+                cbp_obj = ocp.OCP(
+                    kind=constants.CEPHBLOCKPOOL,
+                    resource_name=constants.DEFAULT_CEPHBLOCKPOOL,
+                    namespace=config.ENV_DATA["cluster_namespace"],
+                )
+            summary = (
+                cbp_obj.get()
+                .get("status", {})
+                .get("mirroringStatus", {})
+                .get("summary", {})
+            )
+            count = summary.get("states", {}).get("replaying") or 0
+            baseline[cluster_name] = count
+            logger.info(f"Baseline replaying images on {cluster_name}: {count}")
+        except Exception as exc:
+            logger.warning(
+                f"Could not get baseline replaying count for {cluster_name}: {exc}, defaulting to 0"
+            )
+            baseline[cluster_name] = 0
+
+    config.switch_ctx(restore_index)
+    return baseline
+
+
 def wait_for_mirroring_status_ok(
-    replaying_images=None, replaying_groups=None, timeout=900
+    replaying_images=None,
+    replaying_groups=None,
+    timeout=900,
+    baseline_replaying_images=None,
 ):
     """
     Wait for mirroring status to reach health OK and expected number of replaying
     images and groups for each of the ODF cluster.
 
     Args:
-        replaying_images (int): Expected number of images in replaying state
+        replaying_images (int): Expected number of NEW images in replaying state
+            (images added by the current workload deployment, excluding baseline).
         replaying_groups (int): Expected number of groups in replaying state.
             Applicable when CG is enabled.
         timeout (int): time in seconds to wait for mirroring status reach OK
+        baseline_replaying_images (dict): Mapping of cluster_name to pre-existing
+            replaying images count captured before workload deployment via
+            get_replaying_images_count(). When provided, the check verifies that
+            current == baseline[cluster] + replaying_images, allowing other
+            workloads already mirroring on the cluster to coexist with the test.
 
     Returns:
         bool: True if status contains expected health and states values
@@ -675,8 +764,13 @@ def wait_for_mirroring_status_ok(
         non_acm_cluster_config = get_non_acm_cluster_config()
     for cluster in non_acm_cluster_config:
         config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+        cluster_name = cluster.ENV_DATA["cluster_name"]
+        cluster_baseline = 0
+        if baseline_replaying_images:
+            cluster_baseline = baseline_replaying_images.get(cluster_name, 0)
         logger.info(
-            f"Validating mirroring status on cluster {cluster.ENV_DATA['cluster_name']}"
+            f"Validating mirroring status on cluster {cluster_name} "
+            f"(baseline={cluster_baseline}, expected_new={replaying_images})"
         )
         sample = TimeoutSampler(
             timeout=timeout,
@@ -684,11 +778,12 @@ def wait_for_mirroring_status_ok(
             func=check_mirroring_status_ok,
             replaying_images=replaying_images,
             replaying_groups=replaying_groups,
+            baseline_replaying_images=cluster_baseline,
         )
         if not sample.wait_for_func_status(result=True):
             error_msg = (
                 "The mirroring status does not have expected values within the time"
-                f" limit on cluster {cluster.ENV_DATA['cluster_name']}"
+                f" limit on cluster {cluster_name}"
             )
             logger.error(error_msg)
             raise TimeoutExpiredError(error_msg)
