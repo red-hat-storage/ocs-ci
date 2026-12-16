@@ -16,7 +16,6 @@ import time
 import uuid
 import pytest
 import yaml
-from selenium.webdriver.common.by import By
 
 from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import (
@@ -51,8 +50,6 @@ from ocs_ci.utility.utils import TimeoutSampler, ceph_health_check, exec_cmd
 logger = logging.getLogger(__name__)
 
 VAC_CREATE_PATH = "/k8s/cluster/storage.k8s.io~v1~VolumeAttributesClass/~new"
-YAML_EDITOR_LOCATOR = (".monaco-editor", By.CSS_SELECTOR)
-YAML_CREATE_BUTTON_LOCATOR = ("#save-changes", By.CSS_SELECTOR)
 SET_EDITOR_TEXT_JS = "window.monaco.editor.getModels()[0].setValue(arguments[0]);"
 
 
@@ -73,10 +70,10 @@ class VolumeAttributesClassUI(BaseUI):
         logger.info(f"Create VolumeAttributesClass {name} via the console YAML editor")
         self.driver.get(f"{get_ocp_url().strip()}{VAC_CREATE_PATH}")
         self.page_has_loaded()
-        self.wait_for_element_to_be_present(YAML_EDITOR_LOCATOR, timeout=60)
+        self.wait_for_element_to_be_present(self.vac_loc["vac_yaml_editor"], timeout=60)
         self.driver.execute_script(SET_EDITOR_TEXT_JS, yaml.safe_dump(manifest))
         self.take_screenshot("vac_yaml_filled")
-        self.do_click(YAML_CREATE_BUTTON_LOCATOR)
+        self.do_click(self.vac_loc["vac_create_button"])
         # a successful create redirects to the details page of the new resource
         self.wait_for_endswith_url(f".*{re.escape(name)}$")
         self.take_screenshot("vac_created")

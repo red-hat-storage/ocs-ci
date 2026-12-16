@@ -203,6 +203,9 @@ class BaseUI:
         self.storage_cluster_loc = self.deep_get(
             locators_for_current_ocp_version(), "storage_cluster"
         )
+        self.vac_loc = self.deep_get(
+            locators_for_current_ocp_version(), "volume_attributes_class"
+        )
         self._locator_fallback = None
 
     @property
