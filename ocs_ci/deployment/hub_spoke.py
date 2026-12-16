@@ -89,6 +89,7 @@ from ocs_ci.utility.utils import (
     wait_for_machineconfigpool_status,
     get_server_version,
     get_registry_svc,
+    skipif_ocs_version,
 )
 from ocs_ci.utility.aws import AWS, get_unused_vpc_cidr, get_cluster_region
 from botocore.exceptions import ClientError
@@ -7509,12 +7510,8 @@ class SpokeODF(SpokeOCP, ABC):
             get_autodistributed_volumegroup_snapshot_classes()
         )
 
-        # External-mode client mTLS material (opt-in via ENV_DATA client_mtls).
-        # Generated once here so the same CA/SAN wires both the provider-side
-        # StorageConsumer and the client-side StorageClient.
-        consumer_mtls_kwargs = {}
-        client_mtls_kwargs = None
-        if config.ENV_DATA.get("client_mtls"):
+        # mTLS is the default for ODF 5.1+ providers.
+        if skipif_ocs_version(">=5.1"):
             logger.test_step("Generating client mTLS material")
             client_san = f"{storage_consumer_name}.client.ocs.openshift.io"
             client_cert_valid_days = config.ENV_DATA.get("client_mtls_valid_days", 365)
@@ -7545,6 +7542,9 @@ class SpokeODF(SpokeOCP, ABC):
                 "client_cert_secret_name": f"{storage_consumer_name}-mtls-client-cert",
                 "server_ca_configmap_name": f"{storage_consumer_name}-provider-ca",
             }
+        else:
+            consumer_mtls_kwargs = {}
+            client_mtls_kwargs = None
 
         start_time = time.time()
         storage_consumer_obj = create_storage_consumer_on_default_cluster(
