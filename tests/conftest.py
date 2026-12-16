@@ -11302,6 +11302,13 @@ def setup_cnv(request):
         if not cnv_obj.post_install_verification():
             installed = True
             cnv_obj.deploy_cnv()
+        else:
+            # deploy_cnv() downloads the virtctl binary as part of the install.
+            # When CNV is already deployed we skip deploy_cnv(), so virtctl has
+            # to be fetched explicitly - otherwise every VM SSH/console call
+            # fails with FileNotFoundError.
+            log.info("CNV is already installed, making sure virtctl is available")
+            get_virtctl_tool()
 
     finally:
 
