@@ -13,6 +13,7 @@ from ocs_ci.framework.pytest_customization.marks import blue_squad, polarion_id
 from ocs_ci.framework.testlib import tier2, skipif_managed_service, skipif_external_mode
 from ocs_ci.ocs import constants, monitoring, metrics
 from ocs_ci.ocs.ocp import OCP
+from ocs_ci.ocs.resources.storage_cluster import verify_storage_cluster
 
 
 logger = logging.getLogger(__name__)
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 @tier2
 @skipif_managed_service
 @skipif_external_mode
-def test_storage_cluster_observability(cr_status_phase_prometheus):
+def test_storage_cluster_observability(prometheus_session):
     """Validate StorageCluster health, CR status phase metrics, and Prometheus alert rules.
 
     Requires PR1 (RHSTOR-9642 infrastructure PR) to be merged for fixture and helper definitions.
@@ -34,44 +35,36 @@ def test_storage_cluster_observability(cr_status_phase_prometheus):
 
     noobaa_disabled = config.COMPONENTS.get("disable_noobaa", False)
 
-    sc_problems = monitoring.validate_storage_cluster_health(
-        namespace=cluster_namespace
-    )
-    assert not sc_problems, f"StorageCluster health failed: {sc_problems}"
+    verify_storage_cluster(namespace=cluster_namespace)
 
-    ceph_ocp = OCP(kind=constants.CEPH_CLUSTER, namespace=cluster_namespace)
-    ceph_items = ceph_ocp.get().get("items", [])
-    assert len(ceph_items) > 0, "No CephCluster found"
-    for ceph in ceph_items:
-        ceph_phase = ceph.get("status", {}).get("phase")
-        assert ceph_phase == constants.STATUS_READY, (
-            f"CephCluster {ceph.get('metadata', {}).get('name')} "
-            f"phase is '{ceph_phase}', expected '{constants.STATUS_READY}'"
-        )
-
-    pool_ocp = OCP(kind=constants.CEPHBLOCKPOOL, namespace=cluster_namespace)
-    pool_items = pool_ocp.get().get("items", [])
-    assert len(pool_items) > 0, "No CephBlockPool found"
-    for pool in pool_items:
-        pool_phase = pool.get("status", {}).get("phase")
-        assert pool_phase == constants.STATUS_READY, (
-            f"CephBlockPool {pool.get('metadata', {}).get('name')} "
-            f"phase is '{pool_phase}', expected '{constants.STATUS_READY}'"
-        )
+    crs_to_validate = [
+        (constants.CEPH_CLUSTER, "CephCluster"),
+        (constants.CEPHBLOCKPOOL, "CephBlockPool"),
+    ]
 
     if not noobaa_disabled:
-        noobaa_ocp = OCP(kind=constants.NOOBAA_KIND, namespace=cluster_namespace)
-        noobaa_items = noobaa_ocp.get().get("items", [])
-        assert len(noobaa_items) > 0, "NooBaa is enabled but not found"
-        for noobaa in noobaa_items:
-            noobaa_phase = noobaa.get("status", {}).get("phase")
-            assert noobaa_phase == constants.STATUS_READY, (
-                f"NooBaa {noobaa.get('metadata', {}).get('name')} "
-                f"phase is '{noobaa_phase}', expected '{constants.STATUS_READY}'"
+        crs_to_validate.append((constants.NOOBAA_KIND, "NooBaa"))
+
+    for cr_kind, cr_name in crs_to_validate:
+        items = OCP(kind=cr_kind, namespace=cluster_namespace).get().get("items", [])
+
+        assert items, (
+            "NooBaa is enabled but not found"
+            if cr_name == "NooBaa"
+            else f"No {cr_name} found"
+        )
+
+        for item in items:
+            name = item.get("metadata", {}).get("name")
+            phase = item.get("status", {}).get("phase")
+
+            assert phase == constants.STATUS_READY, (
+                f"{cr_name} {name} phase is '{phase}', "
+                f"expected '{constants.STATUS_READY}'"
             )
 
     metrics_result = monitoring.get_cr_status_phase_metrics(
-        cr_status_phase_prometheus,
+        prometheus_session,
         namespace=cluster_namespace,
     )
     assert metrics_result is not None, "get_cr_status_phase_metrics returned None"
@@ -142,7 +135,7 @@ def test_storage_cluster_observability(cr_status_phase_prometheus):
         not missing_mandatory
     ), f"Mandatory metrics missing: {', '.join(missing_mandatory)}"
 
-    rules_response = cr_status_phase_prometheus.get("rules")
+    rules_response = prometheus_session.get("rules")
     assert (
         rules_response.ok
     ), f"Cannot access Prometheus /api/v1/rules (status {rules_response.status_code})"
