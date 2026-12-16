@@ -35,7 +35,7 @@ def test_storage_cluster_observability(prometheus_session):
 
     noobaa_disabled = config.COMPONENTS.get("disable_noobaa", False)
 
-    verify_storage_cluster(namespace=cluster_namespace)
+    verify_storage_cluster()
 
     crs_to_validate = [
         (constants.CEPH_CLUSTER, "CephCluster"),
