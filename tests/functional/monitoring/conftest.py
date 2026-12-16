@@ -1235,9 +1235,9 @@ def measure_change_client_ocs_version_and_stop_heartbeat(
 
 
 @pytest.fixture(scope="module")
-def cr_status_phase_prometheus(threading_lock):
+def prometheus_session(threading_lock):
     """
-    Shared PrometheusAPI client for CR status phase tests.
+    Shared PrometheusAPI client for monitoring tests.
 
     Args:
         threading_lock (threading.RLock): A lock to prevent multiple threads calling 'oc' command at the same time
