@@ -9,8 +9,6 @@ import json
 import pytest
 import yaml
 
-from semantic_version import Version
-
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.openshift_ops import OCP
@@ -21,7 +19,6 @@ from ocs_ci.utility.utils import (
     create_directory_path,
     exec_cmd,
     add_chrony_to_ocp_deployment,
-    get_ocp_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -146,9 +143,6 @@ class OCPDeployment:
         """
         if self.sno:
             logger.info("Skipping chrony configuration for SNO deployment")
-            return
-        if Version.coerce(get_ocp_version()) < Version.coerce("4.5"):
-            logger.info("Skipping chrony configuration, not supported on OCP < 4.5")
             return
         add_chrony_to_ocp_deployment()
 
