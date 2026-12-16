@@ -4,7 +4,11 @@ import pytest
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants, managedservice, ocp
 from ocs_ci.ocs.resources import pod, storage_cluster
-from ocs_ci.framework.pytest_customization.marks import yellow_squad, provider_mode
+from ocs_ci.framework.pytest_customization.marks import (
+    yellow_squad,
+    provider_mode,
+    skipif_ocs_version,
+)
 from ocs_ci.framework.testlib import (
     acceptance,
     provider_client_ms_platform_required,
@@ -159,6 +163,39 @@ class TestPostInstallationState(ManageTest):
                 log.info(f"{line}")
         log.info(f"Deployer log has {len(log_lines)} lines.")
         assert len(log_lines) > 100
+
+    @tier1
+    @pc_or_ms_provider_required
+    @skipif_ocs_version("<5.1")
+    def test_consumers_mtls_configured(self):
+        """
+        For ODF 5.1+, verify that every StorageConsumer has the mTLS cert fields
+        populated by ocs-operator: spec.clientCAConfigMap and spec.clientSAN.
+        These fields are auto-configured for the internal consumer and user-supplied
+        (or auto-generated via client_mtls) for external HCP consumers.
+        """
+        consumer_names = managedservice.get_consumer_names()
+        for consumer_name in consumer_names:
+            consumer_data = ocp.OCP(
+                kind="StorageConsumer",
+                namespace=config.ENV_DATA["cluster_namespace"],
+                resource_name=consumer_name,
+            ).get()
+            spec = consumer_data.get("spec", {})
+
+            assert spec.get("clientCAConfigMap", {}).get("name"), (
+                f"StorageConsumer '{consumer_name}': spec.clientCAConfigMap.name is not set "
+                f"— ocs-operator should configure client CA for ODF 5.1 consumers"
+            )
+            assert spec.get("clientSAN"), (
+                f"StorageConsumer '{consumer_name}': spec.clientSAN is not set "
+                f"— ocs-operator should configure client SAN for ODF 5.1 consumers"
+            )
+            log.info(
+                f"StorageConsumer '{consumer_name}': mTLS fields verified "
+                f"(clientCAConfigMap={spec['clientCAConfigMap']['name']}, "
+                f"clientSAN={spec['clientSAN']})"
+            )
 
     @tier2
     @runs_on_provider
