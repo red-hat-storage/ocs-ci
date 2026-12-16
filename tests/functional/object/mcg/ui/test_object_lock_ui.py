@@ -84,10 +84,6 @@ class TestObjectLockDay2UI(MCGTest):
         """
         Assert the object's RetainUntilDate matches upload time plus expected_days.
 
-        Guards against an implementation that stamps every object with a fixed (e.g.
-        one-day) deadline while still reporting the correct Mode / Days: the deadline
-        must fall roughly in ``[upload_start, upload_end] + expected_days``.
-
         Args:
             retention (dict): ``s3_get_object_retention`` response.
             upload_start (datetime): Tz-aware time captured just before the upload.
@@ -110,22 +106,17 @@ class TestObjectLockDay2UI(MCGTest):
 
         Returns:
             function: Call with (bucket_name=None, obc_name=None) to register a
-                resource. For an OBC, register the claim immediately after creation
-                (before waiting for Bound) with ``obc_name`` only; call again with the
-                resolved ``bucket_name`` once available -- the entry is matched by
-                ``obc_name`` and updated in place. The backing bucket is resolved from
-                the claim at teardown when a bucket name was never captured.
+                resource. For an OBC, register the claim (``obc_name``) immediately
+                after creation, before waiting for Bound -- the backing bucket is
+                resolved from the claim at teardown, so the bucket name is not needed
+                here. For a standalone S3 bucket, pass ``bucket_name``.
         """
         resources_to_cleanup = []
 
         def _register(bucket_name=None, obc_name=None):
-            for i, (b, o) in enumerate(resources_to_cleanup):
-                if obc_name and o == obc_name:
-                    resources_to_cleanup[i] = (bucket_name or b, obc_name)
-                    return
-                if bucket_name and b == bucket_name and o is None:
-                    return
-            resources_to_cleanup.append((bucket_name, obc_name))
+            entry = (bucket_name, obc_name)
+            if entry not in resources_to_cleanup:
+                resources_to_cleanup.append(entry)
 
         def _cleanup():
             for bucket_name, obc_name in resources_to_cleanup:
@@ -429,7 +420,6 @@ class TestObjectLockDay2UI(MCGTest):
             constants.STATUS_BOUND,
         )
         obc_ui_bucket = OBC(obc_ui_claim).bucket_name
-        object_lock_cleanup(obc_ui_bucket, obc_name=obc_ui_claim)
         logger.info(f"UI OBC claim '{obc_ui_claim}' -> bucket '{obc_ui_bucket}'")
 
         object_lock_tab.enable_object_lock(obc_ui_bucket)
