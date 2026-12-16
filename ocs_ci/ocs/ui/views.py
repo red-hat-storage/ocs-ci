@@ -1899,6 +1899,36 @@ acm_configuration_4_21 = {
         "//button[contains(@class, 'c-button pf-m-primary pf-m-progress') and contains(text(), 'Assign')]",
         By.XPATH,
     ),
+    # Protected Applications list view locators
+    "protected-applications-tab": (
+        "//a[@data-test-id='horizontal-link-Protected applications']",
+        By.XPATH,
+    ),
+    "protected-app-search-bar": (
+        "//input[contains(@placeholder, 'Find by name') or "
+        "contains(@placeholder, 'Search') or contains(@aria-label, 'Search')]",
+        By.XPATH,
+    ),
+    "protected-app-list-table": (
+        "//table",
+        By.XPATH,
+    ),
+    "protected-app-name-in-list": (
+        "//a[@data-test='resource-link-{}']",
+        By.XPATH,
+    ),
+    "protected-app-kebab-menu": (
+        "//tr[.//a[@data-test='resource-link-{}']]//button[@aria-label='Kebab toggle']",
+        By.XPATH,
+    ),
+    "protected-app-action-menu-item": (
+        "//button[@role='menuitem'][contains(., '{}')]",
+        By.XPATH,
+    ),
+    "protected-app-dr-status": (
+        "//tr[.//a[@data-test='resource-link-{}']]//span[@data-test='status-text']",
+        By.XPATH,
+    ),
 }
 
 acm_configuration_4_22 = {
@@ -2051,6 +2081,84 @@ acm_configuration_5_0 = {
     "dr-policy-status-validated": (
         "//tr[.//td[@data-label='name'][normalize-space(.)='{0}']]"
         "//td[@data-label='status'][normalize-space(.)='Validated']",
+        By.XPATH,
+    ),
+}
+
+# Predicted locators for dryRun Test Failover UI (ODF 5.1+).
+# Refine against live DOM / data-test attrs when inspect is available.
+acm_configuration_5_1 = {
+    # Initiate — kebab + Test failover dialog
+    "test-failover-menu-item": (
+        "//button[@role='menuitem'][contains(normalize-space(.), 'Test failover')]",
+        By.XPATH,
+    ),
+    "test-failover-dialog": (
+        "//div[@role='dialog'][.//*[contains(normalize-space(.), 'Test failover')]]",
+        By.XPATH,
+    ),
+    "test-failover-dialog-title": (
+        "//div[@role='dialog']//*[self::h1 or self::h2][contains(normalize-space(.), 'Test failover')]",
+        By.XPATH,
+    ),
+    "test-failover-dialog-application": (
+        "//div[@role='dialog']//*[contains(normalize-space(.), 'Application')]"
+        "/following-sibling::*[1]",
+        By.XPATH,
+    ),
+    "test-failover-dialog-target-cluster": (
+        "//div[@role='dialog']//*[contains(normalize-space(.), 'Target cluster')]"
+        "/following-sibling::*[1]",
+        By.XPATH,
+    ),
+    "test-failover-dialog-readiness": (
+        "//div[@role='dialog']//*[contains(normalize-space(.), 'DR test readiness')]"
+        "/following-sibling::*[1]",
+        By.XPATH,
+    ),
+    "test-failover-start-btn": (
+        "//div[@role='dialog']//button[normalize-space(.)='Start' or "
+        ".//span[normalize-space(.)='Start']]",
+        By.XPATH,
+    ),
+    "test-failover-cancel-btn": (
+        "//div[@role='dialog']//button[normalize-space(.)='Cancel' or "
+        ".//span[normalize-space(.)='Cancel']]",
+        By.XPATH,
+    ),
+    # Post-start — DR Status "Failover test" on protected-app row
+    "protected-app-failover-test-status": (
+        "//tr[.//a[@data-test='resource-link-{}']]"
+        "//*[contains(normalize-space(.), 'Failover test')]",
+        By.XPATH,
+    ),
+    # Failover test - Review side panel
+    "failover-test-review-panel": (
+        "//*[contains(@class,'pf-v5-c-drawer') or contains(@class,'pf-c-drawer') or "
+        "@role='dialog'][.//*[contains(normalize-space(.), 'Failover test')]]",
+        By.XPATH,
+    ),
+    "failover-test-view-details": (
+        "//*[contains(normalize-space(.), 'View details')]",
+        By.XPATH,
+    ),
+    "failover-test-convert-btn": (
+        "//button[contains(normalize-space(.), 'Convert to real failover')]",
+        By.XPATH,
+    ),
+    "failover-test-cleanup-btn": (
+        "//button[contains(normalize-space(.), 'Clean up test')]",
+        By.XPATH,
+    ),
+    # Promote confirm modal
+    "convert-to-real-failover-dialog": (
+        "//div[@role='dialog'][.//*[contains(normalize-space(.), "
+        "'Convert to real failover')]]",
+        By.XPATH,
+    ),
+    "convert-to-real-failover-confirm-btn": (
+        "//div[@role='dialog']//button[normalize-space(.)='Convert' or "
+        ".//span[normalize-space(.)='Convert']]",
         By.XPATH,
     ),
 }
@@ -4610,6 +4718,7 @@ locators = {
             **acm_configuration_4_21,
             **acm_configuration_4_22,
             **acm_configuration_5_0,
+            **acm_configuration_5_1,
         },
         "validation": {
             **validation,

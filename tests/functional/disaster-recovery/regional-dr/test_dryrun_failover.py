@@ -9,13 +9,24 @@ from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import rdr, turquoise_squad
 from ocs_ci.framework.testlib import skipif_ocs_version
 from ocs_ci.helpers import dr_helpers
+from ocs_ci.helpers.dr_helpers_ui import (
+    abort_test_failover_ui,
+    promote_test_failover_ui,
+    start_test_failover_ui,
+)
 from ocs_ci.ocs import constants
+from ocs_ci.ocs.acm.acm import AcmAddClusters
 from ocs_ci.ocs.node import get_node_objs, wait_for_nodes_status
 from ocs_ci.ocs.resources.drpc import DRPC
 from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
 from ocs_ci.utility.utils import TimeoutSampler, ceph_health_check
 
 logger = logging.getLogger(__name__)
+
+via_ui_params = [
+    pytest.param(False, id="cli"),
+    pytest.param(True, marks=[skipif_ocs_version("<5.1")], id="ui"),
+]
 
 
 @rdr
@@ -84,6 +95,15 @@ class TestDryRunFailover:
             last_group_sync_time=None,
             last_kubeobj_time=None,
         )
+
+    def _ui_app_name(self, info):
+        """
+        Protected Applications list uses workload namespace for AppSet/managed apps
+        and discovered_apps_placement_name for discovered apps.
+        """
+        if info["is_discovered"]:
+            return info["placement_name"]
+        return info["workload_namespace"]
 
     def _check_sync_times(self, workload_info, scheduling_interval):
         """
@@ -309,15 +329,20 @@ class TestDryRunFailover:
                     exc_info=True,
                 )
 
-    def _trigger_dryrun(self, workload_info, cluster_a, cluster_b):
+    def _trigger_dryrun(
+        self, workload_info, cluster_a, cluster_b, via_ui=False, acm_obj=None
+    ):
         """
-        Patch the given DRPCs to start dryRun failover, then wait for every
-        DRPC to reach progression status TestingFailover before returning.
+        Start dryRun failover via CLI patch or Protected Applications UI, then wait
+        for every DRPC to reach progression status TestingFailover before returning.
         failover_cluster is set to the cluster opposite to current_cluster for
         each workload and stored back into the info dict for later use.
         """
         logger.info("=" * 80)
-        logger.info(f"DRYRUN: Triggering dryRun failover on {len(workload_info)} DRPCs")
+        logger.info(
+            f"DRYRUN: Triggering dryRun failover on {len(workload_info)} DRPCs "
+            f"via {'UI' if via_ui else 'CLI'}"
+        )
         logger.info("=" * 80)
         config.switch_acm_ctx()
         for info in workload_info:
@@ -331,22 +356,32 @@ class TestDryRunFailover:
                 f"in namespace {info['drpc_namespace']}: "
                 f"current={info['current_cluster']}, failoverCluster={failover_cluster}"
             )
-            if info["is_discovered"]:
+            if via_ui:
+                assert acm_obj is not None, "acm_obj is required when via_ui=True"
+                start_test_failover_ui(
+                    acm_obj,
+                    app_name=self._ui_app_name(info),
+                    expected_target_cluster=failover_cluster,
+                )
+            elif info["is_discovered"]:
                 params = (
                     f'{{"spec":{{"action":"{constants.ACTION_FAILOVER}",'
                     f'"failoverCluster":"{failover_cluster}",'
                     f'"preferredCluster":"{info["current_cluster"]}",'
                     f'"dryRun":true}}}}'
                 )
+                assert drpc_obj.patch(
+                    params=params, format_type="merge"
+                ), f"Failed to patch DRPC {info['drpc_resource_name']} for dryRun"
             else:
                 params = (
                     f'{{"spec":{{"action":"{constants.ACTION_FAILOVER}",'
                     f'"failoverCluster":"{failover_cluster}",'
                     f'"dryRun":true}}}}'
                 )
-            assert drpc_obj.patch(
-                params=params, format_type="merge"
-            ), f"Failed to patch DRPC {info['drpc_resource_name']} for dryRun"
+                assert drpc_obj.patch(
+                    params=params, format_type="merge"
+                ), f"Failed to patch DRPC {info['drpc_resource_name']} for dryRun"
 
         logger.info(
             f"Waiting for all {len(workload_info)} DRPCs to reach "
@@ -363,6 +398,39 @@ class TestDryRunFailover:
                 f"DRPC {info['drpc_resource_name']} in namespace {info['drpc_namespace']} "
                 f"reached {constants.STATUS_TESTING_FAILOVER}"
             )
+
+    def _abort_dryrun(self, workload_info, via_ui=False, acm_obj=None):
+        """Abort dryRun via Protected Applications UI or CLI DRPC patch."""
+        config.switch_acm_ctx()
+        for info in workload_info:
+            if via_ui:
+                assert acm_obj is not None, "acm_obj is required when via_ui=True"
+                abort_test_failover_ui(acm_obj, app_name=self._ui_app_name(info))
+            else:
+                drpc_obj: DRPC = info["drpc_obj"]
+                abort_params = drpc_obj.get_abort_dryrun_patch()
+                logger.info(
+                    f"Patching DRPC {info['drpc_resource_name']} for abort: {abort_params}"
+                )
+                assert drpc_obj.patch(
+                    params=abort_params, format_type="merge"
+                ), f"Failed to patch DRPC {info['drpc_resource_name']} for abort"
+
+    def _promote_dryrun(self, workload_info, via_ui=False, acm_obj=None):
+        """Promote dryRun via Protected Applications UI or CLI DRPC patch."""
+        config.switch_acm_ctx()
+        promote_params = '{"spec":{"dryRun":false}}'
+        for info in workload_info:
+            if via_ui:
+                assert acm_obj is not None, "acm_obj is required when via_ui=True"
+                promote_test_failover_ui(acm_obj, app_name=self._ui_app_name(info))
+            else:
+                logger.info(
+                    f"Patching DRPC {info['drpc_resource_name']} for promote"
+                )
+                assert info["drpc_obj"].patch(
+                    params=promote_params, format_type="merge"
+                ), f"Failed to patch DRPC {info['drpc_resource_name']} for promote"
 
     def _verify_dryrun_active(self, workload_info, pvc_interface):
         """
@@ -792,11 +860,14 @@ class TestDryRunFailover:
                 f"confirmed absent after cleanup"
             )
 
+    @pytest.mark.parametrize(argnames=["via_ui"], argvalues=via_ui_params)
     @pytest.mark.parametrize(argnames=["pvc_interface"], argvalues=params)
     def test_dryrun_failover_abort(
         self,
         request,
         pvc_interface,
+        via_ui,
+        setup_acm_ui,
         dr_workload,
         discovered_apps_dr_workload,
     ):
@@ -804,6 +875,7 @@ class TestDryRunFailover:
         Verify dryRun failover abort across Deployed, FailedOver, and Relocated pre-states
         for both AppSet and DiscoveredApps workloads. Runs in two stages.
         No node shutdown in either stage — abort never requires a cluster to be down.
+        Runs via CLI by default; via_ui=True uses Protected Applications UI (ODF >= 5.1).
 
         Stage 1 — Abort Deployed pre-state ([0] AppSet / [3] DiscoveredApps, on cluster_a):
           1. dryRun [0, 3] (running on cluster_a) → cluster_b
@@ -824,6 +896,7 @@ class TestDryRunFailover:
           5. Verify [1, 2, 4, 5] intact on cluster_b (unchanged)
           6. Final sync check for all 6
         """
+        acm_obj = AcmAddClusters() if via_ui else None
         workload_info, cluster_a, cluster_b, scheduling_interval, wait_time = (
             self._setup_dryrun(pvc_interface, dr_workload, discovered_apps_dr_workload)
         )
@@ -839,26 +912,20 @@ class TestDryRunFailover:
             f"[{stage1_infos[0]['drpc_resource_name']}, "
             f"{stage1_infos[1]['drpc_resource_name']}] to {cluster_b}"
         )
-        self._trigger_dryrun(stage1_infos, cluster_a, cluster_b)
+        self._trigger_dryrun(
+            stage1_infos, cluster_a, cluster_b, via_ui=via_ui, acm_obj=acm_obj
+        )
         self._verify_dryrun_active(stage1_infos, pvc_interface)
 
         # Abort [0, 3] — Deployed pre-state: clear action and failoverCluster entirely
         logger.info("=" * 80)
         logger.info(
             f"ABORT: Stage 1 - aborting dryRun for [0, 3] — "
-            f"rolling back to Deployed state on {cluster_a}"
+            f"rolling back to Deployed state on {cluster_a} via "
+            f"{'UI' if via_ui else 'CLI'}"
         )
         logger.info("=" * 80)
-        config.switch_acm_ctx()
-        for info in stage1_infos:
-            drpc_obj: DRPC = info["drpc_obj"]
-            abort_params = drpc_obj.get_abort_dryrun_patch()
-            logger.info(
-                f"Patching DRPC {info['drpc_resource_name']} for stage 1 abort: {abort_params}"
-            )
-            assert drpc_obj.patch(
-                params=abort_params, format_type="merge"
-            ), f"Failed to patch DRPC {info['drpc_resource_name']} for stage 1 abort"
+        self._abort_dryrun(stage1_infos, via_ui=via_ui, acm_obj=acm_obj)
 
         self._verify_cleanup_after_dryrun_abort_or_promote(stage1_infos)
 
@@ -887,26 +954,19 @@ class TestDryRunFailover:
             f"Stage 2: triggering dryRun failover for "
             f"[{', '.join(i['drpc_resource_name'] for i in stage2_infos)}] to {cluster_a}"
         )
-        self._trigger_dryrun(stage2_infos, cluster_a, cluster_b)
+        self._trigger_dryrun(
+            stage2_infos, cluster_a, cluster_b, via_ui=via_ui, acm_obj=acm_obj
+        )
         self._verify_dryrun_active(stage2_infos, pvc_interface)
 
         # Abort [1, 2, 4, 5] — FailedOver gets action:Failover, Relocated gets action:Relocate
         logger.info("=" * 80)
         logger.info(
             "ABORT: Stage 2 - aborting dryRun for [1, 2, 4, 5] — "
-            "rolling back to pre-dryRun state"
+            f"rolling back to pre-dryRun state via {'UI' if via_ui else 'CLI'}"
         )
         logger.info("=" * 80)
-        config.switch_acm_ctx()
-        for info in stage2_infos:
-            drpc_obj: DRPC = info["drpc_obj"]
-            abort_params = drpc_obj.get_abort_dryrun_patch()
-            logger.info(
-                f"Patching DRPC {info['drpc_resource_name']} for stage 2 abort: {abort_params}"
-            )
-            assert drpc_obj.patch(
-                params=abort_params, format_type="merge"
-            ), f"Failed to patch DRPC {info['drpc_resource_name']} for stage 2 abort"
+        self._abort_dryrun(stage2_infos, via_ui=via_ui, acm_obj=acm_obj)
 
         self._verify_cleanup_after_dryrun_abort_or_promote(stage2_infos)
 
@@ -930,11 +990,14 @@ class TestDryRunFailover:
         sleep(wait_time * 60)
         self._check_sync_times(workload_info, scheduling_interval)
 
+    @pytest.mark.parametrize(argnames=["via_ui"], argvalues=via_ui_params)
     @pytest.mark.parametrize(argnames=["pvc_interface"], argvalues=params)
     def test_dryrun_failover_promote(
         self,
         request,
         pvc_interface,
+        via_ui,
+        setup_acm_ui,
         dr_workload,
         discovered_apps_dr_workload,
         nodes_multicluster,
@@ -943,6 +1006,7 @@ class TestDryRunFailover:
         """
         Verify dryRun failover promote across Deployed, FailedOver, and Relocated
         pre-states for both AppSet and DiscoveredApps workloads. Runs in two stages.
+        Runs via CLI by default; via_ui=True uses Protected Applications UI (ODF >= 5.1).
 
         Stage 1 — Promote without node shutdown ([0] AppSet / [3] DiscoveredApps only):
           1. dryRun [0, 3] (running on cluster_a) → cluster_b
@@ -964,6 +1028,7 @@ class TestDryRunFailover:
           7. Verify all 6 workloads running on cluster_a (new primary)
           8. Final sync and backup check
         """
+        acm_obj = AcmAddClusters() if via_ui else None
         workload_info, cluster_a, cluster_b, scheduling_interval, wait_time = (
             self._setup_dryrun(pvc_interface, dr_workload, discovered_apps_dr_workload)
         )
@@ -979,24 +1044,19 @@ class TestDryRunFailover:
             f"[{stage1_infos[0]['drpc_resource_name']}, "
             f"{stage1_infos[1]['drpc_resource_name']}] to {cluster_b}"
         )
-        self._trigger_dryrun(stage1_infos, cluster_a, cluster_b)
+        self._trigger_dryrun(
+            stage1_infos, cluster_a, cluster_b, via_ui=via_ui, acm_obj=acm_obj
+        )
         self._verify_dryrun_active(stage1_infos, pvc_interface)
 
         # Promote [0, 3] to cluster_b — no node shutdown, cluster_a stays up
         logger.info("=" * 80)
         logger.info(
-            f"PROMOTE: Stage 1 - promoting dryRun for [0, 3] — committing as real failover to {cluster_b}"
+            f"PROMOTE: Stage 1 - promoting dryRun for [0, 3] — committing as real "
+            f"failover to {cluster_b} via {'UI' if via_ui else 'CLI'}"
         )
         logger.info("=" * 80)
-        config.switch_acm_ctx()
-        promote_params = '{"spec":{"dryRun":false}}'
-        for info in stage1_infos:
-            logger.info(
-                f"Patching DRPC {info['drpc_resource_name']} for stage 1 promote"
-            )
-            assert info["drpc_obj"].patch(
-                params=promote_params, format_type="merge"
-            ), f"Failed to patch DRPC {info['drpc_resource_name']} for stage 1 promote"
+        self._promote_dryrun(stage1_infos, via_ui=via_ui, acm_obj=acm_obj)
 
         self._verify_cleanup_after_dryrun_abort_or_promote(
             stage1_infos, is_promote=True
@@ -1029,7 +1089,9 @@ class TestDryRunFailover:
             f"Stage 2: all 6 workloads are now on {cluster_b} — "
             f"triggering dryRun failover for all 6 to {cluster_a}"
         )
-        self._trigger_dryrun(workload_info, cluster_a, cluster_b)
+        self._trigger_dryrun(
+            workload_info, cluster_a, cluster_b, via_ui=via_ui, acm_obj=acm_obj
+        )
         self._verify_dryrun_active(workload_info, pvc_interface)
 
         # Shut down cluster_b — current primary for all 6 workloads
@@ -1042,18 +1104,11 @@ class TestDryRunFailover:
         # Promote all 6 to cluster_a
         logger.info("=" * 80)
         logger.info(
-            f"PROMOTE: Stage 2 - promoting dryRun for all 6 — committing as real failover to {cluster_a}"
+            f"PROMOTE: Stage 2 - promoting dryRun for all 6 — committing as real "
+            f"failover to {cluster_a} via {'UI' if via_ui else 'CLI'}"
         )
         logger.info("=" * 80)
-        config.switch_acm_ctx()
-        for info in workload_info:
-            drpc_obj: DRPC = info["drpc_obj"]
-            logger.info(
-                f"Patching DRPC {info['drpc_resource_name']} for stage 2 promote"
-            )
-            assert drpc_obj.patch(
-                params=promote_params, format_type="merge"
-            ), f"Failed to patch DRPC {info['drpc_resource_name']} for stage 2 promote"
+        self._promote_dryrun(workload_info, via_ui=via_ui, acm_obj=acm_obj)
 
         # Recover cluster_b — must be up before verifying cleanup since
         # workload deletion and VRG state are checked on cluster_b (old primary)

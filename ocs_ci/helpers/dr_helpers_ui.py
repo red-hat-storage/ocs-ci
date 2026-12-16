@@ -1838,3 +1838,260 @@ def navigate_using_fleet_virtualization(acm_obj):
             acm_obj.do_click(acm_loc["modal_dialog_close_button"], timeout=5)
 
     return True
+
+
+def navigate_to_protected_applications_page(acm_obj, timeout=120):
+    """
+    Navigate to Protected Applications page under Data Services -> Disaster Recovery on ACM UI.
+
+    This page displays both managed (AppSet) and discovered applications that are DR protected.
+    Feature applicable from ODF 4.21+.
+
+    Args:
+        acm_obj (AcmAddClusters): ACM Page Navigator Class
+        timeout (int): Timeout to wait for page elements
+
+    Returns:
+        bool: True if successfully navigated to Protected Applications page
+
+    Raises:
+        NoSuchElementException: If Protected Applications tab is not found
+
+    """
+    acm_loc = locators_for_current_ocp_version()["acm_page"]
+
+    # First navigate to Data Services -> Disaster Recovery
+    log.info("Navigating to Data Services -> Disaster Recovery page")
+    acm_obj.navigate_data_services()
+
+    # Take screenshot after navigating to DR page
+    acm_obj.take_screenshot("dr_overview_page")
+
+    # Click on Protected Applications tab
+    log.info("Clicking on 'Protected applications' tab")
+    protected_app_tab = acm_obj.wait_until_expected_text_is_found(
+        locator=acm_loc["protected-applications-tab"],
+        expected_text="Protected applications",
+        timeout=timeout,
+    )
+    if protected_app_tab:
+        acm_obj.do_click(
+            acm_loc["protected-applications-tab"],
+            avoid_stale=True,
+            enable_screenshot=True,
+        )
+        # Wait for page to load
+        acm_obj.wait_for_element_to_be_visible(
+            acm_loc["protected-app-list-table"], timeout=30
+        )
+        acm_obj.take_screenshot("protected_applications_page")
+        log.info("Successfully navigated to Protected Applications page")
+        return True
+    else:
+        log.error("Protected Applications tab not found on Disaster Recovery page")
+        acm_obj.take_screenshot("protected_app_tab_not_found")
+        raise NoSuchElementException("Protected Applications tab not found")
+
+
+def _clear_filters_and_search_protected_app(acm_obj, app_name, timeout=60):
+    """
+    Helper function to clear filters and search for an application on Protected Applications page.
+
+    This is a common operation used by multiple verification functions.
+
+    Args:
+        acm_obj (AcmAddClusters): ACM Page Navigator Class
+        app_name (str): Name of the application to search for
+        timeout (int): Timeout for UI operations
+
+    Returns:
+        tuple: (app_locator, app_found) where app_locator is the formatted locator
+               and app_found is boolean indicating if app was found
+
+    """
+    acm_loc = locators_for_current_ocp_version()["acm_page"]
+
+    # Clear any existing filters (button only appears when filters are active).
+    # use_fallback=False: absence is expected when no filters are set; skip AI fallback.
+    clear_filter_present = acm_obj.check_element_presence(
+        (acm_loc["clear-filter"][1], acm_loc["clear-filter"][0]),
+        timeout=5,
+        use_fallback=False,
+    )
+    if clear_filter_present:
+        log.info("Clearing existing filters")
+        acm_obj.do_click(acm_loc["clear-filter"])
+
+    # Click on search bar and enter the app name
+    log.info(f"Searching for application: {app_name}")
+    acm_obj.do_click(acm_loc["protected-app-search-bar"], timeout=timeout)
+    acm_obj.do_clear(acm_loc["protected-app-search-bar"])
+    acm_obj.do_send_keys(acm_loc["protected-app-search-bar"], text=app_name)
+
+    # Wait for search results to load
+    app_locator = format_locator(acm_loc["protected-app-name-in-list"], app_name)
+
+    # Try to wait for element visibility, but don't fail if not found
+    # This is important when verifying app removal (expected_present=False)
+    try:
+        acm_obj.wait_for_element_to_be_visible(app_locator, timeout=10)
+        app_found = True
+    except SeleniumTimeoutException:
+        log.info(f"Application '{app_name}' not visible in search results")
+        app_found = False
+
+    # Take screenshot after search
+    acm_obj.take_screenshot(f"search_result_{app_name}")
+
+    return app_locator, app_found
+
+
+def start_test_failover_ui(
+    acm_obj, app_name, expected_target_cluster=None, timeout=120
+):
+    """
+    Start dryRun Test Failover from Protected Applications page.
+
+    Flow: navigate → search app → kebab → Test failover → assert target → Start.
+
+    Args:
+        acm_obj (AcmAddClusters): ACM Page Navigator Class
+        app_name (str): Protected application name as shown in the UI list
+        expected_target_cluster (str): Optional target cluster name to verify in dialog
+        timeout (int): Timeout for UI operations
+
+    Returns:
+        bool: True if Start was clicked successfully
+
+    """
+    acm_loc = locators_for_current_ocp_version()["acm_page"]
+    log.info(f"Starting Test Failover via UI for protected app: {app_name}")
+    navigate_to_protected_applications_page(acm_obj, timeout=timeout)
+    _, app_found = _clear_filters_and_search_protected_app(
+        acm_obj, app_name, timeout=timeout
+    )
+    assert app_found, (
+        f"Protected application '{app_name}' not found before Test Failover"
+    )
+
+    kebab_locator = format_locator(acm_loc["protected-app-kebab-menu"], app_name)
+    acm_obj.do_click(kebab_locator, timeout=timeout, enable_screenshot=True)
+    acm_obj.do_click(
+        acm_loc["test-failover-menu-item"], timeout=timeout, enable_screenshot=True
+    )
+    acm_obj.wait_for_element_to_be_visible(
+        acm_loc["test-failover-dialog"], timeout=timeout
+    )
+
+    if expected_target_cluster:
+        target_text = acm_obj.get_element_text(
+            acm_loc["test-failover-dialog-target-cluster"]
+        )
+        log.info(f"Test Failover dialog target cluster text: {target_text}")
+        assert expected_target_cluster in target_text, (
+            f"Expected target cluster '{expected_target_cluster}' in dialog, "
+            f"got: {target_text!r}"
+        )
+
+    acm_obj.do_click(
+        acm_loc["test-failover-start-btn"], timeout=timeout, enable_screenshot=True
+    )
+    acm_obj.take_screenshot(f"test_failover_started_{app_name}")
+    log.info(f"Clicked Start for Test Failover on app '{app_name}'")
+    return True
+
+
+def open_failover_test_review_ui(acm_obj, app_name, timeout=120):
+    """
+    Open the Failover test Review panel for a protected application.
+
+    Flow: navigate → search app → click Failover test under DR Status.
+
+    Args:
+        acm_obj (AcmAddClusters): ACM Page Navigator Class
+        app_name (str): Protected application name as shown in the UI list
+        timeout (int): Timeout for UI operations
+
+    Returns:
+        bool: True if the review panel is visible
+
+    """
+    acm_loc = locators_for_current_ocp_version()["acm_page"]
+    log.info(f"Opening Failover test review for protected app: {app_name}")
+    navigate_to_protected_applications_page(acm_obj, timeout=timeout)
+    _, app_found = _clear_filters_and_search_protected_app(
+        acm_obj, app_name, timeout=timeout
+    )
+    assert app_found, (
+        f"Protected application '{app_name}' not found before opening Failover test"
+    )
+
+    status_locator = format_locator(
+        acm_loc["protected-app-failover-test-status"], app_name
+    )
+    acm_obj.do_click(status_locator, timeout=timeout, enable_screenshot=True)
+    acm_obj.wait_for_element_to_be_visible(
+        acm_loc["failover-test-review-panel"], timeout=timeout
+    )
+    acm_obj.take_screenshot(f"failover_test_review_{app_name}")
+    return True
+
+
+def promote_test_failover_ui(acm_obj, app_name, timeout=120):
+    """
+    Promote / convert a dryRun Test Failover to a real failover via UI.
+
+    Flow: open Failover test review → Convert to real failover → confirm Convert.
+
+    Args:
+        acm_obj (AcmAddClusters): ACM Page Navigator Class
+        app_name (str): Protected application name as shown in the UI list
+        timeout (int): Timeout for UI operations
+
+    Returns:
+        bool: True if Convert was confirmed successfully
+
+    """
+    acm_loc = locators_for_current_ocp_version()["acm_page"]
+    log.info(f"Promoting Test Failover via UI for protected app: {app_name}")
+    open_failover_test_review_ui(acm_obj, app_name, timeout=timeout)
+    acm_obj.do_click(
+        acm_loc["failover-test-convert-btn"], timeout=timeout, enable_screenshot=True
+    )
+    acm_obj.wait_for_element_to_be_visible(
+        acm_loc["convert-to-real-failover-dialog"], timeout=timeout
+    )
+    acm_obj.do_click(
+        acm_loc["convert-to-real-failover-confirm-btn"],
+        timeout=timeout,
+        enable_screenshot=True,
+    )
+    acm_obj.take_screenshot(f"test_failover_promoted_{app_name}")
+    log.info(f"Confirmed Convert to real failover for app '{app_name}'")
+    return True
+
+
+def abort_test_failover_ui(acm_obj, app_name, timeout=120):
+    """
+    Abort / clean up a dryRun Test Failover via UI.
+
+    Flow: open Failover test review → Clean up test.
+
+    Args:
+        acm_obj (AcmAddClusters): ACM Page Navigator Class
+        app_name (str): Protected application name as shown in the UI list
+        timeout (int): Timeout for UI operations
+
+    Returns:
+        bool: True if Clean up test was clicked successfully
+
+    """
+    acm_loc = locators_for_current_ocp_version()["acm_page"]
+    log.info(f"Aborting Test Failover via UI for protected app: {app_name}")
+    open_failover_test_review_ui(acm_obj, app_name, timeout=timeout)
+    acm_obj.do_click(
+        acm_loc["failover-test-cleanup-btn"], timeout=timeout, enable_screenshot=True
+    )
+    acm_obj.take_screenshot(f"test_failover_cleanup_{app_name}")
+    log.info(f"Clicked Clean up test for app '{app_name}'")
+    return True
