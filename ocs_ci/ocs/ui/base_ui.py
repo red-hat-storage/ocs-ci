@@ -188,6 +188,9 @@ class BaseUI:
         self.attach_storage_loc = self.deep_get(
             locators_for_current_ocp_version(), "attach_storage"
         )
+        self.autoscaling_loc = self.deep_get(
+            locators_for_current_ocp_version(), "autoscaling"
+        )
         self.vm_loc = self.deep_get(
             locators_for_current_ocp_version(), "virtualmachine"
         )
@@ -528,6 +531,79 @@ class BaseUI:
                     by=new_locator[1], value=new_locator[0]
                 ).text
             raise
+
+    def get_toast_alert_text(self, expected_text, timeout=8):
+        """
+        Wait for the toast alert whose title contains expected_text and read
+        its title and description from that same toast.
+
+        The title is matched on its own. A toast that only shares the
+        description is not selected.
+
+        Args:
+            expected_text (str): Text expected in the toast title.
+            timeout (int): Seconds to wait for the toast.
+
+        Returns:
+            tuple: Toast title and description. Both are empty when the toast
+                is not found.
+
+        """
+        logger.info(f"Wait for toast containing '{expected_text}'")
+        # Toasts are short-lived (~8s) and the page often reloads underneath them
+        # after an action, which re-mounts the toast node. A multi-step Selenium
+        # read (match -> read title -> read description) can hit the element mid
+        # re-render and raise StaleElementReferenceException. Read the toast in a
+        # single, atomic execute_script instead: it returns textContent directly,
+        # so there is no element to go stale, and it is fast even during churn.
+        group_sel = self.generic_locators["toast_alert_group"][0]
+        alert_sel = self.generic_locators["toast_alert"][0]
+        title_sel = self.generic_locators["toast_alert_title"][0]
+        description_sel = self.generic_locators["toast_alert_description"][0]
+        read_toast_js = """
+            const expected = arguments[0];
+            const groups = document.querySelectorAll(arguments[1]);
+            for (const group of groups) {
+                const alerts = group.querySelectorAll(arguments[2]);
+                for (const alert of alerts) {
+                    const titleEl = alert.querySelector(arguments[3]);
+                    if (titleEl && titleEl.textContent.includes(expected)) {
+                        const descEl = alert.querySelector(arguments[4]);
+                        return [
+                            titleEl.textContent.trim(),
+                            descEl ? descEl.textContent.trim() : "",
+                        ];
+                    }
+                }
+            }
+            return null;
+        """
+
+        def _read(driver):
+            return driver.execute_script(
+                read_toast_js,
+                expected_text,
+                group_sel,
+                alert_sel,
+                title_sel,
+                description_sel,
+            )
+
+        try:
+            title, description = WebDriverWait(
+                self.driver, timeout, poll_frequency=0.3
+            ).until(_read)
+        except TimeoutException:
+            screenshot_name = (
+                "toast_not_found_" + expected_text.replace(" ", "_").lower()
+            )
+            self.take_screenshot(screenshot_name)
+            copy_dom(screenshot_name)
+            logger.warning(f"Toast containing '{expected_text}' was not found")
+            return "", ""
+
+        logger.info(f"Toast captured. Title: '{title}', description: '{description}'")
+        return title, description
 
     def get_elements(self, locator):
         """

@@ -1913,6 +1913,7 @@ ALERT_ODF_MIRROR_DAEMON_STATUS = "OdfMirrorDaemonStatus"
 ALERT_ODF_MIRRORING_IMAGE_HEALTH = "OdfPoolMirroringImageHealth"
 ALERT_CEPH_OSD_FLAPPING = "CephOSDFlapping"
 ALERT_CEPH_OSD_NEAR_FULL = "CephOSDNearFull"
+ALERT_CEPH_OSD_DOWN = "CephOSDDown"
 ALERT_PERSISTENT_VOLUME_USAGE_NEAR_FULL = "PersistentVolumeUsageNearFull"
 ALERT_ODF_PERSISTENT_VOLUME_MIRROR_STATUS = "ODFPersistentVolumeMirrorStatus"
 ALERT_OBC_QUOTA_BYTES_ALERT = "ObcQuotaBytesAlert"
@@ -1931,6 +1932,7 @@ ALERT_ODF_NODE_LATENCY_HIGH_NON_OSD_NODES = "ODFNodeLatencyHighOnNonOSDNodes"
 ALERT_ODF_NODE_NIC_BANDWIDTH_SATURATION = "ODFNodeNICBandwidthSaturation"
 ALERT_ODF_NODE_MTU_LESS_THAN_9000 = "ODFNodeMTULessThan9000"
 ALERT_CEPHFS_ORPHANED_SNAPSHOT = "CephFSOrphanedSnapshot"
+ALERT_CEPHFS_STALE_SUBVOLUME = "CephFSStaleSubvolume"
 CEPHFS_SNAPSHOT_STATE_ORPHANED = "orphaned"
 CEPHFS_SNAPSHOT_STATE_BOUND = "bound"
 ALERT_MDSXATTR = "CephXattrSetLatency"
@@ -1949,6 +1951,120 @@ CEPHX_KEY_GENERATION_TYPE_ERRORS = (
     CEPHX_KEY_GENERATION_TYPE_ERROR,
     "must be of type int64",
 )
+
+# OCP platform alert labels
+ALERT_WATCHDOG = "Watchdog"
+ALERT_ALERTMANAGER_RECEIVERS_NOT_CONFIGURED = "AlertmanagerReceiversNotConfigured"
+ALERT_INSIGHTS_RECOMMENDATION_ACTIVE = "InsightsRecommendationActive"
+ALERT_UPDATE_AVAILABLE = "UpdateAvailable"
+ALERT_CLUSTER_NOT_UPGRADEABLE = "ClusterNotUpgradeable"
+ALERT_CLUSTER_OPERATOR_DOWN = "ClusterOperatorDown"
+ALERT_CLUSTER_OPERATOR_DEGRADED = "ClusterOperatorDegraded"
+ALERT_KUBE_DAEMONSET_ROLLOUT_STUCK = "KubeDaemonSetRolloutStuck"
+ALERT_KUBE_DEPLOYMENT_REPLICAS_MISMATCH = "KubeDeploymentReplicasMismatch"
+ALERT_KUBE_STATEFULSET_REPLICAS_MISMATCH = "KubeStatefulSetReplicasMismatch"
+ALERT_KUBE_POD_NOT_READY = "KubePodNotReady"
+ALERT_KUBE_CONTAINER_WAITING = "KubeContainerWaiting"
+ALERT_TARGET_DOWN = "TargetDown"
+ALERT_POD_DISRUPTION_BUDGET_AT_LIMIT = "PodDisruptionBudgetAtLimit"
+ALERT_POD_DISRUPTION_BUDGET_LIMIT = "PodDisruptionBudgetLimit"
+ALERT_KUBE_NODE_NOT_READY = "KubeNodeNotReady"
+ALERT_KUBE_NODE_UNREACHABLE = "KubeNodeUnreachable"
+ALERT_KUBE_API_ERROR_BUDGET_BURN = "KubeAPIErrorBudgetBurn"
+ALERT_ETCD_HIGH_NUMBER_OF_LEADER_CHANGES = "etcdHighNumberOfLeaderChanges"
+ALERT_ETCD_GRPC_REQUESTS_SLOW = "etcdGRPCRequestsSlow"
+ALERT_ETCD_GRPC_READ_REQUESTS_SLOW = "etcdGRPCReadRequestsSlow"
+ALERT_ETCD_GRPC_WRITE_REQUESTS_SLOW = "etcdGRPCWriteRequestsSlow"
+ALERT_ETCD_MEMBER_COMMUNICATION_SLOW = "etcdMemberCommunicationSlow"
+ALERT_CSV_ABNORMAL_FAILED_OVER_2_MIN = "CsvAbnormalFailedOver2Min"
+ALERT_CANNOT_RETRIEVE_UPDATES = "CannotRetrieveUpdates"
+ALERT_INSTALL_PLAN_STEP_APPLIED_WITH_WARNINGS = "InstallPlanStepAppliedWithWarnings"
+
+# Alerts that are known to be fired during OCP or ODF upgrade because pods,
+# nodes and operators are restarted in a rolling manner. Alerts collected
+# during an upgrade that are not listed here are reported as unexpected by
+# post upgrade alert check. The list can be extended for a particular run by
+# UPGRADE/expected_alerts config option.
+EXPECTED_UPGRADE_ALERTS = [
+    # dead man's switch alert that is firing all the time by design
+    ALERT_WATCHDOG,
+    # informational alerts not related to the health of the cluster
+    ALERT_ALERTMANAGER_RECEIVERS_NOT_CONFIGURED,
+    ALERT_INSIGHTS_RECOMMENDATION_ACTIVE,
+    ALERT_UPDATE_AVAILABLE,
+    ALERT_CLUSTER_NOT_UPGRADEABLE,
+    # test clusters run pre-release builds that are not present in the update
+    # channel, so the cluster version operator cannot retrieve updates for
+    # them (reason VersionNotFound) regardless of the upgrade
+    ALERT_CANNOT_RETRIEVE_UPDATES,
+    # workloads and operators are restarted during upgrade
+    ALERT_CLUSTER_OPERATOR_DOWN,
+    ALERT_CLUSTER_OPERATOR_DEGRADED,
+    ALERT_KUBE_DAEMONSET_ROLLOUT_STUCK,
+    ALERT_KUBE_DEPLOYMENT_REPLICAS_MISMATCH,
+    ALERT_KUBE_STATEFULSET_REPLICAS_MISMATCH,
+    ALERT_KUBE_POD_NOT_READY,
+    ALERT_KUBE_CONTAINER_WAITING,
+    ALERT_TARGET_DOWN,
+    ALERT_POD_DISRUPTION_BUDGET_AT_LIMIT,
+    ALERT_POD_DISRUPTION_BUDGET_LIMIT,
+    # nodes are drained and rebooted during OCP upgrade
+    ALERT_KUBE_NODE_NOT_READY,
+    ALERT_KUBE_NODE_UNREACHABLE,
+    ALERT_NODEDOWN,
+    # control plane components are restarted during OCP upgrade
+    ALERT_KUBE_API_ERROR_BUDGET_BURN,
+    ALERT_ETCD_HIGH_NUMBER_OF_LEADER_CHANGES,
+    # etcd members are restarted one by one and the remaining members serve
+    # the whole load, which increases the request latency and the round trip
+    # time between the members
+    ALERT_ETCD_GRPC_REQUESTS_SLOW,
+    ALERT_ETCD_GRPC_READ_REQUESTS_SLOW,
+    ALERT_ETCD_GRPC_WRITE_REQUESTS_SLOW,
+    ALERT_ETCD_MEMBER_COMMUNICATION_SLOW,
+    # CSVs go through Failed/Replacing phases while operators are upgraded
+    ALERT_CSV_ABNORMAL_FAILED_OVER_2_MIN,
+    # Ceph daemons are restarted one by one and run mixed versions until the
+    # ODF upgrade is finished
+    ALERT_CLUSTERWARNINGSTATE,
+    ALERT_CEPH_OSD_VERSION_MISMATCH,
+    ALERT_CEPH_MON_VERSION_MISMATCH,
+    ALERT_CEPH_MON_HIGH_NUMBER_OF_LEADER_CHANGES,
+    ALERT_MGRISABSENT,
+    ALERT_MGRISMISSINGREPLICAS,
+    ALERT_CEPH_MDS_MISSING_REPLICAS,
+    ALERT_ODF_CORE_POD_RESTART,
+    # the provider server and the client operator are restarted during the
+    # upgrade, so the client heartbeat is missed for a while
+    ALERT_STORAGECLIENTHEARTBEATMISSED,
+    # CephFS subvolumes left behind by previously deleted volumes are counted
+    # as stale. They are not removed by the upgrade, so the alert is tolerated
+    # regardless of whether it is still firing when the upgrade is finished.
+    ALERT_CEPHFS_STALE_SUBVOLUME,
+]
+
+# Alerts that are tolerated only when they are not firing anymore at the time
+# of the post upgrade alert check. They are fired during an upgrade for a
+# legitimate reason, but the condition that fired them has to be resolved by
+# the end of the upgrade. When such an alert is still firing, it is reported
+# as unexpected even though it is listed here.
+EXPECTED_UPGRADE_ALERTS_IF_RECOVERED = [
+    # OSDs running on a drained or rebooted node are down for a while, but all
+    # of them have to be up again once the upgrade is finished. A single OSD
+    # that stays down keeps the cluster in HEALTH_WARN, which is not detected
+    # by the Ceph health monitor running during the upgrade because the
+    # monitor only reacts to HEALTH_ERR.
+    ALERT_CEPH_OSD_DOWN,
+    # OLM reports warnings returned by the API server when install plan steps
+    # of the upgraded operators are applied
+    ALERT_INSTALL_PLAN_STEP_APPLIED_WITH_WARNINGS,
+    # the ODF operator is marked as not upgradeable while the storage cluster
+    # is being reconciled to the new version
+    ALERT_ODFOPERATORNOTUPGRADABLE,
+    # the client operator is upgraded after the provider, so the versions of
+    # the two differ by more than one minor version for a while
+    ALERT_STORAGECLIENTINCOMPATIBLEOPERATORVERSION,
+]
 
 # DR Pending Cleanup Alert (OCS 4.22+)
 ALERT_APPLICATION_CLEANUP_PENDING = "ApplicationCleanupPending"
@@ -2776,6 +2892,10 @@ NOOBAA_DB_SERVICE_ACCOUNT = NB_SERVICE_ACCOUNT_BASE.format(
 RGW_SERVICE_INTERNAL_MODE = "rook-ceph-rgw-ocs-storagecluster-cephobjectstore"
 RGW_SERVICE_EXTERNAL_MODE = "rook-ceph-rgw-ocs-external-storagecluster-cephobjectstore"
 
+# S3 UI Provider Types (matches odf-console S3ProviderType enum)
+S3_PROVIDER_NOOBAA = "noobaa"
+S3_PROVIDER_RGW_INTERNAL = "rgwInternal"
+
 # Routes
 RGW_ROUTE_INTERNAL_MODE = "ocs-storagecluster-cephobjectstore"
 RGW_ROUTE_INTERNAL_MODE_SECURE = "ocs-storagecluster-cephobjectstore-secure"
@@ -3102,9 +3222,52 @@ VGR_VALID_DR_STATES = (
     "active",
     "passive",
 )
+
 IBM_STORAGE_SCALE_LOCALDISK_KIND = "LocalDisk.scale.spectrum.ibm.com"
+
+# ``spec.local.replication`` of the Filesystem CR. A filesystem created by the
+# Fusion Access LUN group wizard starts out with Scale owning the replication.
+# Metro-DR hands that over to the SAN, so the filesystem has to be moved to
+# external before it can be protected, and external is the only replication a
+# Fusion Access Metro-DR setup supports.
+SCALE_FS_REPLICATION_EXTERNAL = "external"
+
+# status.conditions that have to be True before a Filesystem or a LocalDisk is
+# fit for a DR test to build on
 SCALE_FS_CONDITION_MOUNTED = "Mounted"
+SCALE_FS_HEALTHY_CONDITIONS = (
+    "Success",
+    "Healthy",
+    SCALE_FS_CONDITION_MOUNTED,
+    "StorageClass",
+)
+SCALE_LOCALDISK_HEALTHY_CONDITIONS = (
+    "Healthy",
+    "Available",
+    "Ready",
+    "LocalDiskIO",
+)
 SCALE_LOCALDISK_FS_LABEL = "scale.spectrum.ibm.com/filesystem"
+
+# ``ramendr.openshift.io/storageid`` is ``<scale cluster id>-<filesystem id>``.
+# applyFsRecoveryData.sh rewrites the cluster id of the primary to this
+# placeholder, expecting the Ramen relocation controller to substitute the one
+# of the recovery cluster. Until it does, the label is not a usable storage id,
+# and a DRPolicy cannot build its peerClasses out of it.
+SCALE_STORAGE_ID_PLACEHOLDER = "XXX"
+
+# Filesystem recovery data scripts for FA-MDR, maintained by IBM at
+# https://github.com/IBM/storage-fusion/tree/master/fusion-access
+# Pinned to a commit on purpose: the scripts apply resources to a live recovery
+# cluster, so picking up an upstream change has to be a reviewed bump here
+# rather than something a CI run inherits silently. Override the ref with
+# ENV_DATA['fa_mdr_recovery_scripts_ref'] to test an unreleased version.
+FA_MDR_RECOVERY_SCRIPTS_REF = "d967d0563f774370359d06476de707c4a221a6fb"
+FA_MDR_RECOVERY_SCRIPTS_URL = (
+    "https://raw.githubusercontent.com/IBM/storage-fusion/{ref}/fusion-access/{script}"
+)
+FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT = "collectFsRecoveryData.sh"
+FA_MDR_APPLY_RECOVERY_DATA_SCRIPT = "applyFsRecoveryData.sh"
 # Pinned commit URL for the IBM Storage Scale MCO (Machine Config Operator)
 # manifest. The URL is not stable and is expected to change over time.
 IBM_STORAGE_SCALE_MCO_URL = (
@@ -4266,6 +4429,10 @@ NFS_DEFAULT_SERVICE_NAME = "ocs-storagecluster-cephnfs-service"
 NFS_SNAPSHOT_CLASS_NAME = "ocs-storagecluster-nfsplugin-snapclass"
 DAEMONSET_CSI_CEPHFS = "openshift-storage.cephfs.csi.ceph.com-nodeplugin"
 DAEMONSET_CSI_RBD = "openshift-storage.rbd.csi.ceph.com-nodeplugin"
+# CSI nodeplugin daemonset names used before ODF 4.19, where the daemonsets
+# were created by rook-ceph operator instead of cephcsi-operator
+DAEMONSET_CSI_CEPHFS_PRE_419 = "csi-cephfsplugin"
+DAEMONSET_CSI_RBD_PRE_419 = "csi-rbdplugin"
 DAEMONSET_CSI_RBD_CSI_ADDONS = (
     "openshift-storage.rbd.csi.ceph.com-nodeplugin-csi-addons"
 )
@@ -4453,3 +4620,124 @@ MCG_PV_POOL_NUM_VOLUMES = {
     "dev-env": 1,
     "mini-env": 1,
 }
+
+# MCG core image hardening (RHSTOR-9530): the hardened mcg-core-rhel9 image, the
+# components expected to run it, and the tools/paths it removed vs. must keep.
+
+# Image-name substring used to find the pods/containers running the mcg-core image
+MCG_CORE_IMAGE_NAME_SUBSTRING = "mcg-core-rhel9"
+
+# Pod-name substrings of the components expected to run the mcg-core image
+MCG_CORE_IMAGE_EXPECTED_POD_COMPONENTS = [
+    "noobaa-core",
+    "noobaa-endpoint",
+    "noobaa-bg-workers",
+]
+
+# The noobaa-core module tree inside the image, and the compiled add-ons it holds
+MCG_CORE_IMAGE_NOOBAA_CORE_DIR = "/root/node_modules/noobaa-core"
+MCG_CORE_IMAGE_NATIVE_ADDON_DIR = f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/build/Release"
+
+# Vendored librdkafka tree; the hardening dropped its build leftovers (below) but
+# kept the tree itself, so its presence is a positive control for those checks
+MCG_CORE_IMAGE_NODE_RDKAFKA_DIR = (
+    f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/node_modules/node-rdkafka"
+)
+MCG_CORE_IMAGE_LIBRDKAFKA_DIR = f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/deps/librdkafka"
+
+# Non-essential tools the hardening removed
+MCG_CORE_HARDENING_FORBIDDEN_BINARIES = [
+    "npm",
+    "strace",
+    "wget",
+    "nc",
+    "oc",
+    "kubectl",
+    "tar",
+]
+
+# librdkafka build leftovers (C sources and examples) the hardening removed
+MCG_CORE_HARDENING_FORBIDDEN_ARTIFACT_DIRS = [
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/src",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/examples",
+]
+
+# Packaging archive left in /tmp after extraction, which the hardening removed
+MCG_CORE_HARDENING_NVA_TAR_GLOB = "/tmp/noobaa-NVA.tar*"
+
+# Essential tools that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_BINARIES = [
+    "bash",
+    "sh",
+    "node",
+    "cat",
+    "grep",
+    "awk",
+    "sed",
+    "date",
+    "mv",
+    "rm",
+    "cp",
+    "mkdir",
+    "chmod",
+    "touch",
+    "ls",
+    "find",
+    "kill",
+    "sleep",
+    "base64",
+    "openssl",
+    "ps",
+    "less",
+]
+
+# Essential paths that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_PATHS = [
+    "/usr/sbin/rsyslogd",
+    "/usr/sbin/logrotate",
+    "/usr/local/bin/node",
+    MCG_CORE_IMAGE_NATIVE_ADDON_DIR,
+]
+
+# Essential configuration files that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_FILES = [
+    "/etc/rsyslog.conf",
+    "/etc/logrotate.d/noobaa-logrotate",
+]
+
+# MCG core image size reduction (RHSTOR-9572): the extra build leftovers and
+# debug tools the slim ODF 5.1 image dropped, on top of the hardening lists
+# above.
+MCG_CORE_SLIM_REMOVED_PATHS = [
+    "/usr/bin/vim",
+    "/usr/share/vim",
+    "/usr/bin/lsof",
+    "/usr/local/bin/npm",
+    "/usr/share/doc/nodejs",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+]
+
+# Paths RHSTOR-9572 listed but the 5.1 image still ships, tracked by
+# DFBUGS-13253. Excluded from the removed-path check so it reports real
+# regressions rather than a known defect. Delete entries here as the fix lands
+# to put them back under test; when the list is empty, delete it and its uses.
+MCG_CORE_SLIM_KNOWN_LEFTOVERS_DFBUGS_13253 = [
+    "/usr/bin/lsof",
+    "/usr/share/doc/nodejs",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+]
+
+# Directory roots holding the leftover compiler output DFBUGS-13253 covers.
+# Filters the open artifact search so it still catches new leftovers appearing
+# anywhere else.
+MCG_CORE_SLIM_KNOWN_LEFTOVER_DIRS_DFBUGS_13253 = [
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/.deps",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/.deps",
+    f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/node_modules/heapdump/build/Release",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/src-cpp",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/tests",
+]

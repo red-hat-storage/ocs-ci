@@ -57,6 +57,7 @@ from ocs_ci.utility.version import (
 from ocs_ci.framework.pytest_customization.marks import (
     purple_squad,
     multicluster_roles,
+    skip_polarion_id_check,
 )
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,7 @@ class TestUpgradeOCP(ManageTest):
                 f" {version_before_upgrade}, new config file will not be loaded"
             )
 
+    @skip_polarion_id_check
     def test_upgrade_ocp(
         self, zone_rank, role_rank, config_index, reduce_and_resume_cluster_load
     ):
@@ -139,7 +141,10 @@ class TestUpgradeOCP(ManageTest):
                 local_zone_odf = get_primary_cluster_config()
             ceph_cluster = CephClusterMultiCluster(local_zone_odf)
             health_monitor = MulticlusterCephHealthMonitor
-        elif config.DEPLOYMENT.get("ocp_only_upgrade"):
+        elif config.DEPLOYMENT.get("ocp_only_upgrade") or config.DEPLOYMENT.get(
+            "fusion_access"
+        ):
+            # No CephCluster on OCP-only or Fusion Access clusters
             ceph_cluster = None
             health_monitor = DummyCephHealthMonitor
         else:
@@ -381,6 +386,7 @@ class TestUpgradeOCP(ManageTest):
             and not acm_cluster
             and not hci_client
             and not config.DEPLOYMENT.get("ocp_only_upgrade")
+            and not config.DEPLOYMENT.get("fusion_access")
         ):
             new_ceph_cluster = CephCluster()
             # Increased timeout because of this bug:

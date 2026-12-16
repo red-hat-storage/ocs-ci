@@ -1431,3 +1431,58 @@ class MCG:
         self.exec_mcg_cmd(
             cmd=cmd,
         )
+
+    @staticmethod
+    def get_mcg_core_image_containers():
+        """
+        Discover the containers running the MCG core image, across active pods
+        (phase Running or Pending; terminal pods are ignored as non-replicas).
+
+        A container is "runnable" when it is exec-able (Running pod + container in
+        the "running" state). Readiness is NOT required: noobaa-core is an
+        active/standby pair and the standby stays not-ready on purpose, yet runs
+        the same image and must be inspected. Any other active image-matching
+        container (Pending pod, or waiting/crash-looping/terminating) is returned
+        in "excluded" so callers can refuse to pass on a partial replica set.
+
+        Static so callers need no MCG instance just to inspect the containers.
+
+        Returns:
+            tuple: (runnable, excluded) where runnable is a list of
+                (Pod, container_name) and excluded is a list of
+                (pod_name, container_name, reason)
+
+        """
+        pod_ocp = OCP(
+            kind=constants.POD,
+            namespace=config.ENV_DATA["cluster_namespace"],
+            selector=constants.NOOBAA_APP_LABEL,
+        )
+        runnable = []
+        excluded = []
+        active_phases = (constants.STATUS_RUNNING, constants.STATUS_PENDING)
+        for pod_data in pod_ocp.get()["items"]:
+            phase = pod_data.get("status", {}).get("phase")
+            if phase not in active_phases:
+                continue
+            container_states = {
+                status["name"]: status.get("state") or {}
+                for status in pod_data.get("status", {}).get("containerStatuses") or []
+            }
+            pod_name = pod_data["metadata"]["name"]
+            pod_obj = Pod(**pod_data)
+            for container in pod_data["spec"]["containers"]:
+                name = container["name"]
+                if constants.MCG_CORE_IMAGE_NAME_SUBSTRING not in container["image"]:
+                    continue
+                state = container_states.get(name, {})
+                if phase == constants.STATUS_RUNNING and "running" in state:
+                    runnable.append((pod_obj, name))
+                else:
+                    reason = (
+                        f"pod phase {phase}"
+                        if phase != constants.STATUS_RUNNING
+                        else f"container state '{next(iter(state), 'unknown')}'"
+                    )
+                    excluded.append((pod_name, name, reason))
+        return runnable, excluded
