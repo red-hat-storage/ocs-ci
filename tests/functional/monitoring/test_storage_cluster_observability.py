@@ -176,19 +176,23 @@ def test_storage_cluster_observability(prometheus_session):
         ), f"Alert {cr_config.alert}: duration '{rule_duration}' != 600 (10m)"
 
         rule_expr = matching_rule.get("query", "")
-        assert (
-            cr_config.metric in rule_expr
-        ), f"Alert {cr_config.alert}: metric {cr_config.metric} not in expression"
         primary_expr = re.split(r"\s+unless\s+", rule_expr, maxsplit=1)[0]
-        assert (
-            "== 2" in primary_expr
+        metric_pattern = (
+            rf"(?<![a-zA-Z0-9_:]){re.escape(cr_config.metric)}"
+            rf"(?![a-zA-Z0-9_:])"
+        )
+        assert re.search(
+            metric_pattern, primary_expr
+        ), f"Alert {cr_config.alert}: metric {cr_config.metric} not in expression"
+        assert re.search(
+            r"==\s*2(?:\s|$|[^\d.])", primary_expr
         ), f"Alert {cr_config.alert}: failure condition '== 2' not in primary expression"
 
         if cr_config.alert != "OCSCephClusterPhaseFailure":
             suppression_pattern = (
                 r"unless\s+on\s*\(\s*namespace\s*\)\s+"
                 r"ocs_cephcluster_status_phase(?:\s*\{[^}]*\})?"
-                r"\s*==\s*2"
+                r"\s*==\s*2(?:\s|$|[^\d.])"
             )
             assert re.search(
                 suppression_pattern, rule_expr
