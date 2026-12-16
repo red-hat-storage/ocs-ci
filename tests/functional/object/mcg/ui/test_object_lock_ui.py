@@ -4,7 +4,7 @@ Object Lock enablement testing for MCG/NooBaa via the ODF Console UI.
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import botocore.exceptions
 import pytest
@@ -22,6 +22,7 @@ from ocs_ci.framework.pytest_customization.marks import (
 )
 from ocs_ci.framework import config
 from ocs_ci.framework.testlib import MCGTest
+from ocs_ci.ocs import constants
 from ocs_ci.ocs.bucket_utils import (
     remove_object_lock_from_objects_in_bucket,
     s3_delete_bucket,
@@ -35,7 +36,7 @@ from ocs_ci.ocs.bucket_utils import (
     verify_object_lock_protection,
 )
 from ocs_ci.ocs.ocp import OCP
-from ocs_ci.ocs.resources.objectbucket import OBC
+from ocs_ci.ocs.resources.objectbucket import OBC, wait_for_obc_phase
 from ocs_ci.ocs.ui.page_objects.buckets_tab import BucketsTab
 from ocs_ci.ocs.ui.page_objects.object_lock_tab import ObjectLockTab
 
@@ -239,7 +240,7 @@ class TestObjectLockDay2UI(MCGTest):
 
         logger.test_step("Phase 4: COMPLIANCE object - shorten/downgrade blocked")
         comp_version = self._upload_and_get_version(mcg_obj, bucket_name, "comp-object")
-        retain_365d = datetime.utcnow() + timedelta(days=365)
+        retain_365d = datetime.now(timezone.utc) + timedelta(days=365)
         s3_put_object_retention(
             mcg_obj,
             bucket_name,
@@ -267,9 +268,9 @@ class TestObjectLockDay2UI(MCGTest):
         logger.assertion(
             f"Set button enabled after COMPLIANCE shorten attempt: {save_enabled}"
         )
-        if save_enabled:
-            logger.info("UI did not disable Set; submitting so S3 can prove rejection")
-            object_lock_tab.submit_object_retention()
+        assert (
+            not save_enabled
+        ), "Console must keep 'Set' disabled for a COMPLIANCE shorten/downgrade"
         object_lock_tab.close_modal()
         retention_after = s3_get_object_retention(
             mcg_obj, bucket_name, "comp-object", version_id=comp_version
@@ -359,6 +360,11 @@ class TestObjectLockDay2UI(MCGTest):
         )
         BucketsTab().nav_object_storage_page()
         _, obc_ui_claim = BucketsTab().create_bucket_ui("obc", return_name=True)
+        wait_for_obc_phase(
+            obc_ui_claim,
+            config.ENV_DATA["cluster_namespace"],
+            constants.STATUS_BOUND,
+        )
         obc_ui_bucket = OBC(obc_ui_claim).bucket_name
         object_lock_cleanup(obc_ui_bucket, obc_name=obc_ui_claim)
         logger.info(f"UI OBC claim '{obc_ui_claim}' -> bucket '{obc_ui_bucket}'")

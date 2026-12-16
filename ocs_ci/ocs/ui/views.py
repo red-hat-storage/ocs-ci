@@ -4024,19 +4024,6 @@ bucket_tab = {
         "//button[@role='menuitem'][.//span[normalize-space(.)='Set Retention']]",
         By.XPATH,
     ),
-    "edit_retention_mode_tile": (
-        "//div[@role='dialog']//div[@role='option']"
-        "[.//div[contains(@class, 'c-tile__title') and normalize-space(.)='{}']]",
-        By.XPATH,
-    ),
-    "edit_retention_period_input": (
-        "//div[@role='dialog']//input[@aria-label='Retention period']",
-        By.XPATH,
-    ),
-    "edit_retention_save_button": (
-        "//div[@role='dialog']//button[contains(@class, 'm-primary')][normalize-space(.)='Set']",
-        By.XPATH,
-    ),
     "set_retention_modal_title": (
         "//div[@role='dialog']//h1[normalize-space(.)='Set retention']",
         By.XPATH,
@@ -4049,8 +4036,14 @@ bucket_tab = {
         "//button[@role='menuitem'][.//span[normalize-space(.)='Legal hold']]",
         By.XPATH,
     ),
-    "legal_hold_modal_submit_button": (
-        "//div[@role='dialog']//button[contains(@class, 'm-primary')]",
+    "legal_hold_apply_button": (
+        "//*[contains(@class, 'c-alert-group__item')]"
+        "//button[contains(@class, 'm-primary')][normalize-space(.)='Apply']",
+        By.XPATH,
+    ),
+    "legal_hold_remove_button": (
+        "//*[contains(@class, 'c-alert-group__item')]"
+        "//button[contains(@class, 'm-primary')][normalize-space(.)='Remove']",
         By.XPATH,
     ),
     "object_action_preview": (

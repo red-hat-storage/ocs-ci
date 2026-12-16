@@ -65,34 +65,35 @@ class ObjectLockTab(BucketsTab):
         logger.info(f"Object Lock status label reads: '{status}'")
         return status
 
-    def _fill_retention_dialog(
-        self, mode, period, unit, mode_tile_key, period_input_key, save_key, submit=True
-    ):
+    def _fill_retention_dialog(self, mode, period, unit, submit=True):
         """
-        Fill the shared retention dialog (mode tile + period + unit), optionally
-        submitting it.
+        Fill the retention dialog (mode tile + period + unit), optionally submitting.
+
+        The default-retention modal ("Set default retention") and the per-object
+        modal ("Set retention") are the same PatternFly form -- identical mode tiles,
+        period input, unit select and Set button -- so both flows share the single
+        ``default_retention_*`` locator set.
 
         Args:
             mode (str): UI-visible retention mode tile label.
             period (int): Retention period value.
             unit (str): UI-visible unit option label (e.g. "Days" / "Years").
-            mode_tile_key (str): bucket_tab locator key for the mode tile.
-            period_input_key (str): bucket_tab locator key for the period input.
-            save_key (str): bucket_tab locator key for the dialog submit button.
-            submit (bool): When True (default) click the dialog save button. Set to
+            submit (bool): When True (default) click the dialog Set button. Set to
                 False to fill the fields only -- used when the caller first wants to
-                inspect whether the save button is enabled (e.g. a COMPLIANCE shorten
-                the UI is expected to block by disabling Save).
+                inspect whether the Set button is enabled (e.g. a COMPLIANCE shorten
+                the UI is expected to block by disabling Set).
         """
         logger.info(f"Selecting retention mode tile '{mode}'")
         self.do_click(
-            format_locator(self.bucket_tab[mode_tile_key], mode),
+            format_locator(self.bucket_tab["default_retention_mode_tile"], mode),
             enable_screenshot=True,
         )
 
         logger.info(f"Setting retention period to {period}")
-        self.do_clear(self.bucket_tab[period_input_key])
-        self.do_send_keys(self.bucket_tab[period_input_key], str(period))
+        self.do_clear(self.bucket_tab["default_retention_period_input"])
+        self.do_send_keys(
+            self.bucket_tab["default_retention_period_input"], str(period)
+        )
 
         logger.info(f"Selecting retention unit '{unit}'")
         self.do_click(self.bucket_tab["default_retention_unit_dropdown"])
@@ -103,7 +104,9 @@ class ObjectLockTab(BucketsTab):
 
         if submit:
             logger.info("Submitting the retention dialog")
-            self.do_click(self.bucket_tab[save_key], enable_screenshot=True)
+            self.do_click(
+                self.bucket_tab["default_retention_save_button"], enable_screenshot=True
+            )
             self.page_has_loaded()
 
     def is_object_retention_save_enabled(self):
@@ -120,27 +123,17 @@ class ObjectLockTab(BucketsTab):
             present but disabled, or not rendered at all.
         """
         if not self.check_element_presence(
-            self.bucket_tab["edit_retention_save_button"][::-1],
+            self.bucket_tab["default_retention_save_button"][::-1],
             timeout=15,
             use_fallback=False,
         ):
             logger.info("Set retention button not present")
             return False
         disabled = self.get_element_attribute(
-            self.bucket_tab["edit_retention_save_button"], "disabled", safe=True
+            self.bucket_tab["default_retention_save_button"], "disabled", safe=True
         )
         logger.info(f"Set retention button disabled attribute: {disabled!r}")
         return not disabled
-
-    def submit_object_retention(self):
-        """
-        Click "Set" on the already-filled per-object Set retention modal.
-        """
-        logger.info("Submitting the per-object Set retention modal")
-        self.do_click(
-            self.bucket_tab["edit_retention_save_button"], enable_screenshot=True
-        )
-        self.page_has_loaded()
 
     def set_default_retention(self, mode, period, unit="Days"):
         """
@@ -157,14 +150,7 @@ class ObjectLockTab(BucketsTab):
         self.do_click(
             self.bucket_tab["default_retention_toggle"], enable_screenshot=True
         )
-        self._fill_retention_dialog(
-            mode,
-            period,
-            unit,
-            mode_tile_key="default_retention_mode_tile",
-            period_input_key="default_retention_period_input",
-            save_key="default_retention_save_button",
-        )
+        self._fill_retention_dialog(mode, period, unit)
 
     def update_default_retention(self, mode, period, unit="Days"):
         """
@@ -181,14 +167,7 @@ class ObjectLockTab(BucketsTab):
         self.do_click(
             self.bucket_tab["default_retention_edit_button"], enable_screenshot=True
         )
-        self._fill_retention_dialog(
-            mode,
-            period,
-            unit,
-            mode_tile_key="default_retention_mode_tile",
-            period_input_key="default_retention_period_input",
-            save_key="default_retention_save_button",
-        )
+        self._fill_retention_dialog(mode, period, unit)
 
     def _open_object_action_modal(self, object_key, kebab_option_key):
         """
@@ -242,15 +221,7 @@ class ObjectLockTab(BucketsTab):
                 with :meth:`is_object_retention_save_enabled` to check whether the UI
                 blocked the change by disabling "Set".
         """
-        self._fill_retention_dialog(
-            mode,
-            period,
-            unit,
-            mode_tile_key="edit_retention_mode_tile",
-            period_input_key="edit_retention_period_input",
-            save_key="edit_retention_save_button",
-            submit=submit,
-        )
+        self._fill_retention_dialog(mode, period, unit, submit=submit)
 
     def is_set_retention_modal_open(self):
         """
@@ -302,20 +273,20 @@ class ObjectLockTab(BucketsTab):
 
     def apply_object_legal_hold(self):
         """
-        Confirm applying legal hold from the open "Apply legal hold" modal.
+        Confirm applying legal hold from the open "Apply legal hold" confirmation.
         """
-        logger.info("Submitting the Apply legal hold modal")
+        logger.info("Clicking Apply on the legal hold confirmation")
         self.do_click(
-            self.bucket_tab["legal_hold_modal_submit_button"], enable_screenshot=True
+            self.bucket_tab["legal_hold_apply_button"], enable_screenshot=True
         )
         self.page_has_loaded()
 
     def remove_object_legal_hold(self):
         """
-        Confirm removing legal hold from the open "Remove legal hold" modal.
+        Confirm removing legal hold from the open "Remove legal hold" confirmation.
         """
-        logger.info("Submitting the Remove legal hold modal")
+        logger.info("Clicking Remove on the legal hold confirmation")
         self.do_click(
-            self.bucket_tab["legal_hold_modal_submit_button"], enable_screenshot=True
+            self.bucket_tab["legal_hold_remove_button"], enable_screenshot=True
         )
         self.page_has_loaded()
