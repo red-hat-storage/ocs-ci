@@ -490,7 +490,7 @@ def cleanup_nodes_for_lso_install():
     """
     Cleanup before installing lso
     """
-    from ocs_ci.deployment.baremetal import clean_disks_for_nodes
+    from ocs_ci.deployment.helpers.baremetal_disk_helpers import clean_disks_for_nodes
 
     nodes = get_all_nodes()
     node_objs = get_node_objs(nodes)
