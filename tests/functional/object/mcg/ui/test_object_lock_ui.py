@@ -79,52 +79,96 @@ class TestObjectLockDay2UI(MCGTest):
         """
         return s3_put_object(mcg_obj, bucket_name, key, data).get("VersionId")
 
+    @staticmethod
+    def _assert_retention_window(retention, upload_start, upload_end, expected_days):
+        """
+        Assert the object's RetainUntilDate matches upload time plus expected_days.
+
+        Guards against an implementation that stamps every object with a fixed (e.g.
+        one-day) deadline while still reporting the correct Mode / Days: the deadline
+        must fall roughly in ``[upload_start, upload_end] + expected_days``.
+
+        Args:
+            retention (dict): ``s3_get_object_retention`` response.
+            upload_start (datetime): Tz-aware time captured just before the upload.
+            upload_end (datetime): Tz-aware time captured just after the upload.
+            expected_days (int): Expected retention period in days.
+        """
+        retain_until = retention["Retention"]["RetainUntilDate"]
+        tolerance = timedelta(minutes=10)
+        lower = upload_start + timedelta(days=expected_days) - tolerance
+        upper = upload_end + timedelta(days=expected_days) + tolerance
+        assert lower <= retain_until <= upper, (
+            f"RetainUntilDate {retain_until} outside expected window "
+            f"[{lower}, {upper}] for a {expected_days}-day retention"
+        )
+
     @pytest.fixture(scope="function")
     def object_lock_cleanup(self, request, mcg_obj):
         """
         Register buckets (and OBCs) for Object-Lock-safe teardown.
 
         Returns:
-            function: Call with (bucket_name, obc_name=None) to register a resource.
-                Pass obc_name for OBC-backed buckets so the claim is deleted.
+            function: Call with (bucket_name=None, obc_name=None) to register a
+                resource. For an OBC, register the claim immediately after creation
+                (before waiting for Bound) with ``obc_name`` only; call again with the
+                resolved ``bucket_name`` once available -- the entry is matched by
+                ``obc_name`` and updated in place. The backing bucket is resolved from
+                the claim at teardown when a bucket name was never captured.
         """
         resources_to_cleanup = []
 
-        def _register(bucket_name, obc_name=None):
-            if bucket_name and not any(
-                b == bucket_name for b, _ in resources_to_cleanup
-            ):
-                resources_to_cleanup.append((bucket_name, obc_name))
+        def _register(bucket_name=None, obc_name=None):
+            for i, (b, o) in enumerate(resources_to_cleanup):
+                if obc_name and o == obc_name:
+                    resources_to_cleanup[i] = (bucket_name or b, obc_name)
+                    return
+                if bucket_name and b == bucket_name and o is None:
+                    return
+            resources_to_cleanup.append((bucket_name, obc_name))
 
         def _cleanup():
             for bucket_name, obc_name in resources_to_cleanup:
-                logger.info(f"Cleaning up Object Lock bucket '{bucket_name}'")
-                try:
-                    remove_object_lock_from_objects_in_bucket(bucket_name)
-                except Exception as e:
-                    logger.warning(f"DB lock-scrub failed for '{bucket_name}': {e}")
-
-                try:
-                    all_versions = s3_list_object_versions(mcg_obj, bucket_name)
-                except Exception as e:
-                    logger.warning(f"Listing versions for '{bucket_name}' failed: {e}")
-                    all_versions = {}
-
-                for version in all_versions.get("Versions", []) + all_versions.get(
-                    "DeleteMarkers", []
-                ):
+                # A claim registered before it reached Bound has no bucket name yet;
+                # resolve it from the claim now so the backing bucket can be scrubbed.
+                if not bucket_name and obc_name:
                     try:
-                        s3_delete_object(
-                            mcg_obj,
-                            bucket_name,
-                            version["Key"],
-                            versionid=version["VersionId"],
-                        )
+                        bucket_name = OBC(obc_name).bucket_name
                     except Exception as e:
                         logger.warning(
-                            f"Deleting version '{version['VersionId']}' of "
-                            f"'{version['Key']}' in '{bucket_name}' failed: {e}"
+                            f"Could not resolve bucket for OBC '{obc_name}': {e}"
                         )
+
+                if bucket_name:
+                    logger.info(f"Cleaning up Object Lock bucket '{bucket_name}'")
+                    try:
+                        remove_object_lock_from_objects_in_bucket(bucket_name)
+                    except Exception as e:
+                        logger.warning(f"DB lock-scrub failed for '{bucket_name}': {e}")
+
+                    try:
+                        all_versions = s3_list_object_versions(mcg_obj, bucket_name)
+                    except Exception as e:
+                        logger.warning(
+                            f"Listing versions for '{bucket_name}' failed: {e}"
+                        )
+                        all_versions = {}
+
+                    for version in all_versions.get("Versions", []) + all_versions.get(
+                        "DeleteMarkers", []
+                    ):
+                        try:
+                            s3_delete_object(
+                                mcg_obj,
+                                bucket_name,
+                                version["Key"],
+                                versionid=version["VersionId"],
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                f"Deleting version '{version['VersionId']}' of "
+                                f"'{version['Key']}' in '{bucket_name}' failed: {e}"
+                            )
 
                 try:
                     if obc_name:
@@ -132,10 +176,13 @@ class TestObjectLockDay2UI(MCGTest):
                             kind="ObjectBucketClaim",
                             namespace=config.ENV_DATA["cluster_namespace"],
                         ).delete(resource_name=obc_name)
-                    else:
+                    elif bucket_name:
                         s3_delete_bucket(mcg_obj, bucket_name)
                 except Exception as e:
-                    logger.warning(f"Deleting resource for '{bucket_name}' failed: {e}")
+                    logger.warning(
+                        f"Deleting resource (bucket='{bucket_name}', "
+                        f"obc='{obc_name}') failed: {e}"
+                    )
 
         request.addfinalizer(_cleanup)
         return _register
@@ -219,10 +266,13 @@ class TestObjectLockDay2UI(MCGTest):
             "Legacy versions were deletable without bypass (enablement not retroactive)"
         )
 
+        upload_start = datetime.now(timezone.utc)
         new_version = self._upload_and_get_version(mcg_obj, bucket_name, "new-object")
+        upload_end = datetime.now(timezone.utc)
         retention = s3_get_object_retention(mcg_obj, bucket_name, "new-object")
         logger.assertion(f"new-object retention: {retention['Retention']}")
         assert retention["Retention"]["Mode"] == "GOVERNANCE"
+        self._assert_retention_window(retention, upload_start, upload_end, 30)
         verify_object_lock_protection(
             mcg_obj,
             bucket_name,
@@ -318,13 +368,17 @@ class TestObjectLockDay2UI(MCGTest):
         logger.test_step(
             "Phase 6: Update default retention (UI) affects new objects only"
         )
+        upload_start = datetime.now(timezone.utc)
         before_version = self._upload_and_get_version(
             mcg_obj, bucket_name, "before-update"
         )
+        upload_end = datetime.now(timezone.utc)
         before_retention = s3_get_object_retention(
             mcg_obj, bucket_name, "before-update", version_id=before_version
         )
         assert before_retention["Retention"]["Mode"] == "GOVERNANCE"
+        self._assert_retention_window(before_retention, upload_start, upload_end, 30)
+        before_retain_until = before_retention["Retention"]["RetainUntilDate"]
 
         logger.info("Changing default retention to COMPLIANCE 180d via UI")
         object_lock_tab.navigate_to_properties_tab(bucket_name)
@@ -338,12 +392,15 @@ class TestObjectLockDay2UI(MCGTest):
         assert default_retention["Mode"] == "COMPLIANCE"
         assert default_retention["Days"] == 180
 
+        upload_start = datetime.now(timezone.utc)
         s3_put_object(mcg_obj, bucket_name, "after-update", "object-data")
+        upload_end = datetime.now(timezone.utc)
         after_retention = s3_get_object_retention(mcg_obj, bucket_name, "after-update")
         logger.assertion(
             f"after-update inherits: {after_retention['Retention']['Mode']}"
         )
         assert after_retention["Retention"]["Mode"] == "COMPLIANCE"
+        self._assert_retention_window(after_retention, upload_start, upload_end, 180)
 
         before_retention_now = s3_get_object_retention(
             mcg_obj, bucket_name, "before-update", version_id=before_version
@@ -354,12 +411,18 @@ class TestObjectLockDay2UI(MCGTest):
         assert (
             before_retention_now["Retention"]["Mode"] == "GOVERNANCE"
         ), "Default-retention change must not affect existing objects"
+        assert (
+            before_retention_now["Retention"]["RetainUntilDate"] == before_retain_until
+        ), "Default-retention change must not alter an existing object's deadline"
 
         logger.test_step(
             "Phase 7: OBC variant - create via UI, enable COMPLIANCE 90d via UI"
         )
         BucketsTab().nav_object_storage_page()
         _, obc_ui_claim = BucketsTab().create_bucket_ui("obc", return_name=True)
+        # Register the claim for cleanup before waiting for Bound: if the claim never
+        # binds, the wait raises and the finalizer must still delete the claim.
+        object_lock_cleanup(obc_name=obc_ui_claim)
         wait_for_obc_phase(
             obc_ui_claim,
             config.ENV_DATA["cluster_namespace"],
@@ -381,7 +444,13 @@ class TestObjectLockDay2UI(MCGTest):
         assert default_retention["Mode"] == "COMPLIANCE"
         assert default_retention["Days"] == 90
 
+        upload_start = datetime.now(timezone.utc)
         s3_put_object(mcg_obj, obc_ui_bucket, "obc-ui-object", "object-data")
+        upload_end = datetime.now(timezone.utc)
+        obc_retention = s3_get_object_retention(mcg_obj, obc_ui_bucket, "obc-ui-object")
+        logger.assertion(f"obc-ui-object retention: {obc_retention['Retention']}")
+        assert obc_retention["Retention"]["Mode"] == "COMPLIANCE"
+        self._assert_retention_window(obc_retention, upload_start, upload_end, 90)
         logger.info(
             "Verifying the OBC's COMPLIANCE object is protected from deletion "
             "without bypass (lock-specific)"
