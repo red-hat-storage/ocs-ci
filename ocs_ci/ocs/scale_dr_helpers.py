@@ -66,8 +66,9 @@ MMEXPORTFS_FILESYSTEM_SECTIONS = (
     MMEXPORTFS_SG_DISKS,
 )
 
-# Field of an SG_DISKS row holding the NSD name, as in
+# Fields of an mmexportfs row, as in
 # ``%%home%%:60_SG_DISKS:lungroup1:1:localdisk_0x6005076810810...:``
+MMEXPORTFS_FILESYSTEM_FIELD = 2
 MMEXPORTFS_DISK_NAME_FIELD = 4
 
 # LocalDisk status.conditions[].type == "LocalDiskIO" reports its verdict through
@@ -490,13 +491,28 @@ def validate_localdisk_io_conditions(
     return True
 
 
+def _rows_missing_field(rows, field):
+    """
+    Return the rows that are truncated before a field, or carry it empty.
+
+    Args:
+        rows (list): Split mmexportfs lines of one section.
+        field (int): Index of the field the caller reads.
+
+    Returns:
+        list: The rows that do not carry a value in that field.
+
+    """
+    return [row for row in rows if len(row) <= field or not row[field]]
+
+
 def parse_mmexportfs(mmexportfs):
     """
     Parse the mmexportfs output carried by a FilesystemRecoveryData CR.
 
     Every line is colon separated and looks like
     ``%%home%%:30_SG_HEADR:fs1:...``, where the second field is the section tag
-    and, for the SG_ sections, the third field is the filesystem name.
+    and, for the ``SG_`` sections, the third field is the filesystem name.
 
     Args:
         mmexportfs (str): Content of spec.mmexportfs.
@@ -581,35 +597,38 @@ def validate_filesystem_recovery_data(filesystem_names, gpfs_cluster_id=None):
                 "recovery site"
             )
 
+        # A row truncated before the field it is read for creates its section
+        # without describing anything, so it would pass the section check above
+        # and then be skipped silently by the comprehensions below. Reject
+        # those rows first: an incomplete export is not a usable one.
+        required_fields = [
+            (section, MMEXPORTFS_FILESYSTEM_FIELD)
+            for section in MMEXPORTFS_FILESYSTEM_SECTIONS
+        ]
+        required_fields.append((MMEXPORTFS_SG_DISKS, MMEXPORTFS_DISK_NAME_FIELD))
+        truncated = {}
+        for section, field in required_fields:
+            rows = _rows_missing_field(sections[section], field)
+            if rows:
+                truncated[f"{section} field {field}"] = len(rows)
+        if truncated:
+            raise ResourceWrongStatusException(
+                f"{description} mmexportfs output has rows truncated before a "
+                f"field it is read for ({truncated}), the recovery site cannot "
+                "rebuild the filesystem from it"
+            )
+
         # Every SG_ line names the filesystem it describes. An FSRD holding
         # another filesystem's configuration would import the wrong disks.
         described = {
-            fields[2]
+            fields[MMEXPORTFS_FILESYSTEM_FIELD]
             for section in MMEXPORTFS_FILESYSTEM_SECTIONS
             for fields in sections[section]
-            if len(fields) > 2
         }
         if described != {filesystem_name}:
             raise UnexpectedBehaviour(
                 f"{description} mmexportfs output describes filesystems "
                 f"{described}, expected only {filesystem_name}"
-            )
-
-        # A truncated SG_DISKS row still names the filesystem, so it satisfies
-        # the checks above while carrying no NSD at all. Without a disk name
-        # the recovery site has nothing to import, so the row is rejected here
-        # rather than silently dropped by get_mmexportfs_disks().
-        nameless_disk_rows = [
-            fields
-            for fields in sections[MMEXPORTFS_SG_DISKS]
-            if len(fields) <= MMEXPORTFS_DISK_NAME_FIELD
-            or not fields[MMEXPORTFS_DISK_NAME_FIELD]
-        ]
-        if nameless_disk_rows:
-            raise ResourceWrongStatusException(
-                f"{description} mmexportfs output has "
-                f"{len(nameless_disk_rows)} {MMEXPORTFS_SG_DISKS} row(s) with "
-                "no NSD name, the recovery site has no disk to import"
             )
 
         logger.info(
