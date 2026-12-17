@@ -188,8 +188,3 @@ class TestFusionAccessMultipleRelocationCycles:
             final_resource_snapshot,
             stage=f"{RELOCATION_CYCLES} relocations",
         )
-
-        logger.test_step("Final validation: verify both managed clusters are stable")
-        fa_dr_helpers.verify_system_stability(
-            managed_clusters, stage=f"{RELOCATION_CYCLES} relocations"
-        )

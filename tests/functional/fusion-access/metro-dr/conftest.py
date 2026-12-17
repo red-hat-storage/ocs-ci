@@ -9,6 +9,7 @@ from ocs_ci.helpers.fusionaccess_dr_helpers import (
     APP_TYPE_DISCOVERED_RECIPE,
     APP_TYPE_DISCOVERED_VM,
     FusionAccessDRApp,
+    cleanup_released_pvs,
 )
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.ocp import OCP
@@ -112,7 +113,11 @@ def fusionaccess_dr_workloads(
     is registered here that explicitly requests deletion (without waiting -
     the wrapped fixtures' teardown already waits) of every VM and PVC of
     every deployed application, on every managed cluster, as a Fusion Access
-    specific safety net.
+    specific safety net. It also runs the same known-bug workaround for PVs
+    stuck Released that :func:`relocate_dr_apps` applies after every
+    relocation cycle - see :func:`cleanup_released_pvs`. Every step is best
+    effort: one step failing is logged and does not stop the rest from
+    running.
 
     """
     apps = []
@@ -164,26 +169,61 @@ def fusionaccess_dr_workloads(
         if not namespaces:
             return
         restore_index = config.cur_index
+        errors = []
         try:
             for cluster in get_non_acm_cluster_config():
                 config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+                cluster_name = cluster.ENV_DATA.get("cluster_name")
                 for namespace in vm_namespaces:
                     # The wrapped fixtures' CnvWorkload.delete_workload() does
                     # not reliably delete the VM itself for ApplicationSet
                     # based apps, leaving it running forever and the wrapped
-                    # teardown waiting on its pod indefinitely.
-                    run_cmd(  # IgnoreDeprecation
-                        f"oc delete {constants.VIRTUAL_MACHINE} --all "
-                        f"-n {namespace} --wait=false --ignore-not-found"
-                    )
+                    # teardown waiting on its pod indefinitely. Every step
+                    # below is independent and best effort, so one failing
+                    # must not skip the rest of this namespace, this cluster,
+                    # or the other cluster.
+                    try:
+                        run_cmd(  # IgnoreDeprecation
+                            f"oc delete {constants.VIRTUAL_MACHINE} --all "
+                            f"-n {namespace} --wait=false --ignore-not-found"
+                        )
+                    except Exception as ex:
+                        errors.append(
+                            f"Deleting VMs in {namespace} on {cluster_name}: {ex}"
+                        )
                 for namespace in namespaces:
-                    run_cmd(  # IgnoreDeprecation
-                        f"oc delete pvc --all -n {namespace} --wait=false "
-                        f"--ignore-not-found"
-                    )
-                    _patch_stuck_pvs_and_delete_pvcs(namespace)
+                    try:
+                        run_cmd(  # IgnoreDeprecation
+                            f"oc delete pvc --all -n {namespace} --wait=false "
+                            f"--ignore-not-found"
+                        )
+                    except Exception as ex:
+                        errors.append(
+                            f"Deleting PVCs in {namespace} on {cluster_name}: {ex}"
+                        )
+                    try:
+                        _patch_stuck_pvs_and_delete_pvcs(namespace)
+                    except Exception as ex:
+                        errors.append(
+                            f"Patching stuck PVs/PVCs in {namespace} on "
+                            f"{cluster_name}: {ex}"
+                        )
+                # Best effort cleanup of the known CSI driver bug that leaves
+                # a PV stuck Released after its PVC is deleted (see
+                # cleanup_released_pvs) - the PVC deletions above are
+                # non-blocking, so a PV may not have reached Released by the
+                # time this runs, leaving it for a later run to clean up.
+                try:
+                    cleanup_released_pvs(apps)
+                except Exception as ex:
+                    errors.append(f"Cleaning up Released PVs on {cluster_name}: {ex}")
         finally:
             config.switch_ctx(restore_index)
+        if errors:
+            logger.warning(
+                "Fusion Access forced cleanup finalizer hit "
+                f"{len(errors)} error(s), continuing best effort: {errors}"
+            )
 
     request.addfinalizer(_force_delete_app_resources)
 

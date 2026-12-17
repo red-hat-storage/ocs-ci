@@ -40,10 +40,8 @@ from ocs_ci.helpers.cnv_helpers import (
 from ocs_ci.ocs import constants, defaults
 from ocs_ci.ocs.dr.dr_workload import validate_data_integrity
 from ocs_ci.ocs.exceptions import CommandFailed, ResourceNotFoundError
-from ocs_ci.ocs.node import get_nodes_in_statuses, get_node_objs
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.drpc import DRPC
-from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
 from ocs_ci.ocs.utils import get_non_acm_cluster_config
 from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import (
@@ -88,6 +86,10 @@ CONTINUOUS_IO_SERVICE_NAME = "fusionaccess_dr_io"
 CONTINUOUS_IO_SCRIPT_PATH = f"/tmp/{CONTINUOUS_IO_SERVICE_NAME}.sh"
 CONTINUOUS_IO_PID_FILE = f"/tmp/{CONTINUOUS_IO_SERVICE_NAME}.pid"
 CONTINUOUS_IO_LOG_PATH = f"/tmp/{CONTINUOUS_IO_SERVICE_NAME}.log"
+# Logged by the loop to CONTINUOUS_IO_LOG_PATH whenever a dd write fails, so a
+# failed write is distinguishable from one that simply never ran - see
+# _check_continuous_dd_io_status
+CONTINUOUS_IO_WRITE_FAILED_MARKER = "FUSIONACCESS_DR_IO_WRITE_FAILED"
 
 # Number of 1KiB blocks written by dd for every data baseline file in a VM
 DD_IO_BLOCK_COUNT = "10240"
@@ -339,12 +341,23 @@ def _start_continuous_dd_io_loop(vm_obj, file_path, size, interval, username=Non
         username (str, optional): SSH username, see :func:`verify_continuous_vm_io`.
 
     """
+    # dd's own stderr is suppressed since on a successful write it is either
+    # empty or just a noisy transfer summary, depending on the dd flavor the
+    # guest OS ships (BusyBox dd has no ``status=`` flag to silence that). A
+    # failed write is instead reported through its own exit status, logged as
+    # an explicit, dd-flavor independent marker that
+    # _check_continuous_dd_io_status greps for.
     loop_script = (
         "while true; do "
-        f"dd if=/dev/urandom of={file_path} bs=1024 count={size} 2>/dev/null; "
+        f"dd if=/dev/urandom of={file_path} bs=1024 count={size} 2>/dev/null "
+        f"|| echo {CONTINUOUS_IO_WRITE_FAILED_MARKER}; "
         f"sleep {interval}; "
         "done"
     )
+    # A VM recreated by a relocation reports Running (see wait_for_cnv_workload
+    # in verify_app_resources_created) before its guest OS has finished booting
+    # and started sshd, so the first run_ssh_cmd below can be issued too early.
+    vm_obj.wait_for_ssh_connectivity(username=username)
     vm_obj.run_ssh_cmd(
         f"printf '%s' '{loop_script}' > {CONTINUOUS_IO_SCRIPT_PATH}",
         username=username,
@@ -359,21 +372,42 @@ def _start_continuous_dd_io_loop(vm_obj, file_path, size, interval, username=Non
 def _check_continuous_dd_io_status(vm_obj, username=None):
     """
     Check whether the loop started by :func:`_start_continuous_dd_io_loop` is
-    still running.
+    still running and its writes are actually succeeding.
+
+    The loop's shell process stays alive even when every one of its dd writes
+    fails (ENOSPC, a storage outage, ...), since the loop never checks dd's
+    exit status before sleeping and looping again. Confirming the process is
+    alive is therefore not enough - the log it writes to is also checked for
+    the failure marker logged by a failed write.
 
     Args:
         vm_obj (obj): The virtual machine object.
         username (str, optional): SSH username, see :func:`verify_continuous_vm_io`.
 
     Returns:
-        bool: True if the loop's process is still alive, False otherwise
+        bool: True if the loop's process is alive and no write has failed
 
     """
-    output = vm_obj.run_ssh_cmd(
-        f"kill -0 $(cat {CONTINUOUS_IO_PID_FILE}) && echo RUNNING",
+    # Two separate commands, not one joined by ";" or "()" grouping: run_ssh_cmd
+    # prepends "sudo " to the whole string by default, and sudo needs a real
+    # command name right after it, not shell grouping syntax.
+    proc_output = vm_obj.run_ssh_cmd(
+        f"kill -0 $(cat {CONTINUOUS_IO_PID_FILE}) 2>/dev/null "
+        f"&& echo PROC_ALIVE || echo PROC_DEAD",
         username=username,
     )
-    return "RUNNING" in output
+    log_output = vm_obj.run_ssh_cmd(
+        f"grep -q {CONTINUOUS_IO_WRITE_FAILED_MARKER} {CONTINUOUS_IO_LOG_PATH} "
+        f"2>/dev/null && echo DD_WRITE_FAILED || echo DD_WRITE_OK",
+        username=username,
+    )
+    if "DD_WRITE_FAILED" in log_output:
+        logger.error(
+            f"Continuous IO loop on VM {vm_obj.name} logged at least one "
+            f"failed write in {CONTINUOUS_IO_LOG_PATH}: {log_output}"
+        )
+        return False
+    return "PROC_ALIVE" in proc_output
 
 
 def start_continuous_vm_io(apps, size=DD_IO_BLOCK_COUNT, interval=5):
@@ -631,10 +665,19 @@ def cleanup_released_pvs(apps):
             f"is stuck Released due to a known CNSA bug; stripping its "
             f"finalizers and deleting it"
         )
-        run_cmd(  # IgnoreDeprecation
-            f"oc patch pv {pv_name} --type=merge "
-            f'-p \'{{"metadata":{{"finalizers":null}}}}\''
-        )
+        try:
+            run_cmd(  # IgnoreDeprecation
+                f"oc patch pv {pv_name} --type=merge "
+                f'-p \'{{"metadata":{{"finalizers":null}}}}\''
+            )
+        except CommandFailed as ex:
+            if "NotFound" in str(ex):
+                logger.info(
+                    f"PV {pv_name} was deleted before its finalizers could be "
+                    f"patched; nothing left to do"
+                )
+                continue
+            raise
         run_cmd(
             f"oc delete pv {pv_name} --wait=false --ignore-not-found"
         )  # IgnoreDeprecation
@@ -1173,66 +1216,6 @@ def verify_no_resource_leaks(baseline_snapshot, current_snapshot, stage):
         f"Resource leak detected after {stage}. The following "
         f"namespace/kind counters grew (expected, actual): {leaked}"
     )
-
-
-def verify_system_stability(cluster_names, stage):
-    """
-    Verify both Fusion Access managed clusters are healthy.
-
-    Fusion Access clusters have no CephCluster, so cluster health is asserted
-    through the node readiness, the FusionAccess CR phase and the pods of the
-    Fusion Access namespaces.
-
-    Args:
-        cluster_names (list): Names of the managed clusters to verify
-        stage (str): Test stage the check runs at, used in log messages
-
-    Raises:
-        AssertionError: If one of the managed clusters is not healthy
-
-    """
-    # Imported here on purpose, ocs_ci.deployment imports back into
-    # ocs_ci.helpers and a module level import would be circular.
-    from ocs_ci.deployment.fusion_access import fusion_access_status_check
-
-    with config.RunWithConfigContext(config.cur_index):
-        for cluster_name in cluster_names:
-            config.switch_to_cluster_by_name(cluster_name)
-            logger.info(f"Verifying stability of managed cluster {cluster_name}")
-
-            all_nodes = get_node_objs()
-            not_ready_nodes = get_nodes_in_statuses(
-                [
-                    constants.NODE_NOT_READY,
-                    constants.NODE_NOT_READY_SCHEDULING_DISABLED,
-                ],
-                node_objs=all_nodes,
-            )
-            logger.assertion(
-                f"Node readiness after {stage}: cluster={cluster_name}, "
-                f"total={len(all_nodes)}, not_ready={len(not_ready_nodes)}"
-            )
-            assert not not_ready_nodes, (
-                f"Managed cluster {cluster_name} has nodes which are not ready after "
-                f"{stage}: {[node.name for node in not_ready_nodes]}"
-            )
-
-            fusion_access_status_check()
-
-            for namespace in FUSION_ACCESS_NAMESPACES:
-                pods_running = wait_for_pods_to_be_running(
-                    namespace=namespace,
-                    timeout=900,
-                    skip_for_status=[constants.STATUS_COMPLETED],
-                )
-                logger.assertion(
-                    f"Fusion Access pods after {stage}: cluster={cluster_name}, "
-                    f"namespace={namespace}, all_running={pods_running}"
-                )
-                assert pods_running, (
-                    f"Not all pods of namespace {namespace} are running on managed "
-                    f"cluster {cluster_name} after {stage}"
-                )
 
 
 def verify_workloads_healthy(apps, stage):

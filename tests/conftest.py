@@ -8225,15 +8225,17 @@ def create_workload_factory():
 
         for index in range(num_of_subscription):
             workload_key = "dr_workload_subscription"
-            is_mdr_specific = ocsci_config.ENV_DATA.get(workload_key, False)
+            is_mdr_specific = ocsci_config.ENV_DATA.get(
+                workload_key + workload_key_suffix, False
+            )
             if (
                 ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
             ) or (not is_mdr_specific):
                 workload_key = "dr_workload_subscription_placement"
                 workload_key += f"_{interface}"
-            workload_details = ocsci_config.ENV_DATA[workload_key + workload_key_suffix][
-                index
-            ]
+            workload_details = ocsci_config.ENV_DATA[
+                workload_key + workload_key_suffix
+            ][index]
             workload = BusyBox(
                 workload_details=workload_details,
                 workload_dir=workload_details["workload_dir"],
@@ -8254,7 +8256,9 @@ def create_workload_factory():
 
         for index in range(num_of_appset):
             workload_key = "dr_workload_appset"
-            is_mdr_specific = ocsci_config.ENV_DATA.get(workload_key, False)
+            is_mdr_specific = ocsci_config.ENV_DATA.get(
+                workload_key + workload_key_suffix, False
+            )
             if pvc_interface == constants.CEPHFILESYSTEM and custom_sc:
                 workload_key = "dr_workload_appset_with_custom_pool"
             else:
@@ -8263,9 +8267,9 @@ def create_workload_factory():
                 ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
             ) or (not is_mdr_specific):
                 workload_key += f"_{interface}"
-            workload_details = ocsci_config.ENV_DATA[workload_key + workload_key_suffix][
-                index
-            ]
+            workload_details = ocsci_config.ENV_DATA[
+                workload_key + workload_key_suffix
+            ][index]
             workload = BusyBox_AppSet(
                 workload_dir=workload_details["workload_dir"],
                 workload_pod_count=workload_details["pod_count"],
@@ -8738,9 +8742,9 @@ def cnv_dr_workload(request):
 
         for workload_type, data_key, num_of_vm in workload_types[vm_type]:
             for index in range(num_of_vm):
-                workload_details = ocsci_config.ENV_DATA[data_key + workload_key_suffix][
-                    index
-                ]
+                workload_details = ocsci_config.ENV_DATA[
+                    data_key + workload_key_suffix
+                ][index]
                 workload = CnvWorkload(
                     workload_type=workload_type,
                     workload_dir=workload_details["workload_dir"],
@@ -8852,7 +8856,9 @@ def discovered_apps_dr_workload(request):
             else:
                 workload_key = "dr_workload_discovered_apps_mongodb_rbd"
 
-        workload_details_list = ocsci_config.ENV_DATA[workload_key + workload_key_suffix]
+        workload_details_list = ocsci_config.ENV_DATA[
+            workload_key + workload_key_suffix
+        ]
         if pvc_interface == constants.CEPHBLOCKPOOL:
             pvc_type = constants.RBD_INTERFACE
         elif pvc_interface == constants.CEPHFILESYSTEM:

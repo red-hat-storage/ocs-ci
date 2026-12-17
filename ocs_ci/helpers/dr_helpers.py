@@ -3251,6 +3251,7 @@ def wait_for_discovered_apps_cleanup_completion(
     drpc_name,
     workload_namespace,
     vrg_name,
+    old_primary,
     skip_resource_deletion_verification=False,
 ):
     """
@@ -3261,18 +3262,24 @@ def wait_for_discovered_apps_cleanup_completion(
         drpc_name (str): Name of DRPC
         workload_namespace (str): Workload namespace
         vrg_name (str): Name of VRG
+        old_primary (str): Name of old primary where the resources were deleted
         skip_resource_deletion_verification (bool): See do_discovered_apps_cleanup
 
     """
     restore_index = config.cur_index
-    if not skip_resource_deletion_verification:
-        wait_for_all_resources_deletion(
-            namespace=workload_namespace, discovered_apps=True, vrg_name=vrg_name
-        )
-        config.switch_acm_ctx()
-        drpc_obj = DRPC(namespace=constants.DR_OPS_NAMESPACE, resource_name=drpc_name)
-        drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
-    config.switch_ctx(restore_index)
+    try:
+        if not skip_resource_deletion_verification:
+            config.switch_to_cluster_by_name(old_primary)
+            wait_for_all_resources_deletion(
+                namespace=workload_namespace, discovered_apps=True, vrg_name=vrg_name
+            )
+            config.switch_acm_ctx()
+            drpc_obj = DRPC(
+                namespace=constants.DR_OPS_NAMESPACE, resource_name=drpc_name
+            )
+            drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+    finally:
+        config.switch_ctx(restore_index)
 
 
 def do_discovered_apps_cleanup_multi_ns(
