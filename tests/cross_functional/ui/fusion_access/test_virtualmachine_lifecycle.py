@@ -443,10 +443,28 @@ class TestVirtualMachineLifecycle(ManageTest):
         if index == 0:
             logger.info("Shell prompt detected directly — already logged in")
         else:
-            logger.info("Login prompt detected — sending username")
-            child.sendline(vm_username)
-
-            child.expect(r"[Pp]assword:", timeout=60)
+            # The login prompt may be stale, so the username can be
+            # lost. If no password prompt appears, nudge the console and retry.
+            max_attempts = 5
+            for attempt in range(1, max_attempts + 1):
+                logger.info(
+                    f"Login prompt detected — sending username "
+                    f"(attempt {attempt}/{max_attempts})"
+                )
+                child.sendline(vm_username)
+                try:
+                    child.expect(r"[Pp]assword:", timeout=60)
+                    break
+                except pexpect.TIMEOUT:
+                    logger.warning(
+                        "No password prompt after sending username — "
+                        "sending newline and retrying"
+                    )
+                    child.sendline("")
+            else:
+                raise pexpect.TIMEOUT(
+                    f"Password prompt not received after {max_attempts} login attempts"
+                )
             logger.info("Password prompt detected — sending password")
             child.sendline(vm_password)
 
@@ -567,6 +585,38 @@ class TestVirtualMachineLifecycle(ManageTest):
                             "guest OS is fully booted and ready"
                         )
                         return
+
+    def _wait_for_vm_restore_complete(self, namespace, timeout=900):
+        """
+        Wait until every VirtualMachineRestore in *namespace* reports
+        ``status.complete == True``.
+
+        Args:
+            namespace (str): Namespace containing the VirtualMachineRestore.
+            timeout (int): Maximum seconds to wait (default 900 = 15 minutes).
+
+        Raises:
+            ocs_ci.ocs.exceptions.TimeoutExpiredError: If the restore does not
+                complete within *timeout*.
+        """
+        restore_ocp = OCP(kind=constants.VIRTUAL_MACHINE_RESTORE, namespace=namespace)
+        logger.info(
+            f"Waiting for VirtualMachineRestore in namespace '{namespace}' "
+            f"to complete (timeout {timeout}s)..."
+        )
+        for restore_data in TimeoutSampler(
+            timeout=timeout,
+            sleep=15,
+            func=restore_ocp.get,
+            dont_raise=True,
+            silent=True,
+        ):
+            items = (restore_data or {}).get("items") or []
+            if items and all(
+                (item.get("status") or {}).get("complete") is True for item in items
+            ):
+                logger.info("VirtualMachineRestore completed")
+                return
 
     def _create_vm_and_wait_for_running(self):
         """
@@ -882,6 +932,7 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.vm_ui.click_restore_snapshot_confirm()
         self.vm_ui.take_screenshot("snapshot_test_restore_confirmed")
         logger.info("Restore initiated from snapshot")
+        self._wait_for_vm_restore_complete(namespace)
 
         logger.info("\nStep 8: Navigate to Overview; wait for Stopped, then Start")
         logger.info("-" * 80)

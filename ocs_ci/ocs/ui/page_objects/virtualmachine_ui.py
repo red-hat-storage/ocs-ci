@@ -109,13 +109,16 @@ class VirtualMachineUI(PageNavigator):
 
     def select_instance_type_general_purpose(self):
         """
-        In the "Select InstanceType" step, scroll the General Purpose card
-        into view and click it.
+        In the "Select InstanceType" step, open the General Purpose series
+        dropdown and select the ``small: 1 CPUs, 2 GiB Memory`` size.
 
         """
-        self.scroll_into_view(self.vm_loc["instance_type_general_purpose_card"])
-        self.do_click(self.vm_loc["instance_type_general_purpose_card"])
-        logger.info("Selected General Purpose instance type card")
+        toggle = self.vm_loc["instance_type_general_purpose_series_toggle"]
+        self.scroll_into_view(toggle)
+        self.do_click(toggle)
+        logger.info("Opened General Purpose series dropdown")
+        self.do_click(self.vm_loc["instance_type_general_purpose_small_option"])
+        logger.info("Selected 'small: 1 CPUs, 2 GiB Memory' General Purpose size")
 
     def enter_instancetype_vm_name(self, vm_name):
         """
