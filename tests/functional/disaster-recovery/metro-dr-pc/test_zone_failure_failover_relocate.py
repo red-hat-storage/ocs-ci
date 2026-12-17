@@ -35,10 +35,12 @@ class TestZoneFailureFailoverRelocate:
         """
         Teardown function: If fenced, un-fence the cluster and reboot nodes
         """
+        self.primary_cluster_name = None
 
         def finalizer():
             if (
-                dr_helpers.get_fence_state(self.primary_cluster_name)
+                self.primary_cluster_name
+                and dr_helpers.get_fence_state(self.primary_cluster_name)
                 == constants.ACTION_FENCE
             ):
                 dr_helpers.enable_unfence(self.primary_cluster_name)
@@ -469,13 +471,12 @@ class TestZoneFailureFailoverRelocate:
         with config.RunWithConfigContext(self.provider_cluster_index):
             nodes_multicluster[self.provider_cluster_index].start_nodes(zone_nodes)
             wait_for_nodes_status([node.name for node in zone_nodes], timeout=600)
-        logger.info(
-            f"All node(s) in zone '{power_off_zone}' are Ready. "
-            f"Waiting for pods to be running (timeout=720s) ..."
-        )
-        assert wait_for_pods_to_be_running(
-            skip_for_status=[constants.STATUS_COMPLETED], timeout=900
-        ), "All pods are not running in the cluster namespace"
+            logger.info(
+                f"All node(s) in zone '{power_off_zone}' are Ready. Waiting for the pods to be running"
+            )
+            assert wait_for_pods_to_be_running(
+                skip_for_status=[constants.STATUS_COMPLETED], timeout=900
+            ), "All pods are not running in the cluster namespace"
         logger.info(
             f"Zone '{power_off_zone}' fully restored: {len(zone_nodes)} node(s) Ready"
         )
