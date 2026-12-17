@@ -15,6 +15,7 @@ import yaml
 from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import (
     ignore_leftovers,
+    pre_fdf_upgrade,
     yellow_squad,
 )
 from ocs_ci.framework.testlib import (
@@ -702,6 +703,7 @@ class TestVirtualMachineLifecycle(ManageTest):
         return vm_username, vm_password
 
     @pytest.mark.polarion_id("OCS-8066")
+    @pre_fdf_upgrade
     def test_create_virtualmachine_from_instancetype(self):
         """
         Test to create a VirtualMachine via the instance-type UI wizard (4.21).
