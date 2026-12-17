@@ -1,3 +1,4 @@
+import json
 import logging
 import uuid
 
@@ -12,6 +13,7 @@ from ocs_ci.ocs.cluster import (
     get_mds_counts,
 )
 from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
+from ocs_ci.ocs.resources import storage_cluster
 from ocs_ci.ocs.resources.pvc import PVC
 from ocs_ci.ocs.ui.page_objects.vac_page import VolumeAttributesClassUI
 from ocs_ci.utility import templating, version
@@ -72,7 +74,25 @@ def two_active_mds(request):
 
     def restore():
         if original < 2:
-            adjust_active_mds_count_storagecluster(original)
+            # Patch the StorageCluster spec directly. The adjust helper skips
+            # the patch when CephFilesystem still reports the original count,
+            # which leaves a persisted request of 2 after a failed scale-up.
+            sc = storage_cluster.get_storage_cluster(
+                namespace=config.ENV_DATA["cluster_namespace"]
+            )
+            sc.patch(
+                resource_name=sc.get()["items"][0]["metadata"]["name"],
+                params=json.dumps(
+                    {
+                        "spec": {
+                            "managedResources": {
+                                "cephFilesystems": {"activeMetadataServers": original}
+                            }
+                        }
+                    }
+                ),
+                format_type="merge",
+            )
             TimeoutSampler(300, 10, active_count).wait_for_func_value(original)
         ceph_health_check()
 
