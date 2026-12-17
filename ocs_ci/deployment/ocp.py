@@ -15,7 +15,11 @@ from ocs_ci.ocs.openshift_ops import OCP
 from ocs_ci.utility import utils, templating, system, version
 from ocs_ci.utility.deployment import get_ocp_release_image
 from ocs_ci.deployment.disconnected import mirror_ocp_release_images
-from ocs_ci.utility.utils import create_directory_path, exec_cmd
+from ocs_ci.utility.utils import (
+    create_directory_path,
+    exec_cmd,
+    add_chrony_to_ocp_deployment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +130,28 @@ class OCPDeployment:
         with open(ssh_key, "r") as fs:
             lines = fs.readlines()
             return lines[0].rstrip("\n") if lines else ""
+
+    def generate_manifests(self):
+        """
+        Generates manifest files for the cluster. Common to any
+        platform/deployment-type that calls 'openshift-install create
+        manifests' before customizing the manifests directory (e.g.
+        dropping in the chrony MachineConfig).
+        """
+        logger.info("creating manifest files for the cluster")
+        exec_cmd(f"{self.installer} create manifests --dir {self.cluster_path}")
+
+    def configure_chrony(self):
+        """
+        Configure the chrony MachineConfig manifests with a dynamically
+        resolved NTP server. Common to any platform/deployment-type that
+        drops manifests into cluster_path/openshift before the installer
+        consumes them (e.g. vSphere UPI and IPI).
+
+        Assumes the installer manifests (self.cluster_path/openshift) have
+        already been generated.
+        """
+        add_chrony_to_ocp_deployment()
 
     def deploy_prereq(self):
         """
