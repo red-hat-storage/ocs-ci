@@ -79,7 +79,6 @@ def cnv_hyperconverged_present_on_dr_clusters(request):
                     f"HyperConverged resource '{constants.KUBEVIRT_HYPERCONVERGED}' found "
                     f"on cluster '{cluster_name}'"
                 )
-        if cnv_hyperconverged_missing:
-            return False
+        return not bool(cnv_hyperconverged_missing)
     finally:
         config.switch_ctx(restore_index)

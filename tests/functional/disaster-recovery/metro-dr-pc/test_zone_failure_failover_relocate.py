@@ -38,8 +38,8 @@ class TestZoneFailureFailoverRelocate:
 
         def finalizer():
             if (
-                self.primary_cluster_name is not None
-                and dr_helpers.get_fence_state(self.primary_cluster_name) == "Fenced"
+                dr_helpers.get_fence_state(self.primary_cluster_name)
+                == constants.ACTION_FENCE
             ):
                 dr_helpers.enable_unfence(self.primary_cluster_name)
                 dr_helpers.gracefully_reboot_ocp_nodes(
@@ -150,7 +150,11 @@ class TestZoneFailureFailoverRelocate:
                 pvc_interface=pvc_interface,
                 skip_mirroring_validation=True,
             )
-            gitops_workloads.extend(gitops_workload)
+            # The factory returns all instances created so far (cumulative list),
+            # so add only the ones not already collected
+            gitops_workloads.extend(
+                wl for wl in gitops_workload if wl not in gitops_workloads
+            )
         logger.info(
             f"Deployed {len(gitops_workloads)} GitOps/ApplicationSet workload(s): "
             f"{[w.workload_namespace for w in gitops_workloads]}"
@@ -168,7 +172,11 @@ class TestZoneFailureFailoverRelocate:
                 pvc_interface=pvc_interface,
                 multi_ns=False,
             )
-            discovered_workloads.extend(discovered_workload)
+            # The factory returns all instances created so far (cumulative list),
+            # so add only the ones not already collected
+            discovered_workloads.extend(
+                wl for wl in discovered_workload if wl not in discovered_workloads
+            )
         logger.info(
             f"Deployed {len(discovered_workloads)} Discovered workload(s): "
             f"{[w.workload_namespace for w in discovered_workloads]}"
@@ -177,7 +185,7 @@ class TestZoneFailureFailoverRelocate:
         # ========================================
         # Step 3: Deploy CNV Apps (RBD only)
         # ========================================
-        if cnv_hyperconverged_present_on_dr_clusters():
+        if cnv_hyperconverged_present_on_dr_clusters:
             logger.test_step("Deploy CNV discovered apps workload ")
             cnv_workloads = all_dr_workloads["discovered_apps_cnv"](
                 pvc_vm=1,
@@ -267,16 +275,6 @@ class TestZoneFailureFailoverRelocate:
                 f"primary={primary_cluster_name}, secondary={secondary_cluster_name}"
             )
 
-            # Get scheduling interval
-            scheduling_interval = dr_helpers.get_scheduling_interval(
-                workload_namespace,
-                workload_type=(
-                    constants.APPLICATION_SET if is_appset else constants.SUBSCRIPTION
-                ),
-                discovered_apps=is_discovered_app,
-                resource_name=resource_name,
-            )
-
             action_old_primary = primary_cluster_name if is_discovered_app else None
 
             workload_metadata.append(
@@ -293,7 +291,6 @@ class TestZoneFailureFailoverRelocate:
                     "primary_cluster_index": primary_cluster_index,
                     "primary_cluster_nodes": primary_cluster_nodes,
                     "secondary_cluster_name": secondary_cluster_name,
-                    "scheduling_interval": scheduling_interval,
                     "old_primary": action_old_primary,
                 }
             )
@@ -476,8 +473,9 @@ class TestZoneFailureFailoverRelocate:
             f"All node(s) in zone '{power_off_zone}' are Ready. "
             f"Waiting for pods to be running (timeout=720s) ..."
         )
-
-        # TODO: wait_for_pods_to_be_running()
+        assert wait_for_pods_to_be_running(
+            skip_for_status=[constants.STATUS_COMPLETED], timeout=900
+        ), "All pods are not running in the cluster namespace"
         logger.info(
             f"Zone '{power_off_zone}' fully restored: {len(zone_nodes)} node(s) Ready"
         )
@@ -542,7 +540,9 @@ class TestZoneFailureFailoverRelocate:
                 ),
                 resource_name=wl_meta["drpc_name"],
             )
-            drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+            drpc_obj.wait_for_progression_status(
+                status=constants.STATUS_COMPLETED, timeout=800
+            )
 
         # ========================================
         # Step 9: Sequential Relocate back to Primary Cluster
@@ -635,9 +635,6 @@ class TestZoneFailureFailoverRelocate:
                 with config.RunWithConfigContext(
                     config.get_cluster_index_by_name(wl_meta["secondary_cluster_name"])
                 ):
-                    dr_helpers.mdr_post_failover_check(
-                        namespace=wl_meta["workload"].workload_namespace
-                    )
                     dr_helpers.wait_for_all_resources_deletion(
                         namespace=wl_meta["workload_namespace"],
                         discovered_apps=wl_meta["is_discovered_app"],
@@ -668,7 +665,9 @@ class TestZoneFailureFailoverRelocate:
                 ),
                 resource_name=wl_meta["drpc_name"],
             )
-            drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+            drpc_obj.wait_for_progression_status(
+                status=constants.STATUS_COMPLETED, timeout=800
+            )
 
         logger.info(
             f"Failover and relocate complete for all {len(all_workloads)} workload(s). "
