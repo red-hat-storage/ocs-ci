@@ -6,14 +6,17 @@ import logging
 import os
 import re
 import tempfile
+from subprocess import TimeoutExpired
+
 import yaml
 
 import requests
 
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import ExternalClusterDetailsException
+from ocs_ci.ocs.exceptions import CommandFailed, ExternalClusterDetailsException
 from ocs_ci.utility import templating
+from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import (
     create_directory_path,
     exec_cmd,
@@ -22,6 +25,32 @@ from ocs_ci.utility.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Transient registry/network failures which can happen while pulling or
+# extracting an image from the registry (quay.io outages, throttling, dropped
+# connections, ...). Those are safe to retry, unlike real errors such as
+# "manifest unknown" or "unauthorized", on which we want to fail fast.
+# Note: "EOF" also covers the "unexpected EOF" error message.
+TRANSIENT_REGISTRY_ERRORS = (
+    "EOF",
+    "unable to extract layer",
+    "net/http: request canceled",
+    "net/http: TLS handshake timeout",
+    "Client.Timeout exceeded",
+    "i/o timeout",
+    "connection reset by peer",
+    "connection refused",
+    "no such host",
+    "timed out after",
+    "500 Internal Server Error",
+    "502 Bad Gateway",
+    "503 Service Unavailable",
+    "504 Gateway Time-out",
+    "toomanyrequests",
+    "unknown blob",
+)
+# Timeout (in seconds) for a single `oc image extract` attempt
+IMAGE_EXTRACT_TIMEOUT = 900
 
 
 def get_ocp_ga_version(channel):
@@ -243,7 +272,15 @@ def get_and_apply_idms_from_catalog(image, apply=True, insecure=False):
     )
     if insecure:
         cmd = f"{cmd} --insecure"
-    exec_cmd(cmd)
+    # retry the extraction on transient registry/network failures, fail fast
+    # on anything else (wrong image, unauthorized, ...)
+    retry(
+        (CommandFailed, TimeoutExpired),
+        tries=6,
+        delay=30,
+        backoff=2,
+        text_in_exception=TRANSIENT_REGISTRY_ERRORS,
+    )(exec_cmd)(cmd, timeout=IMAGE_EXTRACT_TIMEOUT)
     if not os.path.exists(idms_file_dest_location):
         return ""
 
@@ -255,7 +292,11 @@ def get_and_apply_idms_from_catalog(image, apply=True, insecure=False):
         yaml.dump(idms_content, f)
 
     if apply and not config.DEPLOYMENT.get("disconnected"):
-        exec_cmd(f"oc apply -f {idms_file_dest_location}")
+        # retry only the apply itself, so that a transient API server
+        # hiccup doesn't force a new image extract and MCP wait
+        retry(CommandFailed, tries=3, delay=10, backoff=2)(exec_cmd)(
+            f"oc apply -f {idms_file_dest_location}"
+        )
         managed_ibmcloud = (
             config.ENV_DATA["platform"] == constants.IBMCLOUD_PLATFORM
             and config.ENV_DATA["deployment_type"] == "managed"
