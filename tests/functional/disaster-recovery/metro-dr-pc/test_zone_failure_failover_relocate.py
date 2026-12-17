@@ -456,8 +456,8 @@ class TestZoneFailureFailoverRelocate:
                 )
         except Exception:
             logger.exception(
-                f"Failover phase failed at workload "
-                f"{len(completed_failovers)+1}/{len(all_workloads)}: "
+                "Failover phase failed at workload "
+                f"{len(completed_failovers) + 1}/{len(all_workloads)}: "
                 f"completed={completed_failovers}, batch={failover_batch}"
             )
             raise
@@ -649,8 +649,8 @@ class TestZoneFailureFailoverRelocate:
                 )
         except Exception:
             logger.exception(
-                f"Relocate phase failed at workload "
-                f"{len(completed_relocates)+1}/{len(all_workloads)}: "
+                "Relocate phase failed at workload "
+                f"{len(completed_relocates) + 1}/{len(all_workloads)}: "
                 f"completed_relocates={completed_relocates}, "
                 f"completed_failovers={completed_failovers}, "
                 f"batch={relocate_batch}"
