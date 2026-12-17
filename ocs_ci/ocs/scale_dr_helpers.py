@@ -44,7 +44,6 @@ logger = logging.getLogger(__name__)
 # Sections of the mmexportfs output carried in FilesystemRecoveryData.spec.mmexportfs.
 # An FSRD missing any of these cannot rebuild the filesystem at the recovery site.
 MMEXPORTFS_VERSION = "00_VERSION_LINE"
-MMEXPORTFS_MMFSCFG = "70_MMFSCFG"
 MMEXPORTFS_SG_HEADR = "30_SG_HEADR"
 MMEXPORTFS_SG_ETCFS = "40_SG_ETCFS"
 MMEXPORTFS_SG_MOUNT = "50_SG_MOUNT"
@@ -75,7 +74,6 @@ MMEXPORTFS_DISK_NAME_FIELD = 4
 # the reason, not the type, so both values have to be matched on the reason.
 LOCALDISK_IO_CONDITION = "LocalDiskIO"
 LOCALDISK_IO_WORKS = "LocalDiskIOWorks"
-LOCALDISK_IO_FAIL = "LocalDiskIOFail"
 
 # The values of the scale.spectrum.ibm.com/dr-state label are
 # constants.VGR_VALID_DR_STATES. Demotion of the old primary walks Unmounting ->
@@ -334,7 +332,11 @@ def validate_storageclass_dr_labels(storageclass_names, gpfs_cluster_id=None):
             when not given.
 
     Returns:
-        dict: StorageClass name to the filesystem it is backed by.
+        dict: StorageClass name to the groupreplicationid of the filesystem it
+            is backed by. Returning the id rather than the filesystem name
+            keeps this consistent with the filesystem and VGRC validators, and
+            means a caller comparing two sites does not have to resolve the
+            name a second time.
 
     Raises:
         UnexpectedBehaviour: If a StorageClass is mislabelled or misconfigured.
@@ -342,7 +344,7 @@ def validate_storageclass_dr_labels(storageclass_names, gpfs_cluster_id=None):
     """
     gpfs_cluster_id = gpfs_cluster_id or get_gpfs_cluster_id()
     storageclass_ocp = ocp.OCP(kind=constants.STORAGECLASS)
-    backing_filesystems = {}
+    group_replication_ids = {}
 
     for storageclass_name in storageclass_names:
         storageclass = storageclass_ocp.get(resource_name=storageclass_name)
@@ -364,10 +366,11 @@ def validate_storageclass_dr_labels(storageclass_names, gpfs_cluster_id=None):
 
         # StorageClasses are cluster scoped and have no dr-primary label; the
         # cluster identity is carried only in the storageid prefix.
+        group_replication_id = get_expected_group_replication_id(volume_backend_fs)
         validate_dr_labels(
             resource_data=storageclass,
             resource_description=description,
-            group_replication_id=get_expected_group_replication_id(volume_backend_fs),
+            group_replication_id=group_replication_id,
             gpfs_cluster_id=gpfs_cluster_id,
             check_dr_primary=False,
         )
@@ -380,10 +383,11 @@ def validate_storageclass_dr_labels(storageclass_names, gpfs_cluster_id=None):
                 f"to {offloaded}, expected 'true'. Ramen would try to replicate "
                 "these volumes itself instead of leaving it to the array"
             )
-        backing_filesystems[storageclass_name] = volume_backend_fs
+        logger.info(f"{description} is backed by filesystem {volume_backend_fs}")
+        group_replication_ids[storageclass_name] = group_replication_id
 
-    logger.info(f"Validated DR labels on StorageClasses: {backing_filesystems}")
-    return backing_filesystems
+    logger.info(f"Validated DR labels on StorageClasses: {group_replication_ids}")
+    return group_replication_ids
 
 
 def validate_localdisk_dr_labels(filesystem_name, gpfs_cluster_id=None):
@@ -802,21 +806,13 @@ def validate_dr_resource_parity(filesystem_names, storageclass_names):
                 "filesystems": validate_filesystem_dr_labels(
                     filesystem_names, gpfs_cluster_id=gpfs_cluster_id
                 ),
-                # Keyed by StorageClass name, but holding the
-                # groupreplicationid of the filesystem it is backed by rather
-                # than the filesystem name. Two sites can name their
+                # Keyed by StorageClass name, holding the groupreplicationid
+                # of the filesystem behind it. Two sites can name their
                 # filesystems identically while those filesystems are not the
                 # same one, and only the id pairs them.
-                "storageclasses": {
-                    storageclass_name: get_expected_group_replication_id(
-                        backing_filesystem
-                    )
-                    for storageclass_name, backing_filesystem in (
-                        validate_storageclass_dr_labels(
-                            storageclass_names, gpfs_cluster_id=gpfs_cluster_id
-                        ).items()
-                    )
-                },
+                "storageclasses": validate_storageclass_dr_labels(
+                    storageclass_names, gpfs_cluster_id=gpfs_cluster_id
+                ),
                 "vgrcs": validate_volume_group_replication_class(
                     filesystem_names, gpfs_cluster_id=gpfs_cluster_id
                 ),
@@ -853,24 +849,6 @@ def validate_dr_resource_parity(filesystem_names, storageclass_names):
     return True
 
 
-def get_volume_group_replications(namespace):
-    """
-    Return the VolumeGroupReplication CRs in a namespace.
-
-    Args:
-        namespace (str): Namespace to read from.
-
-    Returns:
-        list: The VolumeGroupReplication CRs.
-
-    """
-    vgr_ocp = ocp.OCP(
-        kind=constants.VOLUME_GROUP_REPLICATION,
-        namespace=namespace,
-    )
-    return vgr_ocp.get().get("items", [])
-
-
 def get_vgr_dr_state(namespace):
     """
     Return the Scale DR state label of every VolumeGroupReplication.
@@ -891,7 +869,7 @@ def get_vgr_dr_state(namespace):
         vgr["metadata"]["name"]: vgr["metadata"]
         .get("labels", {})
         .get(constants.VGR_DR_STATE_LABEL)
-        for vgr in get_volume_group_replications(namespace)
+        for vgr in fusionaccess_dr_helpers.get_global_vgrs(namespace)
     }
 
 
@@ -912,7 +890,8 @@ def validate_vgr_created(namespace, expected_count=None):
 
     """
     vgr_names = [
-        vgr["metadata"]["name"] for vgr in get_volume_group_replications(namespace)
+        vgr["metadata"]["name"]
+        for vgr in fusionaccess_dr_helpers.get_global_vgrs(namespace)
     ]
     if not vgr_names:
         raise UnexpectedBehaviour(
@@ -930,11 +909,18 @@ def validate_vgr_created(namespace, expected_count=None):
 
 def wait_for_vgr_dr_state(namespace, state, timeout=600, sleep=15):
     """
-    Wait until every VolumeGroupReplication reaches a Scale DR state.
+    Wait until every global VolumeGroupReplication reaches a Scale DR state.
+
+    This is the namespace wide, waiting counterpart of
+    :func:`~ocs_ci.helpers.fusionaccess_dr_helpers.verify_vgr_labels`, which
+    asserts the dr-state of one named VGR at a point in time. Use that one when
+    the VGR is known and the state is already expected to have settled, and
+    this one to wait for a whole namespace to converge during a relocate.
 
     Args:
         namespace (str): Namespace holding the VolumeGroupReplications.
-        state (str): Expected dr-state label value.
+        state (str): Expected dr-state label value, one of
+            constants.VGR_VALID_DR_STATES.
         timeout (int): Seconds to wait.
         sleep (int): Seconds between checks.
 
@@ -943,8 +929,13 @@ def wait_for_vgr_dr_state(namespace, state, timeout=600, sleep=15):
 
     Raises:
         ResourceWrongStatusException: If they do not within the timeout.
+        ValueError: If state is not a known dr-state.
 
     """
+    if state not in constants.VGR_VALID_DR_STATES:
+        raise ValueError(
+            f"dr-state {state!r} is not one of {constants.VGR_VALID_DR_STATES}"
+        )
     dr_states = {}
     try:
         for dr_states in TimeoutSampler(
