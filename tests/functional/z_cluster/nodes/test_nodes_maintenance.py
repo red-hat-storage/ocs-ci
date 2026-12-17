@@ -501,18 +501,6 @@ class TestNodesMaintenance(ManageTest):
         )
         self.sanity_helpers.delete_resources()
 
-    @pytest.fixture
-    def drain_nodes_with_recovery(self, request):
-        """Drain the selected nodes and check recovery at teardown."""
-
-        def drain(node_names):
-            # Finalizers run in reverse order. Uncordon before checking health.
-            request.addfinalizer(self.sanity_helpers.health_check)
-            request.addfinalizer(lambda: schedule_nodes(node_names))
-            drain_nodes(node_names)
-
-        return drain
-
     @tier3
     @pytest.mark.parametrize(
         argnames=["nodes_type"],
@@ -524,7 +512,7 @@ class TestNodesMaintenance(ManageTest):
             ),
         ],
     )
-    def test_2_nodes_maintenance_same_type(self, nodes_type, drain_nodes_with_recovery):
+    def test_2_nodes_maintenance_same_type(self, nodes_type, request):
         """
         OCS-1273/OCS-1271:
         - Verify health and NooBaa maintenance readiness for two same-role nodes
@@ -548,11 +536,21 @@ class TestNodesMaintenance(ManageTest):
         log.info("Selected %s drain targets: %s", nodes_type, node_names)
         protected_pods = _get_maintenance_pods(node_pair, namespace)
 
+        # Finalizers run in reverse order. Uncordon before checking health.
+        request.addfinalizer(self.sanity_helpers.health_check)
+        request.addfinalizer(lambda: schedule_nodes(node_names))
+
         drain_error = None
         try:
-            drain_nodes_with_recovery(node_names)
+            drain_nodes(node_names)
         except TimeoutExpired as ex:
             drain_error = ex
+            if nodes_type == constants.WORKER_MACHINE:
+                output = (ex.stdout or b"").decode(errors="replace")
+                log.info(
+                    "Worker drain progress before timeout: %s",
+                    [line for line in output.splitlines() if line.startswith("node/")],
+                )
 
         assert drain_error is not None, "Draining both nodes unexpectedly succeeded"
         candidates = _get_pdb_denied_pods(drain_error, protected_pods)
