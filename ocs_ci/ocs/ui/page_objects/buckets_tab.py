@@ -15,9 +15,10 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from ocs_ci.ocs.ui.helpers_ui import format_locator
 from ocs_ci.ocs.ocp import get_ocp_url
-from ocs_ci.ocs import exceptions
+from ocs_ci.ocs import constants, exceptions
 from ocs_ci.ocs.ui.page_objects.confirm_dialog import ConfirmDialog
 from ocs_ci.ocs.ui.page_objects.object_storage import ObjectStorage
+from ocs_ci.ocs.ui.base_ui import SeleniumDriver
 from ocs_ci.utility import version
 from ocs_ci.utility.utils import generate_folder_with_files
 
@@ -56,6 +57,37 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
         from ocs_ci.ocs.ui.page_objects.s3_vector_tab import S3VectorTab
 
         return S3VectorTab()
+
+    def wait_for_bucket_creation_to_settle(self, form_url: str, timeout: int = 60):
+        """
+        Wait for the console to finish routing away from a bucket creation form.
+
+        The console redirects to the new resource's detail page asynchronously
+        after submit. Returning before that redirect lands makes the caller's next
+        navigation race the console and act on a page that is about to be replaced.
+
+        Args:
+            form_url (str): URL of the creation form, captured before clicking submit.
+            timeout (int): Seconds to wait for the console to route away from it.
+
+        Raises:
+            exceptions.TimeoutExpiredError: If the console is still on form_url
+                after the timeout, which means the submit did not go through.
+        """
+        try:
+            WebDriverWait(SeleniumDriver(), timeout).until(
+                lambda driver: driver.current_url != form_url
+            )
+        except TimeoutException as err:
+            self.take_screenshot()
+            self.copy_dom()
+            raise exceptions.TimeoutExpiredError(
+                f"Bucket creation did not complete within {timeout}s, "
+                f"still on the creation form {form_url}"
+            ) from err
+
+        self.page_has_loaded(sleep_time=2)
+        logger.info(f"Bucket creation settled on {SeleniumDriver().current_url}")
 
     def create_bucket_ui(self, method: str, return_name: bool = False):
         """
@@ -121,10 +153,11 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
             raise
 
         logger.info("Clicking submit button to create OBC")
-        time.sleep(2)  # This sleep is needed to make sure the OBC is created
+        form_url = SeleniumDriver().current_url
         self.do_click(self.bucket_tab["submit_button_obc"])
 
         logger.info("Waiting for OBC to be created")
+        self.wait_for_bucket_creation_to_settle(form_url)
 
         if return_name:
             return ObjectStorage(), name_generator
@@ -148,7 +181,11 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
 
         self.do_click(self.bucket_tab["create_bucket_button_s3"])
         self.do_send_keys(self.bucket_tab["s3_bucket_name_input"], name_generator)
+        form_url = SeleniumDriver().current_url
         self.do_click(self.bucket_tab["submit_button_obc"])
+
+        logger.info(f"Waiting for bucket {name_generator} to be created")
+        self.wait_for_bucket_creation_to_settle(form_url)
 
         if return_name:
             return ObjectStorage(), name_generator
@@ -473,7 +510,13 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
             logger.exception("Error navigating to previous page")
             return False
 
-    def delete_bucket_ui(self, delete_via, expect_fail, resource_name):
+    def delete_bucket_ui(
+        self,
+        delete_via: str,
+        expect_fail: bool,
+        resource_name: str,
+        provider: str = constants.S3_PROVIDER_NOOBAA,
+    ):
         """
         Delete an Object Bucket via the UI
 
@@ -481,9 +524,12 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
             delete_via (str): delete via 'OB/Actions' or via 'three dots'
             expect_fail (bool): verify if OB removal fails with proper PopUp message
             resource_name (str): Object Bucket Claim's name. The resource with its suffix will be deleted
+            provider (str): Storage provider - constants.S3_PROVIDER_NOOBAA or
+                constants.S3_PROVIDER_RGW_INTERNAL.
+
         """
         logger.info(f"Attempting to delete bucket: {resource_name}")
-        self.navigate_buckets_page()
+        self.navigate_buckets_page(provider=provider)
 
         logger.info(f"Searching for bucket: {resource_name}")
         self.do_send_keys(self.generic_locators["search_resource_field"], resource_name)
@@ -648,16 +694,22 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
                 f"Upload failed: {folder_name} not found in bucket"
             ) from err
 
-    def navigate_to_bucket(self, bucket_name: str) -> None:
+    def navigate_to_bucket(
+        self, bucket_name: str, provider: str = constants.S3_PROVIDER_NOOBAA
+    ) -> None:
         """
         Navigate to object storage and select the specific test bucket by name.
 
         Args:
             bucket_name (str): Name of the bucket to navigate to.
+            provider (str): Storage provider - constants.S3_PROVIDER_NOOBAA or
+                constants.S3_PROVIDER_RGW_INTERNAL.
+
         """
-        self.nav_object_storage_page()
+        obj_storage = self.nav_object_storage_page()
+        if provider != constants.S3_PROVIDER_NOOBAA:
+            obj_storage.select_storage_provider(provider)
         logger.info(f"Navigating to bucket: {bucket_name}")
-        logger.info(f"Looking for bucket link with text: {bucket_name}")
         bucket_link_locator = f"//tr//a[contains(text(), '{bucket_name}')]"
         self.do_click((bucket_link_locator, By.XPATH))
         self.page_has_loaded()

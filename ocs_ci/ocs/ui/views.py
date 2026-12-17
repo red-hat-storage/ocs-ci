@@ -608,6 +608,22 @@ generic_locators = {
         "[class*='empty-state--danger'], [class*='empty-state'][class*='danger']",
         By.CSS_SELECTOR,
     ),
+    "toast_alert_group": (
+        "[data-test='toast-notifications'], [class*='c-alert-group'][class*='m-toast']",
+        By.CSS_SELECTOR,
+    ),
+    "toast_alert": (
+        "[class*='c-alert']:not([class*='c-alert__'])",
+        By.CSS_SELECTOR,
+    ),
+    "toast_alert_title": (
+        "[class*='c-alert__title']",
+        By.CSS_SELECTOR,
+    ),
+    "toast_alert_description": (
+        "[class*='c-alert__description']",
+        By.CSS_SELECTOR,
+    ),
 }
 
 generic_locators_4_19 = {
@@ -2053,6 +2069,39 @@ acm_configuration_5_0 = {
         "//td[@data-label='status'][normalize-space(.)='Validated']",
         By.XPATH,
     ),
+    "protected-applications-tab": (
+        "//a[@data-test-id='horizontal-link-Protected applications']",
+        By.XPATH,
+    ),
+    "protected-app-select-all-checkbox": (
+        "//input[@name='bulk-select-checkbox' and @aria-label='Select all']",
+        By.XPATH,
+    ),
+    "protected-app-selected-count": (
+        "//span[@id='bulk-select-checkbox' and contains(normalize-space(.), 'selected')]",
+        By.XPATH,
+    ),
+    "protected-app-failover-relocate-btn": (
+        "//button[normalize-space()='Failover/Relocate']",
+        By.XPATH,
+    ),
+    "batch-failover-relocate-modal": (
+        "//div[@role='dialog'][.//*[contains(normalize-space(.), "
+        "'Failover or relocate selected applications')]]",
+        By.XPATH,
+    ),
+    "batch-failover-option": (
+        "//div[@role='dialog']//label[@for='selectable-action-failover']",
+        By.XPATH,
+    ),
+    "batch-relocate-option": (
+        "//div[@role='dialog']//label[@for='selectable-action-relocate']",
+        By.XPATH,
+    ),
+    "batch-action-initiate-btn": (
+        "button[data-test-id='modal-initiate-action']",
+        By.CSS_SELECTOR,
+    ),
 }
 
 add_capacity = {
@@ -2074,6 +2123,10 @@ add_capacity = {
     ),
     "kebab_storage_cluster": ("//button[@data-test-id='kebab-button']", By.XPATH),
     "add_capacity_button": ('button[data-test-action="Add Capacity"]', By.CSS_SELECTOR),
+    "storage_cluster_add_capacity": (
+        "//button[@id='ADD_CAPACITY'] | //button[normalize-space()='Add Capacity']",
+        By.XPATH,
+    ),
     "select_sc_add_capacity": (
         'button[data-test="add-cap-sc-dropdown"]',
         By.CSS_SELECTOR,
@@ -3413,6 +3466,9 @@ alerting = {
 }
 
 bucket_tab = {
+    "provider_card_rgw": ("#rgw-s3", By.CSS_SELECTOR),
+    "provider_radio_rgw": ("#rgwInternal", By.CSS_SELECTOR),
+    "provider_card_mcg": ("#mcg-s3", By.CSS_SELECTOR),
     "create_bucket_button_obc": (
         "//div[text()='Create via Object Bucket Claim']",
         By.XPATH,
@@ -3500,7 +3556,8 @@ bucket_tab = {
     ),
     "bucket_list_items": (
         "//a[starts-with(@href, '/odf/object-storage/buckets/')] |"
-        "//a[starts-with(@href, '/odf/object-storage/noobaa/buckets/')]",
+        "//a[starts-with(@href, '/odf/object-storage/noobaa/buckets/')] |"
+        "//a[starts-with(@href, '/odf/object-storage/rgwInternal/buckets/')]",
         By.XPATH,
     ),
     "bucket_action_button": (
@@ -4509,6 +4566,38 @@ external_systems = {
     ),
 }
 
+configure_autoscaling = {
+    "capacity_scaling_menu_item": (
+        "//button[@role='menuitem' and normalize-space()='Automatic capacity scaling']",
+        By.XPATH,
+    ),
+    "autoscaling_modal": (
+        "//div[@role='dialog'][.//*[normalize-space()='Automatic capacity scaling']]",
+        By.XPATH,
+    ),
+    "autoscaling_checkbox": (
+        "//input[@type='checkbox'][ancestor::*[contains(., "
+        "'Enable automatic capacity scaling for your cluster')]]",
+        By.XPATH,
+    ),
+    "expansion_limit_dropdown_button": (
+        "//input[@placeholder='Select the maximum limit to which the cluster can expand.']",
+        By.XPATH,
+    ),
+    "expansion_limit_option": (
+        "//button[@role='option' and @id='select-typeahead-{}']",
+        By.XPATH,
+    ),
+    "submit_button": (
+        "//button[.//span[normalize-space()='Save changes']]",
+        By.XPATH,
+    ),
+    "cancel_button": (
+        "//button[.//span[normalize-space()='Cancel']]",
+        By.XPATH,
+    ),
+}
+
 configure_performance = {
     "core_storage_section": (
         "//small[@id='core-storage-desc']/parent::div",
@@ -4643,6 +4732,7 @@ locators = {
         "external_systems": external_systems,
         "data_foundation_overview": data_foundation_overview,
         "attach_storage": attach_storage,
+        "autoscaling": configure_autoscaling,
         "virtualmachine": virtualmachine,
         "fusion_access_storage_cluster": fusion_access_storage_cluster,
         "configure_performance": configure_performance,
@@ -4728,6 +4818,7 @@ locators = {
         "external_systems": external_systems,
         "data_foundation_overview": data_foundation_overview,
         "attach_storage": attach_storage,
+        "autoscaling": configure_autoscaling,
         "virtualmachine": virtualmachine,
         "fusion_access_storage_cluster": fusion_access_storage_cluster,
         "configure_performance": configure_performance,

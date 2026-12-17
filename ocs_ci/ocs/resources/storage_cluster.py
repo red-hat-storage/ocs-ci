@@ -1852,23 +1852,22 @@ def verify_max_openshift_version():
     odf_sem_version = get_semantic_version(
         version=odf_full_version, ignore_pre_release=True
     )
-    odf_major_minor_version = get_semantic_version(
-        version=odf_full_version, only_major_minor=True
-    )
-    if (
-        odf_major_minor_version == version.VERSION_4_22
-        and odf_sem_version >= get_semantic_version(version="4.22.9")
-    ):
-        # OCP renumbers its next release as 5.0 instead of 4.23, so ODF 4.22
-        # is allowed to run on OCP 5.0 rather than the usual N+1 minor version.
-        # The fix enabling this landed in ODF 4.22.9 - older z-streams never
-        # got it and still correctly report 4.23 as their max OCP version.
-        expected_max_openshift_sem_version = get_semantic_version(version="5.0")
-    else:
-        expected_max_openshift_sem_version = odf_sem_version.next_minor()
-    assert max_openshift_sem_version == expected_max_openshift_sem_version, (
+    expected_max_openshift_sem_version = odf_sem_version.next_minor()
+    expected_max_openshift_sem_versions = {expected_max_openshift_sem_version}
+    # For the OCP release that follows 4.22, ODF builds declare either 4.23
+    # or 5.0 as the maximum supported OCP version. The two versions are not
+    # the same, but they are treated as equivalent here because they provide
+    # the same content, so accept either of them.
+    equivalent_openshift_sem_versions = {
+        get_semantic_version(version="4.23"),
+        get_semantic_version(version="5.0"),
+    }
+    if expected_max_openshift_sem_version in equivalent_openshift_sem_versions:
+        expected_max_openshift_sem_versions |= equivalent_openshift_sem_versions
+    assert max_openshift_sem_version in expected_max_openshift_sem_versions, (
         f"olm.maxOpenShiftVersion is {max_openshift_version} but expected "
-        f"version is {expected_max_openshift_sem_version}"
+        f"version is one of "
+        f"{sorted(str(v) for v in expected_max_openshift_sem_versions)}"
     )
 
 

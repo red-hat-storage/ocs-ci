@@ -1,23 +1,24 @@
 import json
-import os
-import pytest
 import logging
+import os
 import re
+import socket
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from time import sleep
 
-import yaml
+import pytest
 import requests
+import yaml
 from semantic_version import Version
-import socket
 
 from .flexy import FlexyBaremetalPSI
 from ocs_ci.utility import psiutils, aws, version
 
 from ocs_ci.deployment.deployment import Deployment
+from ocs_ci.deployment.helpers.baremetal_disk_helpers import clean_disks_for_nodes
 from ocs_ci.deployment.ocp import OCPDeployment as BaseOCPDeployment
 from ocs_ci.deployment import assisted_installer
 from ocs_ci.ocs import constants, ocp, exceptions
@@ -766,8 +767,7 @@ class BAREMETALUPI(BAREMETALBASE):
                 )
                 time.sleep(10)
                 workers = get_nodes(node_type="worker")
-                for worker in workers:
-                    clean_disks(worker)
+                clean_disks_for_nodes(workers)
                 ocp_obj.delete_project(project_name=constants.BM_DEBUG_NODE_NS)
 
         def create_config(self):
@@ -1443,8 +1443,7 @@ class BAREMETALAI(BAREMETALBASE):
             else:
                 logger.info("Performing Disk cleanup")
                 workers = get_nodes(node_type="worker")
-                for worker in workers:
-                    clean_disks(worker)
+                clean_disks_for_nodes(workers)
 
         def _verify_discovered_macs(self, mac_name_mapping):
             """
@@ -2105,221 +2104,6 @@ class BAREMETALAI(BAREMETALBASE):
         """
         self.ocp_deployment = self.OCPDeployment()
         self.ocp_deployment.destroy()
-
-
-@retry(exceptions.CommandFailed, tries=10, delay=30, backoff=1)
-def disks_available_to_cleanup(worker, namespace=constants.DEFAULT_NAMESPACE):
-    """
-    disks available for cleanup
-
-    Args:
-        worker (object): worker node object
-        namespace (str): namespace where the oc_debug command will be executed
-
-    Returns:
-        disk_names_available_for_cleanup (list): The disk names available for cleanup on a node
-
-    """
-    ocp_obj = ocp.OCP()
-    cmd = """lsblk --all --noheadings --output "KNAME,PKNAME,TYPE,MOUNTPOINT" --json"""
-    out = ocp_obj.exec_oc_debug_cmd(
-        node=worker.name, cmd_list=[cmd], namespace=namespace
-    )
-    disk_to_ignore_cleanup_raw = json.loads(str(out))
-    disks_available = disk_to_ignore_cleanup_raw["blockdevices"]
-    boot_disks = set()
-    disks_available_for_cleanup = []
-    for disk in disks_available:
-        # First pass: identify boot disks and filter out ROM disks
-        if disk["type"] == "rom":
-            continue
-        if "nbd" in disk["kname"]:
-            continue
-        if disk["type"] == "part" and disk["mountpoint"] == "/boot":
-            boot_disks.add(disk["pkname"])
-        if disk["type"] == "disk":
-            disks_available_for_cleanup.append(disk)
-
-    # Second pass: filter out boot disks
-    disks_available_for_cleanup = [
-        disk for disk in disks_available_for_cleanup if disk["kname"] not in boot_disks
-    ]
-    disks_names_available_for_cleanup = [
-        disk["kname"] for disk in disks_available_for_cleanup
-    ]
-
-    return disks_names_available_for_cleanup
-
-
-@retry(exceptions.CommandFailed, tries=10, delay=30, backoff=1)
-def clean_disks(worker, namespace=constants.DEFAULT_NAMESPACE):
-    """
-    Perform disks cleanup
-
-    Args:
-        worker (object): worker node object
-        namespace (str): namespace where the oc_debug command will be executed
-
-    """
-    ocp_obj = ocp.OCP()
-    disks_available_on_worker_nodes_for_cleanup = disks_available_to_cleanup(
-        worker, namespace
-    )
-
-    # Clean each eligible disk directly using the validated list from
-    # disks_available_to_cleanup. Avoids a global lsblk scan with major-number
-    # exclusions (e.g. -e252) that inadvertently skips virtio-blk devices on
-    # KVM/Fyre platforms where major 252 is assigned to virtio-blk instead of
-    # device-mapper.
-    for disk_name in disks_available_on_worker_nodes_for_cleanup:
-        out = ocp_obj.exec_oc_debug_cmd(
-            node=worker.name,
-            cmd_list=[f"lsblk -n --output SIZE -b --json /dev/{disk_name}"],
-            namespace=namespace,
-        )
-        size = int(json.loads(str(out))["blockdevices"][0]["size"])
-        clean_disk(
-            worker.name,
-            f"/dev/{disk_name}",
-            size,
-            ocp_obj=ocp_obj,
-            namespace=namespace,
-        )
-
-    if config.DEPLOYMENT.get("partitioned_disk_on_workers", False):
-        root_disk_common_path = config.ENV_DATA["baremetal"]["root_disk_common_path"]
-        partition = f"{root_disk_common_path}-part5"
-        clean_disk(worker.name, partition, run_sgdisk=False, ocp_obj=ocp_obj)
-
-
-def clean_disk(
-    node_name,
-    device,
-    size=None,
-    run_sgdisk=True,
-    ocp_obj=None,
-    namespace=constants.DEFAULT_NAMESPACE,
-):
-    """
-    Perform disks cleanup
-
-    Args:
-        node_name (str): name of the (worker) node where to run the disk cleanup
-        device (str): path to the device to be cleaned up
-        size (int): size of the device, if not provided, it will be obtained via `lsblk -n --output SIZE -b {device}`
-            command
-        run_sgdisk (bool): run `sgdisk --zap-all {device}` command (default:
-            True). Skipped automatically when `sgdisk` is not present on the
-            node (e.g. OCP 5.0+ RHCOS images).
-        ocp_obj (obj): OCP object, if not provided, new one is initialized
-        namespace (str): namespace where the oc_debug command will be executed
-
-    """
-    if not ocp_obj:
-        ocp_obj = ocp.OCP()
-    logger.info(f"Cleaning up {device}")
-    out = ocp_obj.exec_oc_debug_cmd(
-        node=node_name,
-        cmd_list=[f"wipefs -a -f {device}"],
-        namespace=namespace,
-    )
-
-    logger.info(out)
-    if run_sgdisk:
-        sgdisk_check = ocp_obj.exec_oc_debug_cmd(
-            node=node_name,
-            cmd_list=["command -v sgdisk || echo SGDISK_MISSING"],
-            namespace=namespace,
-        )
-        if "SGDISK_MISSING" in str(sgdisk_check):
-            logger.warning(
-                "sgdisk not found on node %s; skipping sgdisk --zap-all "
-                "for %s (wipefs and bluestore dd cleanup still run)",
-                node_name,
-                device,
-            )
-        else:
-            out = ocp_obj.exec_oc_debug_cmd(
-                node=node_name,
-                cmd_list=[f"sgdisk --zap-all {device}"],
-                namespace=namespace,
-            )
-            logger.info(out)
-    else:
-        logger.info("Skipping sgdisk --zap-all for %s (run_sgdisk=False)", device)
-
-    # Write different portion because bluestore replicates its metadata at multiple places on the device
-    # (at 0 / 1Gb / 10Gb / 100Gb / 1000Gb etc.)
-
-    # Get the size of disk in bytes
-    if not size:
-        size = ocp_obj.exec_oc_debug_cmd(
-            node=node_name,
-            cmd_list=[f"lsblk -n  --output SIZE -b {device}"],
-            namespace=namespace,
-        )
-    disk_size_bytes = int(size)
-
-    # Start offset as 1GiB
-    dd_seek_bytes = 1073741824
-    dd_seek_offsets = []
-
-    # Get byte values in 1Gb / 10Gb / 100Gb etc. Applicable when 'bs' in dd command is 1
-    while dd_seek_bytes < disk_size_bytes:
-        dd_seek_offsets.append(dd_seek_bytes)
-        dd_seek_bytes = dd_seek_bytes * 10
-
-    for dd_seek in dd_seek_offsets:
-        dd_cmd = [f"dd if=/dev/zero of='{device}' bs=1 count=204800 seek={dd_seek}"]
-        out = ocp_obj.exec_oc_debug_cmd(
-            node=node_name,
-            cmd_list=dd_cmd,
-            namespace=namespace,
-        )
-        logger.info(out)
-
-
-def detect_simulation_disk_on_node(wnode, namespace=None):
-    """
-    Detects an available /dev/sd* or /dev/nvme* disk on a given worker node.
-
-    Uses ``disks_available_to_cleanup`` to identify non-OS disks regardless
-    of platform. This avoids the alphabetical-ordering pitfall where the extra
-    disk sorts before the OS disk (e.g. compute-0: sda=extra, sdb=OS would
-    cause a naive ``tail -1`` to pick the OS disk).
-
-    Args:
-        wnode (ocs_ci.ocs.resources.ocs.OCS): The worker node object.
-        namespace (str): Namespace for the debug pod.
-
-    Returns:
-        str or None: The detected disk path (e.g., "/dev/sdb") or None if
-            not found.
-
-    """
-    namespace = namespace or constants.DEFAULT_NAMESPACE
-
-    logger.info(
-        f"Attempting to auto-detect a suitable /dev/sd*, /dev/nvme* "
-        f"disk on worker node: {wnode.name}."
-    )
-
-    disk_names_available = disks_available_to_cleanup(wnode, namespace=namespace)
-    candidate_disks = [
-        disk_name
-        for disk_name in disk_names_available
-        if disk_name.startswith(("nvme", "sd"))
-    ]
-
-    if not candidate_disks:
-        logger.warning(
-            f"No suitable disk found for BlueStore simulation on worker node: {wnode.name}."
-        )
-        return None
-
-    disk_name = f"/dev/{candidate_disks[-1]}"
-    logger.info(f"Detected disk for simulation: {disk_name}")
-    return disk_name
 
 
 class BaremetalPSIUPI(Deployment):

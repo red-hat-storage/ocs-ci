@@ -18,6 +18,7 @@ from ocs_ci.deployment.cnv import CNVInstaller
 from ocs_ci.deployment.hyperconverged import HyperConverged
 from ocs_ci.deployment.mce import MCEInstaller, set_mirror_registry_configmap
 from ocs_ci.deployment.deployment import Deployment
+from ocs_ci.deployment.fdf_standalone import is_fdf_standalone_deployment
 from ocs_ci.deployment.helpers.hypershift_base import (
     HyperShiftBase,
     get_hosted_cluster_names,
@@ -95,7 +96,10 @@ from botocore.exceptions import ClientError
 from ocs_ci.ocs.resources.storage_client import StorageClient
 from ocs_ci.utility.ssl_certs import (
     create_ocs_ca_bundle,
+    generate_client_mtls_material,
+    get_provider_server_cert_sans,
     get_root_ca_cert,
+    get_service_ca_certificate,
 )
 from ocs_ci.utility.version import (
     get_running_odf_version,
@@ -662,6 +666,55 @@ def get_provider_address():
     return storage_provider_endpoint
 
 
+def _extract_version_from_channel_string(version_string, cluster_name):
+    """
+    Extract a numeric version from a channel-prefixed version string.
+
+    Strips known channel prefixes ("latest", "stable") and returns the
+    remaining numeric version. Falls back to the cluster's odf_version
+    config when the channel string has no numeric component.
+
+    Args:
+        version_string (str): Version string, possibly prefixed with channel
+            tags like "stable-4.23", "latest-stable-4.23", or bare "4.23.0-41".
+        cluster_name (str): Cluster name for fallback lookup.
+
+    Returns:
+        str: A version string suitable for semantic version parsing.
+
+    Raises:
+        ValueError: If no numeric version can be determined.
+
+    """
+    if any(tag in version_string for tag in ["latest", "stable"]):
+        parts = [
+            p for p in version_string.split("-") if p not in ("latest", "stable", "")
+        ]
+        if parts:
+            version_string = "-".join(parts)
+        else:
+            fallback = (
+                config.ENV_DATA.get("clusters", {})
+                .get(cluster_name, {})
+                .get("odf_version")
+            )
+            if fallback:
+                logger.warning(
+                    "hosted_odf_version '%s' has no numeric version, "
+                    "falling back to odf_version '%s'",
+                    version_string,
+                    fallback,
+                )
+                version_string = fallback
+            else:
+                raise ValueError(
+                    f"hosted_odf_version '{version_string}' for cluster "
+                    f"'{cluster_name}' contains no numeric version and no "
+                    f"odf_version fallback is available"
+                )
+    return version_string
+
+
 def config_has_hosted_odf_image(cluster_name):
     """
     Check if the config has hosted ODF image set for the cluster
@@ -754,6 +807,12 @@ def get_fdf_catalog_image():
     pullable from spoke clusters.
     Result is cached to avoid redundant API calls across HostedFDF instances.
 
+    For a standard FDF / Fusion deployment the CatalogSource is named
+    ``isf-data-foundation-catalog`` (``defaults.FUSION_CATALOG_NAME``).
+    For a standalone FDF deployment (``fdf_standalone_deployment: true``)
+    the CatalogSource is named ``ibm-operators``
+    (``constants.FDF_STANDALONE_CATALOG_SOURCE_NAME``).
+
     Returns:
         str: The pullable image reference for the FDF CatalogSource
 
@@ -765,22 +824,26 @@ def get_fdf_catalog_image():
     if _fdf_catalog_image_cache:
         return _fdf_catalog_image_cache
 
+    catalog_name = (
+        constants.FDF_STANDALONE_CATALOG_SOURCE_NAME
+        if is_fdf_standalone_deployment()
+        else defaults.FUSION_CATALOG_NAME
+    )
+
     ocp_obj = OCP(
         kind=constants.CATSRC,
         namespace=constants.MARKETPLACE_NAMESPACE,
     )
     try:
-        catsrc = ocp_obj.get(resource_name=defaults.FUSION_CATALOG_NAME)
+        catsrc = ocp_obj.get(resource_name=catalog_name)
     except CommandFailed as e:
         raise ValueError(
-            f"FDF CatalogSource '{defaults.FUSION_CATALOG_NAME}' not found "
+            f"FDF CatalogSource '{catalog_name}' not found "
             f"on management cluster: {e}"
         )
     image = catsrc.get("spec", {}).get("image", "")
     if not image:
-        raise ValueError(
-            f"FDF CatalogSource '{defaults.FUSION_CATALOG_NAME}' has no image in spec"
-        )
+        raise ValueError(f"FDF CatalogSource '{catalog_name}' has no image in spec")
 
     image = _resolve_image_through_itms(image)
 
@@ -7506,12 +7569,50 @@ class SpokeODF(SpokeOCP, ABC):
             get_autodistributed_volumegroup_snapshot_classes()
         )
 
+        # External-mode client mTLS material (opt-in via ENV_DATA client_mtls).
+        # Generated once here so the same CA/SAN wires both the provider-side
+        # StorageConsumer and the client-side StorageClient.
+        consumer_mtls_kwargs = {}
+        client_mtls_kwargs = None
+        if config.ENV_DATA.get("client_mtls"):
+            logger.test_step("Generating client mTLS material")
+            client_san = f"{storage_consumer_name}.client.ocs.openshift.io"
+            client_cert_valid_days = config.ENV_DATA.get("client_mtls_valid_days", 365)
+            material = generate_client_mtls_material(
+                client_san, valid_days=client_cert_valid_days
+            )
+            with config.RunWithProviderConfigContextIfAvailable():
+                provider_ns = config.ENV_DATA["cluster_namespace"]
+                server_ca_pem = get_service_ca_certificate()
+                server_cert_sans = get_provider_server_cert_sans(provider_ns)
+            server_san = f"ocs-provider-server.{provider_ns}.svc"
+            if server_san not in server_cert_sans:
+                raise ValueError(
+                    f"Expected provider server SAN '{server_san}' not found in "
+                    f"ocs-provider-server serving certificate SANs: "
+                    f"{server_cert_sans}"
+                )
+            consumer_mtls_kwargs = {
+                "client_ca_pem": material.ca_pem,
+                "client_san": material.san,
+                "client_ca_configmap_name": f"{storage_consumer_name}-client-ca",
+            }
+            client_mtls_kwargs = {
+                "client_cert_pem": material.cert_pem,
+                "client_key_pem": material.key_pem,
+                "server_ca_pem": server_ca_pem,
+                "server_san": server_san,
+                "client_cert_secret_name": f"{storage_consumer_name}-mtls-client-cert",
+                "server_ca_configmap_name": f"{storage_consumer_name}-provider-ca",
+            }
+
         start_time = time.time()
         storage_consumer_obj = create_storage_consumer_on_default_cluster(
             storage_consumer_name,
             storage_classes=storage_class_names,
             volume_snapshot_classes=volumesnapshot_class_names,
             volume_group_snapshot_classes=volumegroup_snapshot_classes,
+            **consumer_mtls_kwargs,
         )
         secret_name = storage_consumer_obj.get_onboarding_ticket_secret()
 
@@ -7526,7 +7627,7 @@ class SpokeODF(SpokeOCP, ABC):
         log_step("Creating storage client")
         try:
             storage_client_created = self.create_storage_client(
-                onboarding_key_decrypted
+                onboarding_key_decrypted, mtls_kwargs=client_mtls_kwargs
             )
         except TimeoutExpiredError as e:
             logger.error(f"Error during storage client creation: {e}")
@@ -7611,13 +7712,45 @@ class SpokeODF(SpokeOCP, ABC):
         )
 
     @retry((CommandFailed, TimeoutError), tries=3, delay=30, backoff=1)
-    def apply_storage_client_cr(self, onboarding_key_decrypted):
+    def apply_storage_client_cr(
+        self,
+        onboarding_key_decrypted,
+        client_cert_pem=None,
+        client_key_pem=None,
+        server_ca_pem=None,
+        server_san=None,
+        client_cert_secret_name=None,
+        server_ca_configmap_name=None,
+    ):
         """
         Internal function to apply storage client CR
+
+        Args:
+            onboarding_key_decrypted (str): decrypted onboarding key
+            client_cert_pem (str): PEM-encoded client certificate (external-mode
+                mTLS). When set, client_key_pem, server_ca_pem,
+                client_cert_secret_name and server_ca_configmap_name are required.
+            client_key_pem (str): PEM-encoded client private key
+            server_ca_pem (str): PEM-encoded provider server CA
+            server_san (str): expected provider server certificate SAN
+            client_cert_secret_name (str): name of the kubernetes.io/tls secret
+            server_ca_configmap_name (str): name of the provider-CA ConfigMap
 
         Returns:
             bool: True if storage client CR is applied and exists on cluster, False otherwise
         """
+        if client_cert_pem and not (
+            client_key_pem
+            and server_ca_pem
+            and client_cert_secret_name
+            and server_ca_configmap_name
+        ):
+            raise ValueError(
+                "client_key_pem, server_ca_pem, client_cert_secret_name and "
+                "server_ca_configmap_name are required when client_cert_pem "
+                "is provided"
+            )
+
         storage_client_data = templating.load_yaml(
             constants.PROVIDER_MODE_STORAGE_CLIENT
         )
@@ -7631,6 +7764,23 @@ class SpokeODF(SpokeOCP, ABC):
 
         storage_client_data["spec"]["onboardingTicket"] = onboarding_key_decrypted
 
+        if client_cert_pem:
+            self._apply_client_mtls_resources(
+                client_cert_pem=client_cert_pem,
+                client_key_pem=client_key_pem,
+                server_ca_pem=server_ca_pem,
+                client_cert_secret_name=client_cert_secret_name,
+                server_ca_configmap_name=server_ca_configmap_name,
+            )
+            storage_client_data["spec"]["clientCertSecret"] = {
+                "name": client_cert_secret_name
+            }
+            storage_client_data["spec"]["serverCAConfigMap"] = {
+                "name": server_ca_configmap_name,
+                "key": "ca.crt",
+            }
+            storage_client_data["spec"]["serverSAN"] = server_san
+
         self.storage_client_name = storage_client_data["metadata"]["name"]
 
         storage_client_file = tempfile.NamedTemporaryFile(
@@ -7640,6 +7790,51 @@ class SpokeODF(SpokeOCP, ABC):
         self.exec_oc_cmd(f"apply -f {storage_client_file.name}", timeout=120)
 
         return self.storage_client_exists()
+
+    def _apply_client_mtls_resources(
+        self,
+        client_cert_pem,
+        client_key_pem,
+        server_ca_pem,
+        client_cert_secret_name,
+        server_ca_configmap_name,
+    ):
+        """
+        Create the client mTLS tls secret and provider-CA ConfigMap on the
+        spoke (client) cluster using the spoke kubeconfig.
+        """
+        tls_secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "kubernetes.io/tls",
+            "metadata": {
+                "name": client_cert_secret_name,
+                "namespace": self.namespace_client,
+            },
+            "data": {
+                "tls.crt": base64.b64encode(client_cert_pem.encode()).decode(),
+                "tls.key": base64.b64encode(client_key_pem.encode()).decode(),
+            },
+        }
+        server_ca_cm = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": server_ca_configmap_name,
+                "namespace": self.namespace_client,
+            },
+            "data": {"ca.crt": server_ca_pem},
+        }
+        for resource in (tls_secret, server_ca_cm):
+            resource_file = tempfile.NamedTemporaryFile(
+                mode="w+", prefix="client_mtls", suffix=".yaml", delete=False
+            )
+            try:
+                templating.dump_data_to_temp_yaml(resource, resource_file.name)
+                self.exec_oc_cmd(f"apply -f {resource_file.name}", timeout=120)
+            finally:
+                resource_file.close()
+                os.remove(resource_file.name)
 
     @kubeconfig_exists_decorator
     def get_storage_client_status(self):
@@ -7892,7 +8087,17 @@ class SpokeODF(SpokeOCP, ABC):
         subscription_data["metadata"]["namespace"] = self.namespace_client
 
         # since we are allowed to install N+1 on hosted clusters we can not rely on PackageManifest default channel
-        subscription_data["spec"]["channel"] = self.get_subscription_channel()
+        hosted_odf_version = (
+            config.ENV_DATA.get("clusters").get(self.name).get("hosted_odf_version")
+        )
+        hosted_odf_version = _extract_version_from_channel_string(
+            hosted_odf_version, self.name
+        )
+
+        version_semantic = version.get_semantic_version(hosted_odf_version)
+
+        hosted_odf_version = f"{version_semantic.major}.{version_semantic.minor}"
+        subscription_data["spec"]["channel"] = f"stable-{str(hosted_odf_version)}"
 
         subscription_file = tempfile.NamedTemporaryFile(
             mode="w+", prefix="subscription", delete=False
@@ -7902,39 +8107,6 @@ class SpokeODF(SpokeOCP, ABC):
         self.exec_oc_cmd(f"apply -f {subscription_file.name}", timeout=120)
 
         return self.subscription_exists()
-
-    def get_subscription_channel(self, odf_version_tag=None):
-        """
-        Build the ODF client subscription channel from an ODF version tag.
-
-        Args:
-            odf_version_tag (str): ODF version or version tag to derive the
-                channel from, e.g. '5.0.0-57' or 'latest-stable-5.0'. If not
-                provided, 'hosted_odf_version' of this cluster is used.
-
-        Returns:
-            str: subscription channel, e.g. 'stable-5.0'
-
-        """
-        if not odf_version_tag:
-            odf_version_tag = (
-                config.ENV_DATA.get("clusters").get(self.name).get("hosted_odf_version")
-            )
-
-        # Tags come either as a channel tag ('latest-stable-5.0',
-        # 'latest-stable-5.0.0-57') or as a plain version ('4.18.5-8'). Strip
-        # only the channel prefix, so that the build suffix of a full version
-        # stays attached to the version instead of being taken for it - with a
-        # trailing-segment split, 'latest-stable-5.0.0-57' would resolve to
-        # '57' and yield the nonsense channel 'stable-57.0'.
-        for prefix in ("latest-stable-", "latest-", "stable-"):
-            if odf_version_tag.startswith(prefix):
-                odf_version_tag = odf_version_tag[len(prefix) :]
-                break
-
-        version_semantic = version.get_semantic_version(odf_version_tag)
-
-        return f"stable-{version_semantic.major}.{version_semantic.minor}"
 
     @kubeconfig_exists_decorator
     def storage_class_exists(self, sc_name):
@@ -8075,7 +8247,7 @@ class SpokeODF(SpokeOCP, ABC):
         self.create_subscription()
 
     @kubeconfig_exists_decorator
-    def create_storage_client(self, onboarding_key_decrypted=None):
+    def create_storage_client(self, onboarding_key_decrypted=None, mtls_kwargs=None):
         """
         Create storage client
 
@@ -8083,6 +8255,10 @@ class SpokeODF(SpokeOCP, ABC):
             onboarding_key_decrypted (str): Onboarding key for the storage client.
             After version 4.18 onboarding key is generated and stored in secret.
             Get secret name from configmap created with storageconsumer
+            mtls_kwargs (dict): optional external-mode mTLS material forwarded to
+            apply_storage_client_cr (client_cert_pem, client_key_pem,
+            server_ca_pem, server_san, client_cert_secret_name,
+            server_ca_configmap_name)
 
         Returns:
             bool: True if storage client is created, False otherwise
@@ -8094,7 +8270,9 @@ class SpokeODF(SpokeOCP, ABC):
             logger.info("Storage client already exists")
             return True
 
-        if not self.apply_storage_client_cr(onboarding_key_decrypted):
+        if not self.apply_storage_client_cr(
+            onboarding_key_decrypted, **(mtls_kwargs or {})
+        ):
             logger.info("Storage client create Failed")
             return False
 
@@ -8219,12 +8397,18 @@ class HostedFDF(HypershiftHostedOCP, SpokeODF):
     FDF CatalogSource image from the management cluster.
     """
 
-    FDF_CATALOGSOURCE_NAME = defaults.FUSION_CATALOG_NAME
-
     def __init__(self, name: str):
         HypershiftHostedOCP.__init__(self, name)
         SpokeODF.__init__(self, name)
         self.catsrc_image = get_fdf_catalog_image()
+        # Resolve the catalog name at runtime: standalone FDF uses "ibm-operators",
+        # standard FDF / Fusion uses "isf-data-foundation-catalog".  This drives
+        # create_catalog_source, catalog_source_exists, and create_subscription.
+        self.FDF_CATALOGSOURCE_NAME = (
+            constants.FDF_STANDALONE_CATALOG_SOURCE_NAME
+            if is_fdf_standalone_deployment()
+            else defaults.FUSION_CATALOG_NAME
+        )
 
     @kubeconfig_exists_decorator
     def create_catalog_source(self, reapply=False, odf_version_tag=None):
@@ -8303,6 +8487,13 @@ class HostedFDF(HypershiftHostedOCP, SpokeODF):
     def create_subscription(self):
         """
         Create subscription for FDF Client operator, sourcing from the FDF CatalogSource.
+
+        The OLM channel is resolved in order of preference:
+        1. ``hosted_odf_version`` from ``ENV_DATA.clusters.<name>`` — used by
+           the standard Fusion/FDF path where the version is explicit in config.
+        2. The tag component of ``self.catsrc_image`` — used by the FDF standalone
+           path where ``hosted_odf_version`` is not set and the version is encoded
+           in the catalog image tag (e.g. ``4.23.0-41`` → channel ``stable-4.23``).
         """
         if self.subscription_exists():
             logger.info("FDF Client Subscription already exists")
@@ -8311,7 +8502,38 @@ class HostedFDF(HypershiftHostedOCP, SpokeODF):
         subscription_data = templating.load_yaml(constants.PROVIDER_MODE_SUBSCRIPTION)
         subscription_data["metadata"]["namespace"] = self.namespace_client
         subscription_data["spec"]["source"] = self.FDF_CATALOGSOURCE_NAME
-        subscription_data["spec"]["channel"] = self.get_subscription_channel()
+
+        hosted_odf_version = (
+            config.ENV_DATA.get("clusters").get(self.name).get("hosted_odf_version")
+        )
+
+        if not hosted_odf_version:
+            if "@" in self.catsrc_image:
+                raise ValueError(
+                    f"Cannot determine ODF channel: 'hosted_odf_version' is not set "
+                    f"and the catalog image '{self.catsrc_image}' is a digest reference."
+                )
+            tag = (
+                self.catsrc_image.rsplit(":", 1)[-1] if ":" in self.catsrc_image else ""
+            )
+            if not tag:
+                raise ValueError(
+                    f"Cannot determine ODF channel: 'hosted_odf_version' is not set "
+                    f"and the catalog image '{self.catsrc_image}' has no tag."
+                )
+            logger.info(
+                f"'hosted_odf_version' not set for cluster '{self.name}'; "
+                f"deriving channel from catalog image tag '{tag}'"
+            )
+            hosted_odf_version = tag
+
+        hosted_odf_version = _extract_version_from_channel_string(
+            hosted_odf_version, self.name
+        )
+
+        version_semantic = version.get_semantic_version(hosted_odf_version)
+        hosted_odf_version = f"{version_semantic.major}.{version_semantic.minor}"
+        subscription_data["spec"]["channel"] = f"stable-{str(hosted_odf_version)}"
 
         subscription_file = tempfile.NamedTemporaryFile(
             mode="w+", prefix="fdf_subscription", delete=False

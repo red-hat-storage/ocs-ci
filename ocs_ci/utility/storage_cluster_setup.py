@@ -173,7 +173,9 @@ class StorageClusterSetup(object):
             self.platform.lower() == constants.FYRE_PLATFORM
             or self.platform in constants.HCI_PROVIDER_CLIENT_PLATFORMS
         ):
-            from ocs_ci.deployment.baremetal import disks_available_to_cleanup
+            from ocs_ci.deployment.helpers.baremetal_disk_helpers import (
+                disks_available_to_cleanup,
+            )
 
             nodes_obj = OCP(
                 kind=constants.NODE,

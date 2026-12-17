@@ -1008,7 +1008,7 @@ def download_file(url, filename, **kwargs):
         f.write(r.content)
 
 
-def download_with_retries(url, filename, max_retries=3):
+def download_with_retries(url, filename, max_retries=3, verify=False):
     """
     Download file with retries and proper error handling
 
@@ -1016,6 +1016,10 @@ def download_with_retries(url, filename, max_retries=3):
         url (str): URL of the file to download
         filename (str): Path where to save the downloaded file
         max_retries (int): Maximum number of retries for downloading the file
+        verify (bool): True to verify the certificate of the server. Defaults
+            to False, which is what the internal hosts most of the callers
+            download from need. Pass True for anything that is executed or
+            installed afterwards.
 
     Returns:
         str: Path to the downloaded file if successful, None otherwise
@@ -1033,7 +1037,9 @@ def download_with_retries(url, filename, max_retries=3):
     session.mount("https://", adapter)
 
     try:
-        with session.get(url, stream=True, timeout=(10, 180), verify=False) as response:
+        with session.get(
+            url, stream=True, timeout=(10, 180), verify=verify
+        ) as response:
             response.raise_for_status()
             total_size = int(response.headers.get("content-length", 0))
 

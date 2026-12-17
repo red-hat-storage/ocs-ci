@@ -1445,6 +1445,125 @@ def wait_for_all_resources_deletion(
             )
 
 
+def verify_post_dr_action(
+    workload_entries,
+    scheduling_interval,
+    action_label="",
+    source_key="primary_cluster",
+    target_key="secondary_cluster",
+):
+    """
+    Verify workload and replication state after Failover or Relocate.
+
+    Uses each entry's own source/target clusters so AppSet and Discovered apps
+    are checked on the correct cluster when preferred_primary differs.
+
+    Args:
+        workload_entries (list): Dicts with keys namespace, pvc_count, pod_count,
+            is_discovered, vrg_name, pvc_interface, drpc, primary_cluster,
+            secondary_cluster, and optional ui_name.
+            When last_group_sync_time is present it is used as the previous
+            sync timestamp and updated in place after verification.
+        scheduling_interval (int): DR policy scheduling interval in minutes
+        action_label (str): Label for logging (e.g. failover, relocate)
+        source_key (str): Entry key for cluster workloads moved from —
+            "primary_cluster" after Failover, "secondary_cluster" after Relocate
+        target_key (str): Entry key for cluster workloads moved to —
+            "secondary_cluster" after Failover, "primary_cluster" after Relocate
+    """
+    label = action_label or "DR action"
+
+    for entry in workload_entries:
+        app_name = entry.get("ui_name", entry["namespace"])
+        source_cluster = entry[source_key]
+        config.switch_to_cluster_by_name(source_cluster)
+        logger.info(
+            f"Verify resources deleted from {source_cluster} for {app_name} "
+            f"after {label}"
+        )
+        wait_for_all_resources_deletion(
+            entry["namespace"],
+            discovered_apps=entry["is_discovered"],
+            vrg_name=entry["vrg_name"],
+        )
+
+    for entry in workload_entries:
+        app_name = entry.get("ui_name", entry["namespace"])
+        target_cluster = entry[target_key]
+        config.switch_to_cluster_by_name(target_cluster)
+        logger.info(
+            f"Verify resources created on {target_cluster} for {app_name} "
+            f"after {label}"
+        )
+        wait_for_all_resources_creation(
+            entry["pvc_count"],
+            entry["pod_count"],
+            entry["namespace"],
+            discovered_apps=entry["is_discovered"],
+            vrg_name=entry["vrg_name"],
+            performed_dr_action=True,
+        )
+
+    rbd_entries = [
+        entry
+        for entry in workload_entries
+        if entry["pvc_interface"] == constants.CEPHBLOCKPOOL
+    ]
+    if rbd_entries:
+        wait_for_mirroring_status_ok(
+            replaying_images=sum(entry["pvc_count"] for entry in rbd_entries)
+        )
+        logger.info(f"RBD mirroring status OK after {label}")
+
+    cephfs_entries = [
+        entry
+        for entry in workload_entries
+        if entry["pvc_interface"] == constants.CEPHFILESYSTEM
+    ]
+    if cephfs_entries:
+        # Align with existing RDR TCs:
+        # - target (new primary): no ReplicationDestination / RGD
+        # - source (new secondary): RD + RGD (if CG) + VolumeSnapshots
+        cg_enabled = is_cg_cephfs_enabled()
+        for entry in cephfs_entries:
+            target_cluster = entry[target_key]
+            source_cluster = entry[source_key]
+            config.switch_to_cluster_by_name(target_cluster)
+            wait_for_replication_destinations_deletion(entry["namespace"])
+            if cg_enabled:
+                wait_for_resource_count(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=entry["namespace"],
+                    expected_count=0,
+                )
+
+            config.switch_to_cluster_by_name(source_cluster)
+            wait_for_replication_destinations_creation(
+                entry["pvc_count"], entry["namespace"]
+            )
+            if cg_enabled:
+                wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=entry["namespace"],
+                    should_exist=True,
+                )
+                wait_for_resource_count(
+                    kind=constants.VOLUMESNAPSHOT,
+                    namespace=entry["namespace"],
+                    expected_count=entry["pvc_count"],
+                )
+        logger.info(f"CephFS replication resources verified after {label}")
+
+    config.switch_acm_ctx()
+    for entry in workload_entries:
+        entry["last_group_sync_time"] = verify_last_group_sync_time(
+            entry["drpc"],
+            scheduling_interval,
+            initial_last_group_sync_time=entry.get("last_group_sync_time"),
+        )
+    logger.info(f"Verified lastGroupSyncTime after {label}")
+
+
 def wait_for_cnv_workload(
     vm_name, namespace, phase=constants.STATUS_RUNNING, timeout=600
 ):
@@ -3015,6 +3134,7 @@ def do_discovered_apps_cleanup(
     vrg_name,
     skip_resource_deletion_verification=False,
     ignore_resource_not_found=False,
+    progression_timeout=300,
 ):
     """
     Function to clean up Resources
@@ -3031,12 +3151,17 @@ def do_discovered_apps_cleanup(
 
         ignore_resource_not_found (bool): False by default, resource not found is ignored when the workload which was
                                         DR protected via ACM UI is deleted, refer DFBUGS-3706
+        progression_timeout (int): Seconds to wait for DRPC progression
+            WaitOnUserToCleanUp / Completed (default: 300)
 
     """
     restore_index = config.cur_index
     config.switch_acm_ctx()
     drpc_obj = DRPC(namespace=constants.DR_OPS_NAMESPACE, resource_name=drpc_name)
-    drpc_obj.wait_for_progression_status(status=constants.STATUS_WAITFORUSERTOCLEANUP)
+    drpc_obj.wait_for_progression_status(
+        status=constants.STATUS_WAITFORUSERTOCLEANUP,
+        timeout=progression_timeout,
+    )
     time.sleep(90)
     assert drpc_obj.get_progression_status(
         status_to_check=constants.STATUS_WAITFORUSERTOCLEANUP
@@ -3062,7 +3187,10 @@ def do_discovered_apps_cleanup(
             namespace=workload_namespace, discovered_apps=True, vrg_name=vrg_name
         )
         config.switch_acm_ctx()
-        drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+        drpc_obj.wait_for_progression_status(
+            status=constants.STATUS_COMPLETED,
+            timeout=progression_timeout,
+        )
     config.switch_ctx(restore_index)
 
 
