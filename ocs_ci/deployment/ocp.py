@@ -131,6 +131,16 @@ class OCPDeployment:
             lines = fs.readlines()
             return lines[0].rstrip("\n") if lines else ""
 
+    def generate_manifests(self):
+        """
+        Generates manifest files for the cluster. Common to any
+        platform/deployment-type that calls 'openshift-install create
+        manifests' before customizing the manifests directory (e.g.
+        dropping in the chrony MachineConfig).
+        """
+        logger.info("creating manifest files for the cluster")
+        exec_cmd(f"{self.installer} create manifests --dir {self.cluster_path}")
+
     def configure_chrony(self):
         """
         Configure the chrony MachineConfig manifests with a dynamically
@@ -141,9 +151,6 @@ class OCPDeployment:
         Assumes the installer manifests (self.cluster_path/openshift) have
         already been generated.
         """
-        if self.sno:
-            logger.info("Skipping chrony configuration for SNO deployment")
-            return
         add_chrony_to_ocp_deployment()
 
     def deploy_prereq(self):
