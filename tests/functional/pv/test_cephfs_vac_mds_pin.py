@@ -11,11 +11,8 @@ carry the pin.
 
 import logging
 import os
-import re
 import time
-import uuid
 import pytest
-import yaml
 
 from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import (
@@ -31,52 +28,14 @@ from ocs_ci.framework.pytest_customization.marks import (
 from ocs_ci.framework.testlib import ManageTest
 from ocs_ci.helpers import helpers
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.cluster import (
-    adjust_active_mds_count_storagecluster,
-    get_active_mds_count_cephfilesystem,
-    get_mds_counts,
-)
-from ocs_ci.ocs.ocp import OCP, get_ocp_url
 from ocs_ci.ocs.resources.pod import (
     get_ceph_tools_pod,
     get_cephfsplugin_provisioner_pods,
     get_pod_logs,
 )
-from ocs_ci.ocs.resources.pvc import PVC
-from ocs_ci.ocs.ui.base_ui import BaseUI
-from ocs_ci.utility import templating
-from ocs_ci.utility.utils import TimeoutSampler, ceph_health_check, exec_cmd
+from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
-
-VAC_CREATE_PATH = "/k8s/cluster/storage.k8s.io~v1~VolumeAttributesClass/~new"
-SET_EDITOR_TEXT_JS = "window.monaco.editor.getModels()[0].setValue(arguments[0]);"
-
-
-class VolumeAttributesClassUI(BaseUI):
-    """
-    Page object to create a VolumeAttributesClass from the OCP console
-    YAML editor.
-    """
-
-    def create_vac(self, manifest):
-        """
-        Create a VolumeAttributesClass through the console "Create" YAML page.
-
-        Args:
-            manifest (dict): VolumeAttributesClass manifest to submit
-        """
-        name = manifest["metadata"]["name"]
-        logger.info(f"Create VolumeAttributesClass {name} via the console YAML editor")
-        self.driver.get(f"{get_ocp_url().strip()}{VAC_CREATE_PATH}")
-        self.page_has_loaded()
-        self.wait_for_element_to_be_present(self.vac_loc["vac_yaml_editor"], timeout=60)
-        self.driver.execute_script(SET_EDITOR_TEXT_JS, yaml.safe_dump(manifest))
-        self.take_screenshot("vac_yaml_filled")
-        self.do_click(self.vac_loc["vac_create_button"])
-        # a successful create redirects to the details page of the new resource
-        self.wait_for_endswith_url(f".*{re.escape(name)}$")
-        self.take_screenshot("vac_created")
 
 
 def get_dir_pin(dm_pod, path):
@@ -87,15 +46,6 @@ def get_dir_pin(dm_pod, path):
 def wait_for_dir_pin(dm_pod, path, expected, timeout=180):
     """Waits until ceph.dir.pin of path equals expected."""
     TimeoutSampler(timeout, 10, get_dir_pin, dm_pod, path).wait_for_func_value(expected)
-
-
-def assert_vac(name, parameters, driver=constants.CEPHFS_PROVISIONER):
-    """Asserts that the VAC exists on the cluster with the expected content."""
-    vac = OCP(kind=constants.VAC_KIND, api_version=constants.VAC_API_VERSION).get(
-        resource_name=name
-    )
-    assert vac["driverName"] == driver, f"VAC {name} has driver {vac['driverName']}"
-    assert vac["parameters"] == parameters, f"VAC {name} has {vac['parameters']}"
 
 
 def wait_for_provisioner_log(pattern, identifiers, start_time, timeout=300):
@@ -142,183 +92,6 @@ def get_pod_identity(pod_obj):
     return data["metadata"]["uid"], restarts
 
 
-@pytest.fixture(scope="class")
-def two_active_mds(request):
-    """Ensures two active MDS daemons and restores the original count."""
-    original = get_active_mds_count_cephfilesystem()
-
-    def active_count():
-        return get_mds_counts()[0]
-
-    def restore():
-        if original < 2:
-            adjust_active_mds_count_storagecluster(original)
-            TimeoutSampler(300, 10, active_count).wait_for_func_value(original)
-        ceph_health_check()
-
-    request.addfinalizer(restore)
-    if original < 2:
-        logger.info(f"Scaling active MDS count from {original} to 2")
-        adjust_active_mds_count_storagecluster(2)
-        TimeoutSampler(300, 10, active_count).wait_for_func_value(2)
-    return get_active_mds_count_cephfilesystem()
-
-
-@pytest.fixture(scope="class")
-def direct_mount_pod(request, two_active_mds):
-    """Deploys the direct-mount pod used to read ceph.dir.pin."""
-    dm_pod = helpers.create_direct_mount_pod()
-
-    def teardown():
-        dm_pod.delete()
-        dm_pod.ocp.wait_for_delete(dm_pod.name)
-
-    request.addfinalizer(teardown)
-    helpers.wait_for_resource_state(dm_pod, constants.STATUS_RUNNING, timeout=420)
-    helpers.wait_for_ceph_conf(dm_pod)
-    return dm_pod
-
-
-@pytest.fixture
-def vac_factory(request):
-    """Creates VolumeAttributesClasses (CLI or UI) and deletes them in teardown.
-
-    Deletion does not wait, because a VAC stays protected until the PVCs that
-    use it are removed by their own fixtures.
-    """
-    created = []
-
-    def factory(
-        parameters,
-        tag="pin",
-        driver=constants.CEPHFS_PROVISIONER,
-        via_ui=False,
-    ):
-        """
-        Args:
-            parameters (dict): VAC parameters
-            tag (str): Short label used in the generated name
-            driver (str): CSI driver name of the VAC
-            via_ui (bool): Create the VAC from the console instead of oc apply
-
-        Returns:
-            str: Name of the VAC
-        """
-        tag = "".join(c if c.isalnum() else "x" for c in str(tag).lower())
-        name = f"{constants.VAC_NAME_PREFIX}-{tag}-{uuid.uuid4().hex[:6]}"
-        manifest = helpers.build_vac_manifest(name, parameters, driver)
-        created.append(name)
-        if via_ui:
-            VolumeAttributesClassUI().create_vac(manifest)
-        else:
-            helpers.apply_manifest(manifest)
-        assert_vac(name, parameters, driver)
-        return name
-
-    def rank_vac(rank, via_ui=False):
-        """Creates a VAC with mds-pin-export set to rank."""
-        return factory(
-            {constants.PIN_EXPORT_KEY: str(rank)}, tag=f"r{rank}", via_ui=via_ui
-        )
-
-    def finalizer():
-        for name in created:
-            exec_cmd(
-                f"oc delete {constants.VAC_KIND.lower()} {name} --ignore-not-found --wait=false",
-                ignore_error=True,
-            )
-
-    request.addfinalizer(finalizer)
-    factory.rank_vac = rank_vac
-    return factory
-
-
-@pytest.fixture
-def vac_pvc_factory(request, project_factory, teardown_factory):
-    """Creates CephFS PVCs with an optional VAC set at creation time."""
-    state = {"project": None, "unbound": []}
-
-    def wait_bound(pvc_obj, timeout=180):
-        """Waits for a PVC created with wait_bound=False and registers it."""
-        helpers.wait_for_resource_state(
-            pvc_obj, constants.STATUS_BOUND, timeout=timeout
-        )
-        pvc_obj.reload()
-        state["unbound"].remove(pvc_obj)
-        teardown_factory(pvc_obj)
-
-    def factory(
-        vac_name=None,
-        access_mode=constants.ACCESS_MODE_RWX,
-        size="5Gi",
-        project=None,
-        source=None,
-        wait=True,
-    ):
-        """
-        Args:
-            vac_name (str): VAC to set in spec.volumeAttributesClassName
-            access_mode (str): PVC access mode
-            size (str): Requested size
-            project (OCS): Project of the PVC (default: one shared per test)
-            source (tuple): ("clone", pvc_name) or ("restore", snapshot_name)
-            wait (bool): Wait for Bound. When False the caller must use
-                factory.wait_bound() once the PVC is expected to bind.
-
-        Returns:
-            PVC: The created PVC
-        """
-        if project is None:
-            state["project"] = state["project"] or project_factory()
-            project = state["project"]
-        sc_name = helpers.default_storage_class(constants.CEPHFILESYSTEM).name
-        if source and source[0] == "clone":
-            data = templating.load_yaml(constants.CSI_CEPHFS_PVC_CLONE_YAML)
-            data["metadata"]["name"] = helpers.create_unique_resource_name(
-                source[1], "clone"
-            )
-            data["spec"]["dataSource"]["name"] = source[1]
-        elif source and source[0] == "restore":
-            data = templating.load_yaml(constants.CSI_CEPHFS_PVC_RESTORE_YAML)
-            data["metadata"]["name"] = helpers.create_unique_resource_name(
-                source[1], "restore"
-            )
-            data["spec"]["dataSource"]["name"] = source[1]
-        else:
-            data = templating.load_yaml(constants.CSI_PVC_YAML)
-            data["metadata"]["name"] = helpers.create_unique_resource_name(
-                "vac-pin", "pvc"
-            )
-        data["metadata"]["namespace"] = project.namespace
-        data["spec"]["storageClassName"] = sc_name
-        data["spec"]["accessModes"] = [access_mode]
-        data["spec"]["resources"]["requests"]["storage"] = size
-        if vac_name:
-            data["spec"]["volumeAttributesClassName"] = vac_name
-        pvc_obj = PVC(**data)
-        pvc_obj.create(do_reload=False)
-        pvc_obj.interface = constants.CEPHFILESYSTEM
-        pvc_obj.project = project
-        pvc_obj.access_mode = access_mode
-        state["unbound"].append(pvc_obj)
-        if wait:
-            wait_bound(pvc_obj)
-        return pvc_obj
-
-    def finalizer():
-        # PVCs that never bound are not handled by teardown_factory
-        for pvc_obj in state["unbound"]:
-            exec_cmd(
-                f"oc delete pvc {pvc_obj.name} -n {pvc_obj.namespace} "
-                "--ignore-not-found --wait=false",
-                ignore_error=True,
-            )
-
-    request.addfinalizer(finalizer)
-    factory.wait_bound = wait_bound
-    return factory
-
-
 # --------------------------------------------------------------------------
 # Tests
 # --------------------------------------------------------------------------
@@ -349,16 +122,16 @@ class TestCephFSVACMDSPin(ManageTest):
             pvc=pvc_obj,
             status=constants.STATUS_RUNNING,
         )
-        base_path = helpers.get_subvolume_base_path(pvc_obj, toolbox)
+        base_path = pvc_obj.get_cephfs_subvolume_base_path(toolbox)
         assert get_dir_pin(dm_pod, base_path) == -1, f"Unexpected pin on {base_path}"
         pod_identity = get_pod_identity(pod_obj)
 
         for index, (vac_name, rank) in enumerate(((vac_one, 1), (vac_zero, 0))):
             logger.test_step(f"Set VAC {vac_name} (rank {rank}) on PVC {pvc_obj.name}")
-            helpers.patch_pvc_vac(pvc_obj, vac_name)
-            helpers.wait_for_vac_applied(pvc_obj, vac_name)
+            pvc_obj.set_volume_attributes_class(vac_name)
+            pvc_obj.wait_for_vac_applied(vac_name)
             if index == 0:
-                helpers.wait_for_pvc_event(pvc_obj, "VolumeModifySuccessful")
+                pvc_obj.wait_for_event("VolumeModifySuccessful")
             wait_for_dir_pin(dm_pod, base_path, rank)
             assert (
                 get_pod_identity(pod_obj) == pod_identity
@@ -378,7 +151,7 @@ class TestCephFSVACMDSPin(ManageTest):
         pvc_obj = vac_pvc_factory()
 
         logger.test_step("Read ceph.dir.pin on the volume base path")
-        base_path = helpers.get_subvolume_base_path(pvc_obj, toolbox)
+        base_path = pvc_obj.get_cephfs_subvolume_base_path(toolbox)
         assert (
             get_dir_pin(direct_mount_pod, base_path) == -1
         ), f"Unpinned volume {base_path} is not -1"
@@ -428,7 +201,7 @@ class TestCephFSVACMDSPin(ManageTest):
             for access_mode in (constants.ACCESS_MODE_RWX, constants.ACCESS_MODE_RWO):
                 logger.test_step(f"Create {access_mode} PVC with VAC for rank {rank}")
                 pvc_obj = vac_pvc_factory(vac_name=vac_name, access_mode=access_mode)
-                base_path, data_path = helpers.get_subvolume_paths(pvc_obj, toolbox)
+                base_path, data_path = pvc_obj.get_cephfs_subvolume_paths(toolbox)
 
                 wait_for_dir_pin(direct_mount_pod, base_path, rank)
                 assert get_dir_pin(direct_mount_pod, data_path) == -1, (
@@ -448,28 +221,28 @@ class TestCephFSVACMDSPin(ManageTest):
 
         logger.test_step("Create PVCs sharing one VAC (rank 1)")
         pvcs = [vac_pvc_factory(vac_name=vac_one) for _ in range(3)]
-        paths = [helpers.get_subvolume_base_path(pvc, toolbox) for pvc in pvcs]
+        paths = [pvc.get_cephfs_subvolume_base_path(toolbox) for pvc in pvcs]
         for path in paths:
             wait_for_dir_pin(direct_mount_pod, path, 1)
 
         pvc_obj, base_path = pvcs[0], paths[0]
         for vac_name, expected in ((vac_one, 1), (vac_zero, 0), (vac_unpin, -1)):
             logger.test_step(f"Patch PVC {pvc_obj.name} to VAC {vac_name}")
-            helpers.patch_pvc_vac(pvc_obj, vac_name)
-            helpers.wait_for_vac_applied(pvc_obj, vac_name)
+            pvc_obj.set_volume_attributes_class(vac_name)
+            pvc_obj.wait_for_vac_applied(vac_name)
             wait_for_dir_pin(direct_mount_pod, base_path, expected)
 
         logger.test_step("Re-apply the same VAC and verify it is a no-op")
-        helpers.patch_pvc_vac(pvc_obj, vac_unpin)
+        pvc_obj.set_volume_attributes_class(vac_unpin)
         time.sleep(30)
-        status = helpers.get_pvc_status(pvc_obj)
+        status = pvc_obj.get().get("status", {})
         assert status.get("currentVolumeAttributesClassName") == vac_unpin
         assert not status.get("modifyVolumeStatus"), "Re-apply triggered a modify"
         assert get_dir_pin(direct_mount_pod, base_path) == -1
 
         logger.test_step("Change only one PVC of the shared VAC and verify the others")
-        helpers.patch_pvc_vac(pvcs[1], vac_zero)
-        helpers.wait_for_vac_applied(pvcs[1], vac_zero)
+        pvcs[1].set_volume_attributes_class(vac_zero)
+        pvcs[1].wait_for_vac_applied(vac_zero)
         wait_for_dir_pin(direct_mount_pod, paths[1], 0)
         assert get_dir_pin(direct_mount_pod, paths[2]) == 1, "Unrelated PVC changed"
         assert get_dir_pin(direct_mount_pod, paths[0]) == -1, "Unrelated PVC changed"
@@ -509,15 +282,15 @@ class TestCephFSVACMDSPin(ManageTest):
         vac_invalid = vac_factory(parameters, tag="invalid")
 
         pvc_obj = vac_pvc_factory(vac_name=vac_valid)
-        base_path = helpers.get_subvolume_base_path(pvc_obj, toolbox)
+        base_path = pvc_obj.get_cephfs_subvolume_base_path(toolbox)
         wait_for_dir_pin(direct_mount_pod, base_path, 1)
 
         logger.test_step(f"Point the PVC to the invalid VAC {parameters}")
         modify_start = time.time()
-        helpers.patch_pvc_vac(pvc_obj, vac_invalid)
+        pvc_obj.set_volume_attributes_class(vac_invalid)
 
         logger.test_step("Verify the PVC is Infeasible and the provisioner logs it")
-        helpers.wait_for_modify_status(pvc_obj, "Infeasible", vac_invalid)
+        pvc_obj.wait_for_modify_volume_status("Infeasible", vac_invalid)
         wait_for_provisioner_log(
             "InvalidArgument",
             identifiers=[
@@ -528,15 +301,15 @@ class TestCephFSVACMDSPin(ManageTest):
             start_time=modify_start,
         )
         time.sleep(30)
-        modify = helpers.get_pvc_status(pvc_obj).get("modifyVolumeStatus", {})
+        modify = pvc_obj.get().get("status", {}).get("modifyVolumeStatus", {})
         assert modify.get("status") == "Infeasible", "Infeasible PVC was retried"
         assert (
-            helpers.get_pvc_status(pvc_obj).get("currentVolumeAttributesClassName")
+            pvc_obj.get().get("status", {}).get("currentVolumeAttributesClassName")
             == vac_valid
         )
         assert get_dir_pin(direct_mount_pod, base_path) == 1, "Pin changed on error"
 
         logger.test_step("Point the PVC to a valid VAC and verify recovery")
-        helpers.patch_pvc_vac(pvc_obj, vac_recover)
-        helpers.wait_for_vac_applied(pvc_obj, vac_recover)
+        pvc_obj.set_volume_attributes_class(vac_recover)
+        pvc_obj.wait_for_vac_applied(vac_recover)
         wait_for_dir_pin(direct_mount_pod, base_path, 0)

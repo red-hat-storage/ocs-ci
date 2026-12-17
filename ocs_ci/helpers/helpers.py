@@ -8467,32 +8467,6 @@ def wait_for_ceph_conf(dm_pod, timeout=120):
     TimeoutSampler(timeout, 5, conf_exists).wait_for_func_value(True)
 
 
-def get_subvolume_paths(pvc_obj, toolbox):
-    """Returns (base_path, data_path) of the PVC's subvolume.
-
-    ceph.dir.pin is set on base_path (csi-vol-<uuid>); data_path
-    (csi-vol-<uuid>/<uuid>) is the directory the pod mounts.
-    """
-    attrs = pvc_obj.backed_pv_obj.get()["spec"]["csi"]["volumeAttributes"]
-    data_path = attrs.get("subvolumePath")
-    if not data_path:
-        fs_name = attrs.get("fsName") or get_cephfs_name()
-        group = get_cephfs_subvolumegroup()
-        cmd = (
-            f"ceph fs subvolume getpath {fs_name} "
-            f"{pvc_obj.get_cephfs_subvolume_name} {group}"
-        )
-        data_path = toolbox.exec_ceph_cmd(
-            ceph_cmd=cmd, format=None, out_yaml_format=False
-        ).strip()
-    return os.path.dirname(data_path), data_path
-
-
-def get_subvolume_base_path(pvc_obj, toolbox):
-    """Returns the subvolume base path, which is where ceph.dir.pin is set."""
-    return get_subvolume_paths(pvc_obj, toolbox)[0]
-
-
 def get_subvolume_names(toolbox):
     """Returns the names of all subvolumes in the CSI subvolume group."""
     cmd = (
@@ -8513,6 +8487,22 @@ def build_vac_manifest(name, parameters, driver=constants.CEPHFS_PROVISIONER):
     }
 
 
+def assert_vac(name, parameters, driver=constants.CEPHFS_PROVISIONER):
+    """
+    Assert that the VolumeAttributesClass exists with the expected content
+
+    Args:
+        name (str): Name of the VolumeAttributesClass
+        parameters (dict): Expected parameters
+        driver (str): Expected driverName
+    """
+    vac = OCP(kind=constants.VAC_KIND, api_version=constants.VAC_API_VERSION).get(
+        resource_name=name
+    )
+    assert vac["driverName"] == driver, f"VAC {name} has driver {vac['driverName']}"
+    assert vac["parameters"] == parameters, f"VAC {name} has {vac['parameters']}"
+
+
 def apply_manifest(manifest):
     """Applies a manifest with 'oc apply'."""
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as fh:
@@ -8522,55 +8512,3 @@ def apply_manifest(manifest):
         exec_cmd(f"oc apply -f {tmp_path}")
     finally:
         os.unlink(tmp_path)
-
-
-def patch_pvc_vac(pvc_obj, vac_name):
-    """Points the PVC at a VAC (the PVC spec edit)."""
-    logger.info(f"Patch PVC {pvc_obj.name} with VAC {vac_name}")
-    pvc_obj.ocp.patch(
-        resource_name=pvc_obj.name,
-        params=json.dumps({"spec": {"volumeAttributesClassName": vac_name}}),
-        format_type="merge",
-    )
-
-
-def get_pvc_status(pvc_obj):
-    """Returns the PVC status dictionary."""
-    return pvc_obj.get().get("status", {})
-
-
-def wait_for_vac_applied(pvc_obj, vac_name, timeout=300):
-    """Waits until the VAC is the current one and no modification is pending."""
-
-    def applied():
-        status = get_pvc_status(pvc_obj)
-        return status.get(
-            "currentVolumeAttributesClassName"
-        ) == vac_name and not status.get("modifyVolumeStatus")
-
-    TimeoutSampler(timeout, 5, applied).wait_for_func_value(True)
-
-
-def wait_for_modify_status(pvc_obj, status, target_vac, timeout=300):
-    """Waits for status.modifyVolumeStatus to show status for target_vac."""
-
-    def reached():
-        modify = get_pvc_status(pvc_obj).get("modifyVolumeStatus", {})
-        return (
-            modify.get("status") == status
-            and modify.get("targetVolumeAttributesClassName") == target_vac
-        )
-
-    TimeoutSampler(timeout, 5, reached).wait_for_func_value(True)
-
-
-def wait_for_pvc_event(pvc_obj, reason, timeout=300):
-    """Waits for an event with the given reason on the PVC."""
-
-    def has_event():
-        events = OCP(kind=constants.EVENT, namespace=pvc_obj.namespace).get(
-            field_selector=f"involvedObject.name={pvc_obj.name}"
-        )
-        return any(e.get("reason") == reason for e in events.get("items", []))
-
-    TimeoutSampler(timeout, 5, has_event).wait_for_func_value(True)
