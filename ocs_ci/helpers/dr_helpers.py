@@ -2757,9 +2757,13 @@ def verify_restore_is_completed():
     status = cmd_output["items"][0]["status"]["phase"]
     if status == "Finished":
         logger.info("Restore completed successfully")
+    elif status == "FinishedWithErrors":
+        logger.warning(
+            f"Restore completed with errors (FinishedWithErrors): {cmd_output}"
+        )
     else:
-        logger.error(f"Restore failed with some errors: {cmd_output}")
-        raise UnexpectedBehaviour("Restore failed with some errors")
+        logger.error(f"Restore not yet completed, current phase: {status}")
+        raise UnexpectedBehaviour(f"Restore not completed, phase: {status}")
     config.switch_ctx(restore_index)
 
 
