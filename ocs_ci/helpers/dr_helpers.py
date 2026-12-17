@@ -3378,7 +3378,7 @@ def configure_rdr_hub_recovery():
         )
 
         ocs_version = version.get_semantic_ocs_version_from_config()
-        if ocs_version < version.VERSION_5_0:
+        if ocs_version < version.VERSION_4_22:
             dr_conf = Deployment().get_rdr_conf()
             rdrclass_obj = get_multicluster_dr_deployment()(dr_conf)
         else:
