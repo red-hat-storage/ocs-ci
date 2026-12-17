@@ -2704,7 +2704,7 @@ def create_backup_schedule():
         mode="w+", prefix="bkp", delete=False
     )
     templating.dump_data_to_temp_yaml(backup_schedule, backup_schedule_yaml.name)
-    run_cmd(f"oc create -f {backup_schedule_yaml.name}")
+    exec_cmd(f"oc apply -f {backup_schedule_yaml.name}")
     config.switch_ctx(old_ctx)
 
 
