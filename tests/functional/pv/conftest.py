@@ -1,9 +1,7 @@
 import logging
-import re
 import uuid
 
 import pytest
-import yaml
 
 from ocs_ci.ocs import constants
 from ocs_ci.framework import config
@@ -14,42 +12,12 @@ from ocs_ci.ocs.cluster import (
     get_mds_counts,
 )
 from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
-from ocs_ci.ocs.ocp import get_ocp_url
 from ocs_ci.ocs.resources.pvc import PVC
-from ocs_ci.ocs.ui.base_ui import BaseUI
+from ocs_ci.ocs.ui.page_objects.vac_page import VolumeAttributesClassUI
 from ocs_ci.utility import templating, version
 from ocs_ci.utility.utils import TimeoutSampler, ceph_health_check, exec_cmd
 
 log = logging.getLogger(__name__)
-
-VAC_CREATE_PATH = "/k8s/cluster/storage.k8s.io~v1~VolumeAttributesClass/~new"
-SET_EDITOR_TEXT_JS = "window.monaco.editor.getModels()[0].setValue(arguments[0]);"
-
-
-class VolumeAttributesClassUI(BaseUI):
-    """
-    Page object to create a VolumeAttributesClass from the OCP console
-    YAML editor.
-    """
-
-    def create_vac(self, manifest):
-        """
-        Create a VolumeAttributesClass through the console "Create" YAML page.
-
-        Args:
-            manifest (dict): VolumeAttributesClass manifest to submit
-        """
-        name = manifest["metadata"]["name"]
-        log.info(f"Create VolumeAttributesClass {name} via the console YAML editor")
-        self.driver.get(f"{get_ocp_url().strip()}{VAC_CREATE_PATH}")
-        self.page_has_loaded()
-        self.wait_for_element_to_be_present(self.vac_loc["vac_yaml_editor"], timeout=60)
-        self.driver.execute_script(SET_EDITOR_TEXT_JS, yaml.safe_dump(manifest))
-        self.take_screenshot("vac_yaml_filled")
-        self.do_click(self.vac_loc["vac_create_button"])
-        # a successful create redirects to the details page of the new resource
-        self.wait_for_endswith_url(f".*{re.escape(name)}$")
-        self.take_screenshot("vac_created")
 
 
 @pytest.fixture
