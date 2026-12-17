@@ -370,7 +370,7 @@ class TestObjectLockDay2UI(MCGTest):
         before_retain_until = before_retention["Retention"]["RetainUntilDate"]
 
         logger.info("Changing default retention to COMPLIANCE 180d via UI")
-        object_lock_tab.navigate_to_properties_tab(bucket_name)
+        object_lock_tab = BucketsTab().navigate_to_properties_tab(bucket_name)
         object_lock_tab.update_default_retention(UI_COMPLIANCE, 180, UI_UNIT_DAYS)
 
         lock_config = s3_get_object_lock_configuration(mcg_obj, bucket_name)

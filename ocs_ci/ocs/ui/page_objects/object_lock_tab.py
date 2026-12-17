@@ -15,22 +15,6 @@ class ObjectLockTab(BucketsTab):
     retention / legal hold from the object browser kebab modals.
     """
 
-    def navigate_to_properties_tab(self, bucket_name):
-        """
-        Navigate into a bucket and open its Properties tab.
-
-        Args:
-            bucket_name (str): Name of the bucket to open.
-
-        Returns:
-            ObjectLockTab: self, to allow chaining.
-        """
-        self.navigate_to_bucket(bucket_name)
-        logger.info(f"Opening Properties tab for bucket '{bucket_name}'")
-        self.do_click(self.bucket_tab["properties_tab"], enable_screenshot=True)
-        self.page_has_loaded()
-        return self
-
     def enable_object_lock(self, bucket_name=None):
         """
         Enable Object Lock on a bucket from the Properties tab and confirm the dialog.
