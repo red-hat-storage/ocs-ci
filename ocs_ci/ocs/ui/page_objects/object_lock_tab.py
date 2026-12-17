@@ -1,5 +1,7 @@
 import logging
 
+from selenium.common.exceptions import NoSuchElementException
+
 from ocs_ci.ocs.ui.helpers_ui import format_locator
 from ocs_ci.ocs.ui.page_objects.buckets_tab import BucketsTab
 
@@ -114,26 +116,41 @@ class ObjectLockTab(BucketsTab):
         Report whether the per-object Set retention modal's "Set" button is enabled.
 
         The console blocks an invalid change (e.g. shortening a COMPLIANCE retention)
-        by keeping "Set" disabled rather than rejecting on submit, so checking this is
-        both the correct signal and avoids a ~30s clickable-timeout + AI-fallback when
-        the button never enables.
+        by disabling "Set" rather than rejecting on submit, so checking this is both
+        the correct signal and avoids a ~30s clickable-timeout + AI-fallback when the
+        button never enables. PatternFly may render the block either as the native
+        ``disabled`` attribute or as ``aria-disabled="true"`` on an otherwise focusable
+        button (kept focusable for its tooltip), so both are checked.
 
         Returns:
-            bool: True only if the "Set" button is present and enabled; False if it is
-            present but disabled, or not rendered at all.
+            bool: True if the "Set" button is present and enabled; False if it is
+            present but disabled.
+
+        Raises:
+            NoSuchElementException: if the "Set" button is not present -- that means the
+                Set retention modal is not open, which is a test failure rather than a
+                "disabled" result. Callers must open the modal first and should assert
+                :meth:`is_set_retention_modal_open` before relying on this.
         """
         if not self.check_element_presence(
             self.bucket_tab["default_retention_save_button"][::-1],
             timeout=15,
             use_fallback=False,
         ):
-            logger.info("Set retention button not present")
-            return False
+            raise NoSuchElementException(
+                "Set retention button not present; the Set retention modal is not open"
+            )
         disabled = self.get_element_attribute(
             self.bucket_tab["default_retention_save_button"], "disabled", safe=True
         )
-        logger.info(f"Set retention button disabled attribute: {disabled!r}")
-        return not disabled
+        aria_disabled = self.get_element_attribute(
+            self.bucket_tab["default_retention_save_button"], "aria-disabled", safe=True
+        )
+        logger.info(
+            f"Set retention button disabled={disabled!r} "
+            f"aria-disabled={aria_disabled!r}"
+        )
+        return not disabled and aria_disabled != "true"
 
     def set_default_retention(self, mode, period, unit="Days"):
         """

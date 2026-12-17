@@ -302,6 +302,9 @@ class TestObjectLockDay2UI(MCGTest):
             "Attempting to shorten COMPLIANCE retention via UI (should be blocked)"
         )
         object_lock_tab.open_object_retention("comp-object", bucket_name=bucket_name)
+        assert (
+            object_lock_tab.is_set_retention_modal_open()
+        ), "Set retention modal must be open before checking the Set button state"
         object_lock_tab.edit_object_retention(
             UI_COMPLIANCE, 7, UI_UNIT_DAYS, submit=False
         )
@@ -327,7 +330,11 @@ class TestObjectLockDay2UI(MCGTest):
         ), "COMPLIANCE retention must not be shortened via UI"
 
         logger.test_step("Phase 5: Apply and remove legal hold via UI")
-        lh_version = self._upload_and_get_version(mcg_obj, bucket_name, "lh-object")
+        # The bucket already has a default retention, so legal-hold *protection* cannot
+        # be isolated on this object (retention alone would protect it). This phase
+        # therefore verifies only that the UI toggles the legal-hold status ON/OFF;
+        # legal-hold-after-retention-expiry protection is covered by the CLI suite.
+        s3_put_object(mcg_obj, bucket_name, "lh-object", "object-data")
 
         logger.info("Applying legal hold via UI")
         object_lock_tab.open_object_legal_hold("lh-object", bucket_name=bucket_name)
@@ -338,15 +345,6 @@ class TestObjectLockDay2UI(MCGTest):
             f"Legal hold status after UI apply: {legal_hold['LegalHold']['Status']}"
         )
         assert legal_hold["LegalHold"]["Status"] == "ON"
-
-        logger.info("Verifying the object is protected while legal hold is on")
-        verify_object_lock_protection(
-            mcg_obj,
-            bucket_name,
-            "lh-object",
-            version_id=lh_version,
-            expect_protected=True,
-        )
 
         logger.info("Removing legal hold via UI")
         object_lock_tab.open_object_legal_hold("lh-object", bucket_name=bucket_name)
