@@ -116,7 +116,6 @@ from .helpers.hypershift_base import (
 )
 from .hub_spoke import create_agent_service_config, create_patch_provisioning
 from .mce import set_mirror_registry_configmap
-from ..helpers.helpers import change_default_storageclass
 from ..utility.version import get_ocp_ga_version
 
 logger = logging.getLogger(__name__)
@@ -2358,10 +2357,6 @@ class VSPHEREAgentAI(VSPHEREBASE):
                     {"clusterName": self.cluster_name, "infraID": self.cluster_name},
                     metadata_file,
                 )
-
-            # patch default sc. This is a prerequisite for assistant-service PVCs and pods to be scheduled properly
-            with config.RunWithProviderConfigContextIfAvailable():
-                change_default_storageclass(constants.CEPHBLOCKPOOL_SC)
 
             create_patch_provisioning()
             set_mirror_registry_configmap()

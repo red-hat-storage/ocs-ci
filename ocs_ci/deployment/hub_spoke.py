@@ -510,6 +510,25 @@ def create_agent_service_config():
     Create AgentServiceConfig resource in case it does not exist
 
     """
+    # Assisted Service and Agent etcd PVCs use the hub's default StorageClass.
+    if not helpers.get_default_storage_class():
+        storage_classes = helpers.get_all_storageclass_names()
+        for storage_class in (
+            constants.CEPHBLOCKPOOL_SC,
+            constants.THIN_CSI_STORAGECLASS,
+        ):
+            if storage_class in storage_classes:
+                logger.info(
+                    "Setting %s as the default Agent hub StorageClass", storage_class
+                )
+                helpers.change_default_storageclass(scname=storage_class)
+                break
+        else:
+            raise UnexpectedDeploymentConfiguration(
+                "The Agent hub has no default StorageClass. Configure a default "
+                "StorageClass that supports ReadWriteOnce PVCs before deploying."
+            )
+
     if not len(OCP(kind=constants.AGENT_SERVICE_CONFIG).get(dont_raise=True)["items"]):
         template_yaml = os.path.join(
             constants.TEMPLATE_DIR, "hosted-cluster", "agent_service_config.yaml"
@@ -2599,9 +2618,17 @@ class HypershiftHostedOCP(
 
         enable_wildcard_routes()
 
+        cluster_config = config.ENV_DATA.get("clusters", {}).get(self.name, {})
+        agent_platform = (
+            cluster_config.get(
+                "hosted_cluster_platform",
+                config.DEPLOYMENT.get("hosted_cluster_platform"),
+            )
+            == constants.HOSTED_CLUSTER_AGENT
+        )
         initial_default_sc = helpers.get_default_storage_class()
         logger.info(f"Initial default StorageClass: {initial_default_sc}")
-        if not initial_default_sc == constants.CEPHBLOCKPOOL_SC:
+        if not agent_platform and constants.CEPHBLOCKPOOL_SC not in initial_default_sc:
             logger.info(
                 f"Changing the default StorageClass to {constants.CEPHBLOCKPOOL_SC}"
             )
@@ -2641,7 +2668,7 @@ class HypershiftHostedOCP(
         self.ensure_hcp_binaries(download_hcp_binary=download_hcp_binary)
 
         # Enable central infrastructure management service for agent
-        if config.DEPLOYMENT.get("hosted_cluster_platform") == "agent":
+        if agent_platform:
             # create Provisioning resource if not present
 
             create_patch_provisioning()
