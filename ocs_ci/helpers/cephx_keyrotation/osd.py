@@ -6,7 +6,11 @@ import re
 import shlex
 
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import CommandFailed, UnexpectedBehaviour
+from ocs_ci.ocs.exceptions import (
+    CommandFailed,
+    TimeoutExpiredError,
+    UnexpectedBehaviour,
+)
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.pod import (
     get_operator_pods,
@@ -22,6 +26,9 @@ log = logging.getLogger(__name__)
 
 class CephXOSDHelper:
     """OSD deployment, lockbox, and OSD auth failure/recovery helpers."""
+
+    #: Container inside the rook-ceph-osd pod that holds the OSD data directory
+    OSD_CONTAINER_NAME = "osd"
 
     def wait_for_osd_rotation(self, expected_generation, timeout=900, sleep=15):
         """Wait until ``status.cephx.osd.keyGeneration`` reaches *expected_generation*."""
@@ -583,31 +590,114 @@ class CephXOSDHelper:
         )
         log.info(f"Deleted Ceph auth entity {entity}")
 
-    def get_osd_keyring_key_from_pod(self, osd_id):
+    def _get_osd_pod_with_running_container(self, osd_id):
         """
-        Read the OSD CephX key from the running OSD pod keyring file.
+        Return an OSD pod for *osd_id* whose ``osd`` container is running.
+
+        ``get_osd_pods_having_ids`` matches on the OSD id label alone, so it
+        also returns pods that are still running init containers, terminating,
+        or restarting. Exec into one of those fails with
+        ``container not found ("osd")``.
 
         Args:
             osd_id (int): OSD id.
 
         Returns:
-            str: Base64 CephX key for ``osd.<id>``.
+            Pod: OSD pod whose osd container is running, or None if there is
+                no such pod right now.
+
         """
         # get_osd_pod_id returns string labels; keep public callers on int osd_id.
-        osd_pods = get_osd_pods_having_ids([str(osd_id)])
-        if not osd_pods:
-            raise UnexpectedBehaviour(f"No running OSD pod found for osd.{osd_id}")
-        osd_pod = osd_pods[0]
-        keyring = osd_pod.exec_cmd_on_pod(
-            f"cat /var/lib/ceph/osd/ceph-{osd_id}/keyring",
-            out_yaml_format=False,
-            container_name="osd",
+        for osd_pod in get_osd_pods_having_ids([str(osd_id)]):
+            try:
+                pod_data = osd_pod.get()
+            except CommandFailed as ex:
+                log.debug(f"Could not read OSD pod {osd_pod.name}: {ex}")
+                continue
+            if pod_data.get("metadata", {}).get("deletionTimestamp"):
+                log.debug(f"Skipping terminating OSD pod {osd_pod.name}")
+                continue
+            container_statuses = (
+                pod_data.get("status", {}).get("containerStatuses") or []
+            )
+            for container_status in container_statuses:
+                if container_status.get("name") != self.OSD_CONTAINER_NAME:
+                    continue
+                if (container_status.get("state") or {}).get("running"):
+                    return osd_pod
+                log.debug(
+                    f"OSD pod {osd_pod.name} container "
+                    f"{self.OSD_CONTAINER_NAME} is not running yet: "
+                    f"{container_status.get('state')}"
+                )
+        return None
+
+    def get_osd_keyring_key_from_pod(self, osd_id, timeout=300, sleep=10):
+        """
+        Read the OSD CephX key from the running OSD pod keyring file.
+
+        Tests that intentionally break OSD rotation leave the OSD pod
+        restarting, so both pod selection and the exec itself are retried
+        until an OSD pod serves the keyring or *timeout* elapses.
+
+        Args:
+            osd_id (int): OSD id.
+            timeout (int): Seconds to wait for a readable OSD keyring.
+            sleep (int): Seconds between attempts.
+
+        Returns:
+            str: Base64 CephX key for ``osd.<id>``.
+
+        Raises:
+            UnexpectedBehaviour: If no OSD pod serves the keyring in time.
+
+        """
+        try:
+            for key in TimeoutSampler(
+                timeout, sleep, self._read_osd_keyring_key_once, osd_id
+            ):
+                if key:
+                    return key
+        except TimeoutExpiredError:
+            pass
+        raise UnexpectedBehaviour(
+            f"Could not read the osd.{osd_id} keyring from a running OSD pod "
+            f"within {timeout}s"
         )
+
+    def _read_osd_keyring_key_once(self, osd_id):
+        """
+        Single attempt at reading the CephX key from the osd.<id> keyring.
+
+        Args:
+            osd_id (int): OSD id.
+
+        Returns:
+            str: Base64 CephX key, or None when the OSD pod is not currently
+                able to serve it.
+
+        """
+        osd_pod = self._get_osd_pod_with_running_container(osd_id)
+        if not osd_pod:
+            log.debug(f"No OSD pod with a running container found for osd.{osd_id}")
+            return None
+        try:
+            keyring = osd_pod.exec_cmd_on_pod(
+                f"cat /var/lib/ceph/osd/ceph-{osd_id}/keyring",
+                out_yaml_format=False,
+                container_name=self.OSD_CONTAINER_NAME,
+            )
+        except CommandFailed as ex:
+            # The container can still go away between the state check above
+            # and the exec, so treat this as retryable.
+            log.debug(f"Reading the osd.{osd_id} keyring failed, will retry: {ex}")
+            return None
         match = re.search(r"key\s*=\s*(\S+)", keyring or "")
         if not match:
-            raise UnexpectedBehaviour(
-                f"Could not parse key from osd.{osd_id} pod keyring: {keyring!r}"
+            log.debug(
+                f"Could not parse key from osd.{osd_id} pod keyring yet: {keyring!r}"
             )
+            return None
         return match.group(1)
 
     def restore_osd_auth_entity_from_pod_keyring(self, entity, toolbox_pod=None):
