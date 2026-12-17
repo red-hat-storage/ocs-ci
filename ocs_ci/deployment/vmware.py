@@ -545,8 +545,8 @@ class VSPHEREUPI(VSPHEREBASE):
             if not self.sno:
                 self.generate_manifests()
 
-            # create chrony resource
-            self.configure_chrony()
+                # create chrony resource
+                self.configure_chrony()
 
             # create ignitions
             self.create_ignitions()
@@ -982,10 +982,11 @@ class VSPHEREUPI(VSPHEREBASE):
 
         def generate_manifests(self):
             """
-            Generates manifest files
+            Generates manifest files. Unlike IPI, the machine/machineset
+            manifests are removed since UPI does not use the machine-API
+            operator to provision nodes.
             """
-            logger.info("creating manifest files for the cluster")
-            run_cmd(f"{self.installer} create manifests --dir {self.cluster_path}")
+            super(VSPHEREUPI.OCPDeployment, self).generate_manifests()
 
             # remove machines and machinesets
             # Some of the manifests produced are for creating machinesets
@@ -1616,17 +1617,8 @@ class VSPHEREIPI(VSPHEREBASE):
             if not self.sno:
                 self.generate_manifests()
 
-            # create chrony resource
-            self.configure_chrony()
-
-        def generate_manifests(self):
-            """
-            Generates manifest files for the cluster. Unlike UPI, the
-            machine/machineset manifests are kept since IPI relies on the
-            machine-API operator to provision nodes.
-            """
-            logger.info("creating manifest files for the cluster")
-            exec_cmd(f"{self.installer} create manifests --dir {self.cluster_path}")
+                # create chrony resource
+                self.configure_chrony()
 
         def create_config(self):
             """
