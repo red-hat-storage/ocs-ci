@@ -832,6 +832,24 @@ class BucketsTab(ObjectStorage, ConfirmDialog):
         self.do_click(self.bucket_tab["bucket_policy_tab"])
         return BucketsTabPermissions()
 
+    def navigate_to_properties_tab(self, bucket_name):
+        """
+        Navigate into a bucket and open its Properties tab (the Object Lock surface).
+
+        Args:
+            bucket_name (str): Name of the bucket to open.
+
+        Returns:
+            ObjectLockTab: Instance of the Object Lock page object.
+        """
+        from ocs_ci.ocs.ui.page_objects.object_lock_tab import ObjectLockTab
+
+        self.navigate_to_bucket(bucket_name)
+        logger.info(f"Opening Properties tab for bucket '{bucket_name}'")
+        self.do_click(self.bucket_tab["properties_tab"], enable_screenshot=True)
+        self.page_has_loaded()
+        return ObjectLockTab()
+
     def preview_object_content(self, object_key, timeout=15):
         """
         Open the Preview of an object in the object browser and return its
