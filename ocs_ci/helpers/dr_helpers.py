@@ -3372,13 +3372,9 @@ def configure_rdr_hub_recovery():
         config.switch_ctx(_)
         verify_backup_is_taken()
         # To avoid circular import
-        from ocs_ci.deployment.deployment import (
-            Deployment,
-            get_multicluster_dr_deployment,
-        )
+        from ocs_ci.deployment.deployment import get_multicluster_dr_deployment
 
-        dr_conf = Deployment().get_rdr_conf()
-        rdrclass_obj = get_multicluster_dr_deployment()(dr_conf)
+        rdrclass_obj = get_multicluster_dr_deployment()()
         rdrclass_obj.validate_dpa()
         assert rdrclass_obj.validate_policy_compliance_status(
             resource_name="backup-restore-enabled",
