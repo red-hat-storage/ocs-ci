@@ -13,6 +13,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     fa_functional,
     ignore_leftovers,
     yellow_squad,
+    pre_fdf_upgrade,
 )
 from ocs_ci.framework.testlib import (
     ManageTest,
@@ -658,7 +659,8 @@ class TestVirtualMachineLifecycle(ManageTest):
 
     @pytest.mark.polarion_id("OCS-8066")
     @fa_functional
-    def test_create_virtualmachine_from_instancetype(self, virtctl_binary):
+    @pre_fdf_upgrade
+    def test_create_virtualmachine_from_instancetype(self):
         """
         Test to create a VirtualMachine via the new UI wizard.
 
