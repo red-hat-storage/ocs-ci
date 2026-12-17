@@ -1385,19 +1385,29 @@ class HostedClients(HyperShiftBase):
             list: the list of HostedODF objects for all hosted OCP clusters deployed by the method successfully
         """
 
-        # stage 1 deploy multiple hosted OCP clusters
-        # Check which desired clusters already exist and only deploy the ones that don't.
+        # Agent clusters are provisioned by their downstream deployment jobs.
+        clusters = config.ENV_DATA.get("clusters", {})
         if not cluster_names:
             cluster_names = [
                 name
-                for name, data in config.ENV_DATA.get("clusters", {}).items()
-                if data.get("cluster_type") == "hci_client"
+                for name, data in clusters.items()
+                if data.get("cluster_type") in constants.HOSTED_CLIENT_CLUSTER_TYPES
             ]
 
         existing_clusters = get_hosted_cluster_names()
         clusters_to_deploy = [
             name for name in cluster_names if name not in existing_clusters
         ]
+        missing_agents = [
+            name
+            for name in clusters_to_deploy
+            if clusters.get(name, {}).get("cluster_type") == constants.HCP_AGENT
+        ]
+        if missing_agents:
+            raise UnexpectedDeploymentConfiguration(
+                f"Agent HostedClusters missing from the hub: {', '.join(missing_agents)}. "
+                "Complete their downstream OCP deployments before onboarding."
+            )
         if clusters_to_deploy:
             deploy_hosted_ocp_clusters(clusters_to_deploy)
         else:
@@ -1745,7 +1755,7 @@ class HostedClients(HyperShiftBase):
             name
             for name in cluster_names
             if config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-            == "hci_client"
+            in constants.HOSTED_CLIENT_CLUSTER_TYPES
         ]
 
         if not cluster_names:
@@ -1798,12 +1808,8 @@ class HostedClients(HyperShiftBase):
         cluster_names = [
             name
             for name in cluster_names
-            if (
-                config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-                is None
-                or config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-                == "hci_client"
-            )
+            if config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
+            in (None, *constants.HOSTED_CLIENT_CLUSTER_TYPES)
         ]
 
         for name in cluster_names:
@@ -1841,12 +1847,8 @@ class HostedClients(HyperShiftBase):
         cluster_names = [
             name
             for name in cluster_names
-            if (
-                config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-                is None
-                or config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-                == "hci_client"
-            )
+            if config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
+            in (None, *constants.HOSTED_CLIENT_CLUSTER_TYPES)
         ]
 
         password_paths = []

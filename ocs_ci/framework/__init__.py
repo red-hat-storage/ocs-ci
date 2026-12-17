@@ -464,6 +464,7 @@ class MultiClusterConfig:
         return (
             constants.HCI_CLIENT in cluster_types
             or constants.EXT_CLIENT in cluster_types
+            or constants.HCP_AGENT in cluster_types
         )
 
     def hci_provider_exist(self):
