@@ -588,6 +588,29 @@ class VirtualMachineDetailsPage(VirtualMachineBase):
         logger.info("Clicked Actions menu")
         return self
 
+    def stop_vm_and_wait(self):
+        """
+        Navigate to the Overview tab, stop the VM via Actions > Control > Stop,
+        and wait for the Stopped status.
+
+        Combines the four-step sequence used whenever a test needs to power
+        off a running VM:
+
+        1. Click the Overview tab.
+        2. Open the Actions menu.
+        3. Click Control > Stop.
+        4. Wait for Stopped status.
+
+        Returns:
+            VirtualMachineDetailsPage: self, to allow chaining
+        """
+        self.click_vm_detail_overview_tab()
+        self.click_actions_menu()
+        self.click_actions_control_then_stop()
+        self.wait_for_vm_stopped()
+        logger.info("VM status reached: Stopped")
+        return self
+
     def click_actions_control_then_stop(self):
         """
         From the Actions menu click Control (submenu) then Stop.
