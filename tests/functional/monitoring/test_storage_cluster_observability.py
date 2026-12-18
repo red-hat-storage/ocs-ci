@@ -24,9 +24,7 @@ logger = logging.getLogger(__name__)
 @skipif_managed_service
 @skipif_external_mode
 def test_storage_cluster_observability(prometheus_session):
-    """Validate StorageCluster health, CR status phase metrics, and Prometheus alert rules.
-
-    """
+    """Validate StorageCluster health, CR status phase metrics, and Prometheus alert rules."""
 
     cluster_namespace = config.ENV_DATA.get("cluster_namespace")
     assert cluster_namespace, "cluster_namespace not configured in ENV_DATA"
