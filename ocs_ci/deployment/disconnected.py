@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import uuid
 
 import yaml
 
@@ -458,9 +459,13 @@ def mirror_index_image_via_oc_mirror(
         catalog_entry["packages"] = _packages
 
     imageset_config_data["mirror"]["operators"].append(catalog_entry)
+    # add a random suffix (in addition to run_id) so that repeated calls
+    # within the same run (e.g. mirroring multiple index images) don't
+    # overwrite each other's imageset-config file, keeping them around for
+    # debugging purposes
     imageset_config_file = os.path.join(
         config.ENV_DATA["cluster_path"],
-        f"imageset-config-{config.RUN['run_id']}.yaml",
+        f"imageset-config-{config.RUN['run_id']}-{uuid.uuid4().hex[:8]}.yaml",
     )
     templating.dump_data_to_temp_yaml(imageset_config_data, imageset_config_file)
 

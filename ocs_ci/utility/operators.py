@@ -4,7 +4,7 @@ Operators utility functions
 
 # Properly order all imports
 
-from ocs_ci.deployment.disconnected import prune_and_mirror_index_image
+from ocs_ci.deployment.disconnected import mirror_index_image_via_oc_mirror
 from ocs_ci.ocs import constants
 from ocs_ci.utility import templating
 from ocs_ci.framework import config
@@ -199,18 +199,16 @@ class Operator:
             wait_for_machineconfigpool_status("all", force_delete_pods=False)
 
     def create_disconnected_catalog(self):
-        # in case of disconnected environment, we have to mirror all the
-        # optional_operators images
+        # in case of disconnected environment, we have to mirror the
+        # unreleased catalog image; this is a file-based catalog (FBC), so
+        # it has to be mirrored via `oc-mirror` (`opm index prune` only
+        # supports sqlite-based catalogs)
         idms = self.get_idms_data()
-        mirrored_index_image = (
-            f"{config.DEPLOYMENT['mirror_registry']}/"
-            f"{self.unreleased_catalog_full_image.split('/', 1)[-1]}"
-        )
-        prune_and_mirror_index_image(
+        mirrored_index_image = mirror_index_image_via_oc_mirror(
             self.unreleased_catalog_full_image,
-            mirrored_index_image,
-            self.disconnected_required_packages,
+            packages=self.disconnected_required_packages,
             idms=idms,
+            idms_name_prefix=self.name,
         )
         self._create_catalog(mirrored_index_image, self.unreleased_catalog_name)
         # Import here to avoid circular import
