@@ -15,7 +15,6 @@ from ocs_ci.ocs import constants, monitoring, metrics
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.storage_cluster import verify_storage_cluster
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -178,8 +177,7 @@ def test_storage_cluster_observability(prometheus_session):
         rule_expr = matching_rule.get("query", "")
         primary_expr = re.split(r"\s+unless\s+", rule_expr, maxsplit=1)[0]
         metric_pattern = (
-            rf"(?<![a-zA-Z0-9_:]){re.escape(cr_config.metric)}"
-            rf"(?![a-zA-Z0-9_:])"
+            rf"(?<![a-zA-Z0-9_:]){re.escape(cr_config.metric)}" rf"(?![a-zA-Z0-9_:])"
         )
         assert re.search(
             metric_pattern, primary_expr
