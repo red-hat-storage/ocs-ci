@@ -609,6 +609,29 @@ class ODFCliRunner:
         """
         return self.run_command(" object disable remote-obc")
 
+    def list_stale_cephfs_subvolumes(self):
+        """
+        List stale CephFS subvolumes.
+
+        Returns:
+            subprocess.CompletedProcess: Result of 'odf subvolume ls --stale'
+        """
+        return self.run_command("subvolume ls --stale")
+
+    def delete_cephfs_subvolume(self, filesystem, subvol, group):
+        """
+        Delete a CephFS subvolume.
+
+        Args:
+            filesystem (str): CephFS filesystem name
+            subvol (str): Subvolume name
+            group (str): Subvolume group name
+
+        Returns:
+            subprocess.CompletedProcess: Result of 'odf subvolume delete'
+        """
+        return self.run_command(f"subvolume delete {filesystem} {subvol} {group}")
+
 
 class ODFCLICephfsSnapRunner(ODFCliRunner):
     """
