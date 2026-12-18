@@ -1831,6 +1831,25 @@ def get_pods_having_label(
     return pods
 
 
+def get_pod_objs_having_label(label, namespace=None, statuses=None):
+    """
+    Fetches pod objects with given label in given namespace
+
+    Args:
+        label (str): label which pods might have
+        namespace (str): Namespace in which to be looked up
+            (default: config.ENV_DATA["cluster_namespace"])
+        statuses (list): List of pod statuses. Fetch only pods in any of the
+            statuses mentioned in the list
+
+    Returns:
+        list: of Pod objects
+
+    """
+    pods = get_pods_having_label(label, namespace=namespace, statuses=statuses)
+    return [Pod(**pod) for pod in pods]
+
+
 def get_deployments_having_label(label, namespace):
     """
     Fetches deployment resources with given label in given namespace
@@ -2106,6 +2125,7 @@ def get_pod_logs(
     context=0,
     return_empty_string=True,
     first_match_only=True,
+    suppress_stdout_log=False,
 ):
     """
     Get logs from a given pod
@@ -2129,6 +2149,9 @@ def get_pod_logs(
             Applicable only if grep is provided. Default value is True.
         first_match_only (bool): True, if the function should return the first match only. False otherwise.
             Applicable only if grep is provided. Default value is True.
+        suppress_stdout_log (bool): True, if the logs must not be written to the
+            ocs-ci log, since they may contain secrets. The logs are still
+            returned. Default value is False.
 
     Returns:
         str: Output from 'oc get logs <pod_name> command
@@ -2158,7 +2181,12 @@ def get_pod_logs(
             cmd += " -m 1"
         if return_empty_string:
             cmd += " || echo ''"
-    return pod.exec_oc_cmd(cmd, out_yaml_format=False, shell=bool(grep))
+    return pod.exec_oc_cmd(
+        cmd,
+        out_yaml_format=False,
+        shell=bool(grep),
+        suppress_stdout_log=suppress_stdout_log,
+    )
 
 
 def get_pod_node(pod_obj):
@@ -4361,6 +4389,66 @@ def get_containers_names_by_pod(pod) -> set:
     logger.debug(f"Containers: {container_names}")
 
     return set(container_names)
+
+
+def get_container_arg_value(pod_obj, container_name, arg_name):
+    """
+    Get the value of a command line argument of a container in a pod.
+
+    Supports both the "--arg=value" and the "--arg", "value" forms.
+
+    Args:
+        pod_obj (Pod): Pod object
+        container_name (str): Name of the container in the pod
+        arg_name (str): Name of the argument, including the leading dashes
+            (e.g. "--v")
+
+    Returns:
+        str: Value of the argument, or None if the argument is not set
+            or has no value
+
+    Raises:
+        ResourceNotFoundError: If the container is not found in the pod
+
+    """
+    containers = pod_obj.data["spec"]["containers"]
+    for container in containers:
+        if container["name"] != container_name:
+            continue
+        args = container.get("args") or []
+        for index, arg in enumerate(args):
+            if arg.startswith(f"{arg_name}="):
+                return arg.split("=", 1)[1]
+            if arg == arg_name:
+                return args[index + 1] if index + 1 < len(args) else None
+        return None
+    raise ResourceNotFoundError(
+        f"Container {container_name} not found in pod {pod_obj.name}"
+    )
+
+
+def get_container_restart_count(pod_obj, container_name):
+    """
+    Get the restart count of a container in a pod.
+
+    Args:
+        pod_obj (Pod): Pod object
+        container_name (str): Name of the container in the pod
+
+    Returns:
+        int: Number of times the container was restarted
+
+    Raises:
+        ResourceNotFoundError: If the container is not found in the pod
+
+    """
+    container_statuses = pod_obj.get()["status"].get("containerStatuses") or []
+    for container_status in container_statuses:
+        if container_status["name"] == container_name:
+            return container_status["restartCount"]
+    raise ResourceNotFoundError(
+        f"Container {container_name} not found in pod {pod_obj.name}"
+    )
 
 
 def get_ceph_daemon_id(pod_obj):
