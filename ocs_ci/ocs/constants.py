@@ -250,6 +250,11 @@ EVENT = "Event"
 MACHINESETS = "machinesets"
 STORAGECLUSTER = "storagecluster"
 CLUSTER_OPERATOR = "ClusterOperator"
+CLUSTER_VERSION = "ClusterVersion"
+CLUSTER_IMAGE_POLICY = "ClusterImagePolicy"
+# Name of the ClusterImagePolicy shipped by the CVO since OCP 4.21, which requires
+# a Red Hat sigstore signature for the release payload images
+DEFAULT_CLUSTER_IMAGE_POLICY = "openshift"
 CRONJOB = "CronJob"
 MONITORING = "monitoring"
 CLUSTER_SERVICE_VERSION = "csv"

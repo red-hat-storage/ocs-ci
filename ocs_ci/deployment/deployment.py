@@ -118,7 +118,7 @@ from ocs_ci.ocs.node import (
     get_node_objs,
     get_nodes,
 )
-from ocs_ci.ocs.ocp import OCP
+from ocs_ci.ocs.ocp import OCP, disable_default_cluster_image_policy
 from ocs_ci.ocs.resources import machineconfig
 from ocs_ci.ocs.resources import packagemanifest
 from ocs_ci.ocs.resources.catalog_source import (
@@ -1204,6 +1204,17 @@ class Deployment(object):
             if config.DEPLOYMENT.get("use_custom_api_ssl_cert"):
                 configure_custom_api_cert()
         verify_all_nodes_created()
+        # Provider clusters are installed by the Assisted Installer, which runs
+        # openshift-install on the assisted-service side, so the
+        # OPENSHIFT_INSTALL_EXPERIMENTAL_DISABLE_IMAGE_POLICY environment variable
+        # exported in do_deploy_ocp() never reaches it. Apply the equivalent
+        # ClusterVersion override here so that unsigned nightly payloads can be
+        # pulled by the nodes.
+        if (
+            config.ENV_DATA.get("cluster_type", "").lower() == constants.HCI_PROVIDER
+            and version.get_semantic_ocp_version_from_config() >= version.VERSION_4_21
+        ):
+            disable_default_cluster_image_policy()
         set_selinux_permissions()
         set_registry_to_managed_state()
         if config.ENV_DATA["deployment_type"] not in (
