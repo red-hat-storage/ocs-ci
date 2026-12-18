@@ -54,7 +54,7 @@ def mirror_fdf_catalog_via_oc_mirror(
 
     Args:
         catalog_image (str): FDF catalog image URL
-            Example: cp.stg.icr.io/cp/df/isf-data-foundation-catalog:v4.20
+            Example: preprod.icr.io/cp/df/isf-data-foundation-catalog:v4.20
         mirror_registry (str): Target mirror registry. If None, uses config.DEPLOYMENT['mirror_registry'].
         configure_registries (bool): Whether to configure /etc/containers/registries.conf for internal images
 
@@ -94,7 +94,7 @@ def tag_fdf_catalog_adjacent_versions(
 
     Args:
         catalog_image (str): Source FDF catalog image URL
-        (e.g., cp.stg.icr.io/cp/df/isf-data-foundation-catalog:v4.20.3-2)
+        (e.g., preprod.icr.io/cp/df/isf-data-foundation-catalog:v4.20.3-2)
         mirror_registry (str): Target mirror registry. If None, uses config.DEPLOYMENT['mirror_registry'].
 
     """

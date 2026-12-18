@@ -8,7 +8,7 @@
 #
 # spec.image is overwritten at deploy-time from:
 #   config.DEPLOYMENT["fdf_standalone_catalog_image"]
-# Example value: cp.stg.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40
+# Example value: preprod.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40
 apiVersion: operators.coreos.com/v1alpha1
 kind: CatalogSource
 metadata:

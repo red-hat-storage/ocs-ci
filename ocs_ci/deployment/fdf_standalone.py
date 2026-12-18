@@ -18,7 +18,7 @@ Usage (conf yaml)::
 
     DEPLOYMENT:
       fdf_standalone_deployment: true
-      fdf_standalone_catalog_image: "cp.stg.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40"
+      fdf_standalone_catalog_image: "preprod.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40"
 
 ``fdf_standalone_catalog_image`` falls back to ``ocs_registry_image`` when not
 set, so the existing ``--ocs-registry-image`` CLI argument and
@@ -26,7 +26,7 @@ set, so the existing ``--ocs-registry-image`` CLI argument and
 
     DEPLOYMENT:
       fdf_standalone_deployment: true
-      ocs_registry_image: "cp.stg.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40"
+      ocs_registry_image: "preprod.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40"
 
 The catalog image must be the full image reference
 (registry + path + tag) as shown in the RHSTOR-8840 example::
@@ -37,7 +37,7 @@ The catalog image must be the full image reference
       name: ibm-operators
       namespace: openshift-marketplace
     spec:
-      image: cp.stg.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40
+      image: preprod.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40
       ...
 """
 
@@ -67,13 +67,13 @@ _CATALOG_IMAGE_MISSING_MSG = (
     "Set 'fdf_standalone_catalog_image' or use the existing "
     "'ocs_registry_image' config key (--ocs-registry-image CLI / "
     "OCS_REGISTRY_IMAGE Jenkins parameter).\n"
-    "Example: 'cp.stg.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40'"
+    "Example: 'preprod.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40'"
 )
 _CATALOG_IMAGE_INVALID_MSG = (
     "Invalid catalog image reference '{image}'. "
     "Expected a tagged (registry/path:tag) or digested (registry/path@sha256:<hex>) "
     "image reference.\n"
-    "Example: 'cp.stg.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40'"
+    "Example: 'preprod.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40'"
 )
 
 
@@ -92,7 +92,7 @@ def _apply_fdf_mirror_sets(catalog_image):
     Without this step, the operator pods created from the CSV will fail
     with ``ImagePullBackOff`` because the digest referenced by the CSV
     does not yet exist on ``registry.redhat.io`` (it is a pre-release
-    build served from ``cp.stg.icr.io``).
+    build served from ``preprod.icr.io``).
 
     The FDF-within-Fusion path uses a separate static IDMS file
     (``image-digest-mirror-set.yaml``).  For the standalone path we
@@ -102,7 +102,7 @@ def _apply_fdf_mirror_sets(catalog_image):
 
     Args:
         catalog_image (str): Full catalog image reference, e.g.
-            ``cp.stg.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40``
+            ``preprod.icr.io/cp/df/isf-data-foundation-catalog:4.23.0-40``
     """
     logger.info(
         "Extracting and applying IDMS rules from FDF catalog image '%s'",

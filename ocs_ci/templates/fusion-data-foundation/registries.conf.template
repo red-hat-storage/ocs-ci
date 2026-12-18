@@ -8,7 +8,7 @@ location = "preprod.icr.io"
 mirror-by-digest-only = true
 pull-from-mirror = "digest-only"
 [[registry.mirror]]
-location = "cp.stg.icr.io/cp"
+location = "preprod.icr.io/cp"
 mirror-by-digest-only = true
 pull-from-mirror = "digest-only"
 
@@ -20,7 +20,7 @@ location = "preprod.icr.io"
 mirror-by-digest-only = true
 pull-from-mirror = "digest-only"
 [[registry.mirror]]
-location = "cp.stg.icr.io/cp"
+location = "preprod.icr.io/cp"
 mirror-by-digest-only = true
 pull-from-mirror = "digest-only"
 
