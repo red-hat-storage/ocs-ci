@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 def test_storage_cluster_observability(prometheus_session):
     """Validate StorageCluster health, CR status phase metrics, and Prometheus alert rules.
 
-    Requires PR1 (RHSTOR-9642 infrastructure PR) to be merged for fixture and helper definitions.
     """
 
     cluster_namespace = config.ENV_DATA.get("cluster_namespace")
