@@ -634,6 +634,7 @@ CEPH_UPSTREAM_REPO = "https://github.com/ceph/ceph.git"
 UPI_INSTALL_SCRIPT = "upi_on_aws-install.sh"
 
 DEFAULT_CLUSTERNAME = DEFAULT_STORAGE_CLUSTER = "ocs-storagecluster"
+WIPE_DEVICES_FLAG = "wipeDevicesFromOtherClusters"
 DEFAULT_CLUSTERNAME_EXTERNAL_MODE = "ocs-external-storagecluster"
 DEFAULT_BLOCKPOOL = f"{DEFAULT_CLUSTERNAME}-cephblockpool"
 METADATA_POOL = f"{DEFAULT_CLUSTERNAME}-cephfilesystem-metadata"
@@ -852,6 +853,12 @@ TOOL_APP_LABEL = "app=rook-ceph-tools"
 MGR_APP_LABEL = "app=rook-ceph-mgr"
 OSD_APP_LABEL = "app=rook-ceph-osd"
 OSD_PREPARE_APP_LABEL = "app=rook-ceph-osd-prepare"
+OSD_PREPARE_INTERRUPTER_POD_YAML = os.path.join(
+    TEMPLATE_CEPH_DIR, "osd_prepare_interrupter_pod.yaml"
+)
+OSD_PREPARE_INTERRUPTER_SCRIPT = os.path.join(
+    TEMPLATE_CEPH_DIR, "osd_prepare_interrupter.sh"
+)
 RGW_APP_LABEL = "app=rook-ceph-rgw"
 NVMEOF_APP_LABEL = "app=rook-ceph-nvmeof"
 # Number of gateway instances the operator deploys when NVMe-oF is enabled on
