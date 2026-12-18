@@ -841,7 +841,11 @@ class BusyBox_AppSet(DRWorkload):
         self.workload_appset_dir = os.path.join(
             self.target_clone_dir, kwargs.get("workload_dir")
         )
-        if not config.ENV_DATA.get("deploy_via_cli"):
+        self._ui_deployed = kwargs.get("ui_deployed", False)
+        if kwargs.get("appset_placement_name"):
+            self.appset_placement_name = kwargs["appset_placement_name"]
+            self.appset_yaml_file = os.path.join(constants.APPSET_WORKLOAD_TEMPLATE)
+        elif not config.ENV_DATA.get("deploy_via_cli"):
             self.appset_yaml_file = os.path.join(
                 self.workload_appset_dir,
             )
@@ -875,19 +879,7 @@ class BusyBox_AppSet(DRWorkload):
             self.workload_namespace = (
                 create_unique_resource_name("workload", "appset")[:25] + "-" + pvc_type
             )
-        # load drpc.yaml
-        drpc_yaml_data = templating.load_yaml(self.drpc_yaml_file)
-        drpc_yaml_data["metadata"]["name"] = f"{self.appset_placement_name}-drpc"
-        drpc_yaml_data["spec"]["preferredCluster"] = self.preferred_primary_cluster
-        drpc_yaml_data["spec"]["drPolicyRef"]["name"] = self.dr_policy_name
-        drpc_yaml_data["spec"]["placementRef"]["name"] = self.appset_placement_name
-        del drpc_yaml_data["spec"]["pvcSelector"]["matchExpressions"]
-        del drpc_yaml_data["spec"]["kubeObjectProtection"]
-        drpc_yaml_data["spec"]["pvcSelector"]["matchLabels"] = self.appset_pvc_selector
-        self.drcp_data_yaml = tempfile.NamedTemporaryFile(
-            mode="w+", prefix="drpc", delete=False
-        )
-        templating.dump_data_to_temp_yaml(drpc_yaml_data, self.drcp_data_yaml.name)
+        self._prepare_drpc_yaml()
 
         app_set_yaml_data_list = list(
             templating.load_yaml(self.appset_yaml_file, multi_document=True)
@@ -959,6 +951,65 @@ class BusyBox_AppSet(DRWorkload):
         config.switch_acm_ctx()
         run_cmd(f"oc create -f {self.appset_yaml_file}")
         self.check_pod_pvc_status(skip_replication_resources=True)
+        self.protect_workload(skip_pod_pvc_check=True)
+
+    def _prepare_drpc_yaml(self):
+        """
+        Build DRPC YAML for this AppSet Placement and PVC selector.
+        """
+        drpc_yaml_data = templating.load_yaml(self.drpc_yaml_file)
+        drpc_yaml_data["metadata"]["name"] = f"{self.appset_placement_name}-drpc"
+        drpc_yaml_data["spec"]["preferredCluster"] = self.preferred_primary_cluster
+        drpc_yaml_data["spec"]["drPolicyRef"]["name"] = self.dr_policy_name
+        drpc_yaml_data["spec"]["placementRef"]["name"] = self.appset_placement_name
+        del drpc_yaml_data["spec"]["pvcSelector"]["matchExpressions"]
+        del drpc_yaml_data["spec"]["kubeObjectProtection"]
+        drpc_yaml_data["spec"]["pvcSelector"]["matchLabels"] = self.appset_pvc_selector
+        self.drcp_data_yaml = tempfile.NamedTemporaryFile(
+            mode="w+", prefix="drpc", delete=False
+        )
+        templating.dump_data_to_temp_yaml(drpc_yaml_data, self.drcp_data_yaml.name)
+
+    def protect_workload(self, skip_pod_pvc_check=False, placement_timeout=300):
+        """
+        Annotate Placement, apply DRPC, and verify DR protection.
+
+        Used after CLI AppSet create and after UI Pull-model create (when
+        ApplicationSet + Placement already exist).
+
+        Args:
+            skip_pod_pvc_check (bool): When True, skip the pre-DRPC pod/PVC wait
+                (already done by deploy_workload). UI path should leave False so
+                pods/PVCs are checked before DRPC.
+            placement_timeout (int): Seconds to wait for Placement to exist
+        """
+        assert (
+            self.appset_placement_name
+        ), "appset_placement_name must be set before protect_workload"
+        assert (
+            self.workload_namespace
+        ), "workload_namespace must be set before protect_workload"
+
+        if not getattr(self, "drcp_data_yaml", None):
+            self._prepare_drpc_yaml()
+
+        config.switch_acm_ctx()
+        placement_obj = ocp.OCP(
+            kind=constants.PLACEMENT_KIND,
+            resource_name=self.appset_placement_name,
+            namespace=constants.GITOPS_CLUSTER_NAMESPACE,
+        )
+        retry_interval = 5
+        retry_count = max(1, placement_timeout // retry_interval)
+        log.info(
+            f"Waiting up to {placement_timeout}s for Placement "
+            f"{self.appset_placement_name} in {constants.GITOPS_CLUSTER_NAMESPACE}"
+        )
+        placement_obj.get(retry=retry_count, wait=retry_interval)
+
+        if not skip_pod_pvc_check:
+            self.check_pod_pvc_status(skip_replication_resources=True)
+
         self.add_annotation_to_placement()
         run_cmd(f"oc create -f {self.drcp_data_yaml.name}")
         self.verify_workload_deployment()
@@ -1012,6 +1063,10 @@ class BusyBox_AppSet(DRWorkload):
         Get ApplicationSet name
 
         """
+        # UI Pull-model uses the same string for AppSet name and remote namespace
+        if getattr(self, "_ui_deployed", False):
+            return self.workload_namespace
+
         app_set_data = list(
             templating.load_yaml(self.appset_yaml_file, multi_document=True)
         )
@@ -1088,6 +1143,10 @@ class BusyBox_AppSet(DRWorkload):
         """
         Delete busybox workload
 
+        CLI-deployed AppSets are removed via the templated YAML file.
+        UI-deployed AppSets have no local YAML; delete ApplicationSet,
+        Placement, and DRPC by name instead.
+
         Args:
             switch_ctx (int): The cluster index by the cluster name
 
@@ -1100,9 +1159,32 @@ class BusyBox_AppSet(DRWorkload):
         )
         try:
             config.switch_ctx(switch_ctx) if switch_ctx else config.switch_acm_ctx()
-            run_cmd(  # IgnoreDeprecation
-                f"oc delete --wait=false -f {self.appset_yaml_file}"
-            )
+            if getattr(self, "_ui_deployed", False):
+                appset_name = self._get_applicationset_name()
+                ns = constants.GITOPS_CLUSTER_NAMESPACE
+                drpc_name = f"{self.appset_placement_name}-drpc"
+                log.info(
+                    f"Deleting UI-deployed AppSet '{appset_name}', "
+                    f"Placement '{self.appset_placement_name}', "
+                    f"DRPC '{drpc_name}' by name in {ns}"
+                )
+                run_cmd(
+                    f"oc delete {constants.APPLICATION_SET} {appset_name} "
+                    f"-n {ns} --wait=false --ignore-not-found"
+                )
+                run_cmd(
+                    f"oc delete {constants.PLACEMENT_KIND} "
+                    f"{self.appset_placement_name} "
+                    f"-n {ns} --wait=false --ignore-not-found"
+                )
+                run_cmd(
+                    f"oc delete {constants.DRPC} {drpc_name} "
+                    f"-n {ns} --wait=false --ignore-not-found"
+                )
+            else:
+                run_cmd(  # IgnoreDeprecation
+                    f"oc delete --wait=false -f {self.appset_yaml_file}"
+                )
 
             DRPC(
                 namespace=constants.GITOPS_CLUSTER_NAMESPACE,

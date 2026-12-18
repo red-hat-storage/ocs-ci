@@ -3424,6 +3424,51 @@ def verify_drpc_placement_deletion(cmd, expected_output_lst):
     return True
 
 
+def remove_dr_protection_from_appset(workload, timeout=300):
+    """
+    Remove DR protection from a single ApplicationSet by deleting its DRPC.
+
+    Patches the do-not-delete-pvc annotation (same as disable_dr_rdr) so PVC data
+    is retained while DRPC is removed, then deletes only this AppSet's DRPC in
+    openshift-gitops. Does not delete the ApplicationSet or Placement.
+
+    Args:
+        workload (BusyBox_AppSet): AppSet workload with appset_placement_name set
+        timeout (int): Seconds to wait for the DRPC to disappear
+
+    Raises:
+        Exception: If the DRPC is still present after timeout
+    """
+    config.switch_acm_ctx()
+    drpc_name = f"{workload.appset_placement_name}-drpc"
+    namespace = constants.GITOPS_CLUSTER_NAMESPACE
+    logger.info(
+        f"Removing DR protection for AppSet placement '{workload.appset_placement_name}' "
+        f"(DRPC {drpc_name} in {namespace})"
+    )
+    annotation_data = (
+        '{"metadata": {"annotations": {'
+        '"drplacementcontrol.ramendr.openshift.io/do-not-delete-pvc": "true"}}}'
+    )
+    run_cmd(
+        f"oc patch {constants.DRPC} {drpc_name} -n {namespace} "
+        f"--type=merge -p '{annotation_data}'"
+    )
+    run_cmd(f"oc delete drpc {drpc_name} -n {namespace} --wait=false")
+    sample = TimeoutSampler(
+        timeout=timeout,
+        sleep=5,
+        func=verify_drpc_placement_deletion,
+        cmd=f"oc get drpc {drpc_name} -n {namespace}",
+        expected_output_lst=["NotFound"],
+    )
+    if not sample.wait_for_func_status(result=True):
+        raise Exception(
+            f"DRPC {drpc_name} in {namespace} was not deleted within {timeout}s"
+        )
+    logger.info(f"DRPC {drpc_name} deleted; AppSet is no longer DR protected")
+
+
 def verify_last_kubeobject_protection_time(drpc_obj, kubeobject_sync_interval):
     """
     Verifies that the lastKubeObjectProtectionTime for a given DRPC object is within the expected range.

@@ -1931,3 +1931,165 @@ def batch_failover_relocate_protected_applications(acm_obj, action, timeout=120)
     log.info(f"Batch {action} initiated from Protected Applications page")
     acm_obj.take_screenshot(f"batch_{action.lower()}_initiated")
     return True
+
+
+def _appset_wizard_click_next(acm_obj, acm_loc, timeout=60):
+    """Click Next on the Create ApplicationSet Pull-model wizard."""
+    acm_obj.do_click(acm_loc["next-btn"], timeout=timeout)
+    acm_obj.page_has_loaded(retries=3, sleep_time=2)
+
+
+def _appset_wizard_select_dropdown_option(
+    acm_obj, acm_loc, dropdown_locator, option_text, timeout=60
+):
+    """Open a wizard dropdown and select an option by visible text."""
+    acm_obj.do_click(dropdown_locator, timeout=timeout)
+    acm_obj.do_click(
+        format_locator(acm_loc["appset-wizard-dropdown-option"], option_text),
+        timeout=timeout,
+    )
+
+
+def create_appset_pull_model_via_ui(
+    acm_obj,
+    name,
+    repo_url,
+    revision,
+    path,
+    remote_namespace,
+    cluster_set,
+    primary_cluster,
+    argo_server=constants.GITOPS_CLUSTER_NAMESPACE,
+    timeout=120,
+):
+    """
+    Create an Argo CD ApplicationSet (Pull model) via the ACM Applications wizard.
+
+    Drives General → Generators → Template → Sync policy → Placement → Review.
+    Placement name is not editable in UI; callers should assume `{name}-placement`
+    in openshift-gitops after Submit.
+
+    Args:
+        acm_obj (AcmAddClusters): ACM Page Navigator Class
+        name (str): ApplicationSet name (General Name field)
+        repo_url (str): Git repository URL
+        revision (str): Git revision / branch
+        path (str): Path within the Git repository
+        remote_namespace (str): Destination remote namespace
+        cluster_set (str): Cluster set name for Placement
+        primary_cluster (str): Preferred primary managed cluster name
+        argo_server (str): Argo server namespace (default openshift-gitops)
+        timeout (int): Timeout for UI operations
+
+    Returns:
+        str: Expected Placement name (`{name}-placement`)
+    """
+    acm_loc = locators_for_current_ocp_version()["acm_page"]
+    log.info(
+        f"Creating ApplicationSet Pull model via UI: name={name}, "
+        f"remote_namespace={remote_namespace}, path={path}"
+    )
+
+    acm_obj.navigate_applications_page()
+    acm_obj.page_has_loaded(retries=5, sleep_time=2)
+
+    log.info("Click Create application → Argo CD ApplicationSet - Pull model")
+    acm_obj.do_click(acm_loc["create-application-btn"], timeout=timeout)
+    acm_obj.do_click(acm_loc["create-appset-pull-model"], timeout=timeout)
+    acm_obj.page_has_loaded(retries=5, sleep_time=2)
+
+    # 1. General
+    log.info(f"General: enter name '{name}' and Argo server '{argo_server}'")
+    acm_obj.do_send_keys(
+        acm_loc["appset-wizard-name-input"], text=name, timeout=timeout
+    )
+    _appset_wizard_select_dropdown_option(
+        acm_obj,
+        acm_loc,
+        acm_loc["appset-wizard-argo-server-dropdown"],
+        argo_server,
+        timeout=timeout,
+    )
+    acm_obj.take_screenshot("appset_wizard_general")
+    _appset_wizard_click_next(acm_obj, acm_loc, timeout=timeout)
+
+    # 2. Generators — defaults are fine
+    log.info("Generators: accept defaults and continue")
+    acm_obj.take_screenshot("appset_wizard_generators")
+    _appset_wizard_click_next(acm_obj, acm_loc, timeout=timeout)
+
+    # 3. Template — Git source + destination
+    log.info("Template: select Git and fill repository / destination fields")
+    acm_obj.do_click(acm_loc["appset-wizard-git-source"], timeout=timeout)
+
+    acm_obj.do_clear(acm_loc["appset-wizard-git-url-input"])
+    acm_obj.do_send_keys(
+        acm_loc["appset-wizard-git-url-input"], text=repo_url, timeout=timeout
+    )
+    acm_obj.do_clear(acm_loc["appset-wizard-git-revision-input"])
+    acm_obj.do_send_keys(
+        acm_loc["appset-wizard-git-revision-input"], text=revision, timeout=timeout
+    )
+    acm_obj.do_clear(acm_loc["appset-wizard-git-path-input"])
+    acm_obj.do_send_keys(
+        acm_loc["appset-wizard-git-path-input"], text=path, timeout=timeout
+    )
+    acm_obj.do_clear(acm_loc["appset-wizard-remote-namespace-input"])
+    acm_obj.do_send_keys(
+        acm_loc["appset-wizard-remote-namespace-input"],
+        text=remote_namespace,
+        timeout=timeout,
+    )
+    acm_obj.take_screenshot("appset_wizard_template")
+    _appset_wizard_click_next(acm_obj, acm_loc, timeout=timeout)
+
+    # 4. Sync policy — accept defaults (auto-create ns / automated sync)
+    log.info("Sync policy: accept defaults and continue")
+    acm_obj.take_screenshot("appset_wizard_sync_policy")
+    _appset_wizard_click_next(acm_obj, acm_loc, timeout=timeout)
+
+    # 5. Placement — cluster set + label expression
+    log.info(
+        f"Placement: cluster_set={cluster_set}, label name equals any of {primary_cluster}"
+    )
+    acm_obj.do_click(acm_loc["appset-wizard-cluster-set-dropdown"], timeout=timeout)
+    acm_obj.do_click(
+        format_locator(acm_loc["appset-wizard-cluster-set-option"], cluster_set),
+        timeout=timeout,
+    )
+
+    _appset_wizard_select_dropdown_option(
+        acm_obj,
+        acm_loc,
+        acm_loc["appset-wizard-label-dropdown"],
+        "name",
+        timeout=timeout,
+    )
+    _appset_wizard_select_dropdown_option(
+        acm_obj,
+        acm_loc,
+        acm_loc["appset-wizard-operator-dropdown"],
+        "equals any of",
+        timeout=timeout,
+    )
+    acm_obj.do_click(acm_loc["appset-wizard-values-input"], timeout=timeout)
+    acm_obj.do_click(
+        format_locator(acm_loc["appset-wizard-label-option"], primary_cluster),
+        timeout=timeout,
+    )
+    acm_obj.take_screenshot("appset_wizard_placement")
+    _appset_wizard_click_next(acm_obj, acm_loc, timeout=timeout)
+
+    # 6. Review → Submit
+    log.info("Review: submit ApplicationSet")
+    acm_obj.take_screenshot("appset_wizard_review")
+    acm_obj.do_click(acm_loc["appset-wizard-submit-btn"], timeout=timeout)
+    acm_obj.page_has_loaded(retries=5, sleep_time=3)
+    acm_obj.take_screenshot("appset_wizard_submitted")
+
+    placement_name = f"{name}-placement"
+    log.info(
+        f"ApplicationSet '{name}' submitted via UI; "
+        f"expected Placement name '{placement_name}'"
+    )
+    return placement_name
