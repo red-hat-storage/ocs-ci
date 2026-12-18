@@ -326,17 +326,20 @@ def failover(
 
     config.switch_ctx(restore_index)
 
-    if skip_odf_cli_validation:
-        logger.info(
-            "Skipping ODF CLI validation for app-failover (primary cluster is down)"
-        )
-    else:
-        validate_application_odf_cli(
-            drpc_name=drpc_obj.resource_name,
-            namespace=namespace,
-            dr_action="app-failover",
-            retries=10,
-        )
+    # For Discovered Apps the ODF CLI validation is deferred until after the
+    # Discovered Apps cleanup completes (see do_discovered_apps_cleanup).
+    if not discovered_apps:
+        if skip_odf_cli_validation:
+            logger.info(
+                "Skipping ODF CLI validation for app-failover (primary cluster is down)"
+            )
+        else:
+            validate_application_odf_cli(
+                drpc_name=drpc_obj.resource_name,
+                namespace=namespace,
+                dr_action="app-failover",
+                retries=10,
+            )
 
 
 def relocate(
@@ -426,7 +429,10 @@ def relocate(
     if multi_ns:
         logger.info("Doing Cleanup Operations")
         do_discovered_apps_cleanup_multi_ns(
-            old_primary=old_primary, workload_instance=workload_instance
+            old_primary=old_primary,
+            workload_instance=workload_instance,
+            dr_action="app-relocate",
+            skip_odf_cli_validation=skip_odf_cli_validation,
         )
     else:
         if (
@@ -442,6 +448,8 @@ def relocate(
                 workload_namespace=workload_instance.workload_namespace,
                 workload_dir=workload_instance.workload_dir,
                 vrg_name=workload_instance.discovered_apps_placement_name,
+                dr_action="app-relocate",
+                skip_odf_cli_validation=skip_odf_cli_validation,
             )
         elif (
             discovered_apps
@@ -462,15 +470,19 @@ def relocate(
                     skip_resource_deletion_verification=True,
                 )
 
-    if skip_odf_cli_validation:
-        logger.info("Skipping ODF CLI validation for app-relocate")
-    else:
-        validate_application_odf_cli(
-            drpc_name=drpc_obj.resource_name,
-            namespace=namespace,
-            dr_action="app-relocate",
-            retries=10,
-        )
+    # For Discovered Apps the ODF CLI validation is deferred until after the
+    # Discovered Apps cleanup completes (see do_discovered_apps_cleanup /
+    # do_discovered_apps_cleanup_multi_ns).
+    if not discovered_apps:
+        if skip_odf_cli_validation:
+            logger.info("Skipping ODF CLI validation for app-relocate")
+        else:
+            validate_application_odf_cli(
+                drpc_name=drpc_obj.resource_name,
+                namespace=namespace,
+                dr_action="app-relocate",
+                retries=10,
+            )
 
     config.switch_ctx(restore_index)
 
@@ -3175,6 +3187,8 @@ def do_discovered_apps_cleanup(
     ignore_resource_not_found=False,
     wait_for_completion=True,
     progression_timeout=300,
+    dr_action=None,
+    skip_odf_cli_validation=False,
 ):
     """
     Function to clean up Resources
@@ -3203,6 +3217,20 @@ def do_discovered_apps_cleanup(
                                     the rest have even had their deletion triggered would deadlock. The caller is then
                                     responsible for calling wait_for_discovered_apps_cleanup_completion() for every
                                     application once every deletion has been triggered.
+        dr_action (str): Output-directory label passed to validate_application_odf_cli
+                                    (e.g. "app-failover", "app-relocate"). Defaults to "app-dr".
+        skip_odf_cli_validation (bool): If True, skip the ODF CLI DR application validation
+                                    (e.g. for CNV/VM workloads). Defaults to False.
+
+    Notes:
+        ODF CLI DR application validation runs by default after the cleanup has fully
+        completed. For Discovered Apps the ODF CLI validation only reports a clean result
+        once the stale resources are removed from old_primary, so it is deferred to here
+        instead of running inline in failover()/relocate(). It is skipped on the
+        wait_for_completion=False early return and when skip_resource_deletion_verification
+        is True (cleanup not fully verified here). validate_application_odf_cli itself is a
+        no-op when 'skip_odf_cli_validation' is set in ENV_DATA or on hosted/HCI/external
+        clusters.
 
     """
     restore_index = config.cur_index
@@ -3244,6 +3272,15 @@ def do_discovered_apps_cleanup(
             status=constants.STATUS_COMPLETED,
             timeout=progression_timeout,
         )
+        if skip_odf_cli_validation:
+            logger.info("Skipping ODF CLI validation for %s", dr_action or "app-dr")
+        else:
+            validate_application_odf_cli(
+                drpc_name=drpc_name,
+                namespace=constants.DR_OPS_NAMESPACE,
+                dr_action=dr_action or "app-dr",
+                retries=10,
+            )
     config.switch_ctx(restore_index)
 
 
@@ -3287,6 +3324,8 @@ def do_discovered_apps_cleanup_multi_ns(
     workload_instance,
     vrg_state="secondary",
     skip_resource_deletion_verification=False,
+    dr_action=None,
+    skip_odf_cli_validation=False,
 ):
     """
     Function to clean up Resources
@@ -3296,6 +3335,17 @@ def do_discovered_apps_cleanup_multi_ns(
         workload_instance (list): Workload instance
         skip_resource_deletion_verification (bool): Skip verification of rresource deletion, VRG state and DRPC
             progression
+        dr_action (str): Output-directory label passed to validate_application_odf_cli
+            (e.g. "app-relocate"). Defaults to "app-dr".
+        skip_odf_cli_validation (bool): If True, skip the ODF CLI DR application validation
+            (e.g. for CNV/VM workloads). Defaults to False.
+
+    Notes:
+        ODF CLI DR application validation runs by default after the cleanup has fully
+        completed (on the shared DRPC for the multi-namespace set). It is skipped when
+        skip_resource_deletion_verification is True (cleanup not fully verified here).
+        validate_application_odf_cli itself is a no-op when 'skip_odf_cli_validation' is
+        set in ENV_DATA or on hosted/HCI/external clusters.
 
     """
     restore_index = config.cur_index
@@ -3332,6 +3382,15 @@ def do_discovered_apps_cleanup_multi_ns(
         )
         config.switch_acm_ctx()
         drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+        if skip_odf_cli_validation:
+            logger.info("Skipping ODF CLI validation for %s", dr_action or "app-dr")
+        else:
+            validate_application_odf_cli(
+                drpc_name=vrg_name,
+                namespace=constants.DR_OPS_NAMESPACE,
+                dr_action=dr_action or "app-dr",
+                retries=10,
+            )
     config.switch_ctx(restore_index)
 
 
