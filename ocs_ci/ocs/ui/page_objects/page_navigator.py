@@ -1,5 +1,7 @@
 from selenium.common.exceptions import (
     NoSuchElementException,
+    StaleElementReferenceException,
+    TimeoutException,
 )
 from ocs_ci.framework import config
 from ocs_ci.ocs import constants
@@ -12,6 +14,7 @@ from ocs_ci.ocs.ui.base_ui import (
 )
 from ocs_ci.ocs.ui.views import ODF_OPERATOR, OCS_OPERATOR
 from ocs_ci.utility import version
+from ocs_ci.utility.retry import retry
 
 
 class PageNavigator(BaseUI):
@@ -376,6 +379,46 @@ class PageNavigator(BaseUI):
         logger.info("Navigate to Pods Page")
         self.choose_expanded_mode(mode=True, locator=self.page_nav["Workloads"])
         self.do_click(locator=self.page_nav["Pods"], enable_screenshot=False)
+
+    @retry(
+        (StaleElementReferenceException, TimeoutException),
+        tries=4,
+        delay=5,
+        backoff=1,
+    )
+    def _open_virtualmachines_nav_item(self):
+        """
+        Expand the Virtualization sidebar menu and click VirtualMachines.
+        Retried because the console can re-render the sidebar while it is still
+        loading, which collapses the menu again or makes the link stale. Every
+        attempt re-checks the menu state and expands it if needed.
+        """
+        self.choose_expanded_mode(mode=True, locator=self.vm_loc["virtualization_menu"])
+        self.do_click(
+            self.vm_loc["virtualmachines_tab"], timeout=15, use_fallback=False
+        )
+
+    def navigate_virtualmachines_page(self):
+        """
+        Navigate to Virtualization > VirtualMachines page, wait for the page
+        to fully load, then wait up to 60 seconds for the welcome modal to
+        appear and dismiss it.
+
+        Returns:
+            VirtualMachinesPage: VirtualMachines page object
+        """
+        logger.info("Navigating to Virtualization > VirtualMachines")
+        self.navigate_OCP_home_page()
+        self._open_virtualmachines_nav_item()
+        logger.info("Navigated to VirtualMachines page — waiting for page to load")
+        self.page_has_loaded()
+
+        from ocs_ci.ocs.ui.page_objects.virtualmachine_ui import VirtualMachinesPage
+
+        logger.info("Page loaded — waiting up to 60 s for welcome modal")
+        return VirtualMachinesPage().dismiss_welcome_modal_if_present(
+            wait_for_modal=True, timeout=60
+        )
 
     def navigate_storage_pools_page(self):
         """
