@@ -16,7 +16,6 @@ from ocs_ci.ocs.exceptions import TimeoutExpiredError
 from ocs_ci.ocs.ui.base_ui import SeleniumDriver, wait_for_element_to_be_clickable
 from ocs_ci.ocs.ui.helpers_ui import format_locator
 from ocs_ci.ocs.ui.page_objects.fusion_access_ui import FusionAccessUI
-from ocs_ci.ocs.ui.views import STRETCH_CLUSTER_LOCATORS
 from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
@@ -38,32 +37,11 @@ class StretchClusterSANUI(FusionAccessUI):
 
     Usage example::
 
-        ui = StretchClusterSANUI()
-        ui.navigate_to_connect_external_storage_san()
+        ui = FusionAccessUI().navigate_to_connect_external_storage_san()
         # Assertions against default state (HP-01)
         assert not ui.is_include_control_plane_enabled()
         assert not ui.is_stretch_cluster_enabled()
     """
-
-    def navigate_to_connect_external_storage_san(self):
-        """
-        Navigate through the wizard to the node-selection step for SAN storage.
-
-        Clicks: Storage > External systems → Connect external systems →
-        SAN radio → Next.
-
-        Returns:
-            StretchClusterSANUI: self, so the call can be chained.
-        """
-        logger.info("Navigating to Connect External Storage > Storage for SAN")
-        self.nav_external_systems_page()
-        self.click_connect_external_systems()
-        self.select_storage_area_network()
-        self.click_next_button()
-        logger.info("Waiting for the SAN node-selection page to render")
-        self._wait_for_node_table()
-        logger.info("Reached the SAN node-selection wizard page")
-        return self
 
     def _wait_for_node_table(self):
         """
@@ -73,7 +51,7 @@ class StretchClusterSANUI(FusionAccessUI):
             TimeoutExpiredError: If no node row appears in time.
         """
         rows = self.wait_for_elements(
-            STRETCH_CLUSTER_LOCATORS["node_table_rows"], timeout=_UI_WAIT_TIMEOUT
+            self.stretch_cluster_loc["node_table_rows"], timeout=_UI_WAIT_TIMEOUT
         )
         if not rows:
             self.take_screenshot("node_table_not_rendered")
@@ -87,7 +65,7 @@ class StretchClusterSANUI(FusionAccessUI):
         Return the toggle element for *locator_key*.
 
         Args:
-            locator_key (str): Key into ``STRETCH_CLUSTER_LOCATORS``.
+            locator_key (str): Key into ``self.stretch_cluster_loc``.
             label (str): Human readable toggle name, used in the error message.
 
         Returns:
@@ -100,7 +78,7 @@ class StretchClusterSANUI(FusionAccessUI):
                 default-state assertions.
         """
         elements = self.wait_for_elements(
-            STRETCH_CLUSTER_LOCATORS[locator_key], timeout=_UI_WAIT_TIMEOUT
+            self.stretch_cluster_loc[locator_key], timeout=_UI_WAIT_TIMEOUT
         )
         if not elements:
             self.take_screenshot(f"{locator_key}_not_found")
@@ -207,10 +185,10 @@ class StretchClusterSANUI(FusionAccessUI):
         """
         logger.info("Enabling 'Include control plane nodes' toggle")
         wait_for_element_to_be_clickable(
-            STRETCH_CLUSTER_LOCATORS["include_control_plane_toggle"], timeout=30
+            self.stretch_cluster_loc["include_control_plane_toggle"], timeout=30
         )
         self.do_click(
-            STRETCH_CLUSTER_LOCATORS["include_control_plane_toggle"],
+            self.stretch_cluster_loc["include_control_plane_toggle"],
             enable_screenshot=True,
         )
         self._wait_for_toggle_state(
@@ -227,10 +205,10 @@ class StretchClusterSANUI(FusionAccessUI):
         """
         logger.info("Enabling 'Stretch cluster' toggle")
         wait_for_element_to_be_clickable(
-            STRETCH_CLUSTER_LOCATORS["stretch_cluster_toggle"], timeout=30
+            self.stretch_cluster_loc["stretch_cluster_toggle"], timeout=30
         )
         self.do_click(
-            STRETCH_CLUSTER_LOCATORS["stretch_cluster_toggle"],
+            self.stretch_cluster_loc["stretch_cluster_toggle"],
             enable_screenshot=True,
         )
         self._wait_for_toggle_state("stretch_cluster_toggle", "Stretch cluster", True)
@@ -241,7 +219,7 @@ class StretchClusterSANUI(FusionAccessUI):
         Wait until a toggle reports the expected checked state.
 
         Args:
-            locator_key (str): Key into ``STRETCH_CLUSTER_LOCATORS``.
+            locator_key (str): Key into ``self.stretch_cluster_loc``.
             label (str): Human readable toggle name, used in the error message.
             expected (bool): Checked state to wait for.
 
@@ -274,13 +252,12 @@ class StretchClusterSANUI(FusionAccessUI):
                 One entry per visible node row.
         """
         rows = self.wait_for_elements(
-            STRETCH_CLUSTER_LOCATORS["node_table_rows"], timeout=_UI_WAIT_TIMEOUT
+            self.stretch_cluster_loc["node_table_rows"], timeout=_UI_WAIT_TIMEOUT
         )
         logger.debug(f"Visible node table rows: {len(rows)}")
         return rows
 
-    @staticmethod
-    def _read_row_cell(row, locator_key):
+    def _read_row_cell(self, row, locator_key):
         """
         Return the stripped text of a cell inside an already-found table row.
 
@@ -290,13 +267,13 @@ class StretchClusterSANUI(FusionAccessUI):
 
         Args:
             row (selenium.webdriver.remote.webelement.WebElement): Table row.
-            locator_key (str): Key into ``STRETCH_CLUSTER_LOCATORS`` holding a
+            locator_key (str): Key into ``self.stretch_cluster_loc`` holding a
                 row-relative locator.
 
         Returns:
             str: Cell text.
         """
-        by_value, by = STRETCH_CLUSTER_LOCATORS[locator_key]
+        by_value, by = self.stretch_cluster_loc[locator_key]
         return row.find_element(by, by_value).text.strip()
 
     def get_node_roles_by_name(self):
@@ -339,7 +316,7 @@ class StretchClusterSANUI(FusionAccessUI):
             bool: True when the dropdown button is disabled.
         """
         locator = format_locator(
-            STRETCH_CLUSTER_LOCATORS["arbiter_node_role_dropdown"],
+            self.stretch_cluster_loc["arbiter_node_role_dropdown"],
             arbiter_node=node_name,
         )
         elements = self.get_elements(locator)
@@ -368,14 +345,14 @@ class StretchClusterSANUI(FusionAccessUI):
                 appears.
         """
         dropdown_locator = format_locator(
-            STRETCH_CLUSTER_LOCATORS["node_role_dropdown_by_name"],
+            self.stretch_cluster_loc["node_role_dropdown_by_name"],
             node_name=node_name,
         )
         logger.info(f"Opening role dropdown for node '{node_name}'")
         wait_for_element_to_be_clickable(dropdown_locator, timeout=15)
         self.do_click(dropdown_locator)
 
-        options_locator = STRETCH_CLUSTER_LOCATORS["node_role_dropdown_options"]
+        options_locator = self.stretch_cluster_loc["node_role_dropdown_options"]
         try:
             WebDriverWait(SeleniumDriver(), 10).until(
                 EC.presence_of_element_located((options_locator[1], options_locator[0]))
@@ -464,7 +441,7 @@ class StretchClusterSANUI(FusionAccessUI):
             TimeoutExpiredError: If the cell does not show the role in time.
         """
         locator = format_locator(
-            STRETCH_CLUSTER_LOCATORS["node_role_cell_by_name"], node_name=node_name
+            self.stretch_cluster_loc["node_role_cell_by_name"], node_name=node_name
         )
         wanted = self._normalize_role(expected_role)
         try:
@@ -490,7 +467,7 @@ class StretchClusterSANUI(FusionAccessUI):
         Returns:
             bool: True if the alert is present on the page.
         """
-        el = self.get_elements(STRETCH_CLUSTER_LOCATORS["no_arbiter_alert"])
+        el = self.get_elements(self.stretch_cluster_loc["no_arbiter_alert"])
         visible = bool(el)
         logger.debug(f"No-arbiter alert visible: {visible}")
         return visible
@@ -504,7 +481,7 @@ class StretchClusterSANUI(FusionAccessUI):
                 One entry per visible LUN row.
         """
         rows = self.wait_for_elements(
-            STRETCH_CLUSTER_LOCATORS["lun_discovery_rows"], timeout=_UI_WAIT_TIMEOUT
+            self.stretch_cluster_loc["lun_discovery_rows"], timeout=_UI_WAIT_TIMEOUT
         )
         logger.debug(f"LUN discovery rows visible: {len(rows)}")
         return rows
@@ -523,10 +500,10 @@ class StretchClusterSANUI(FusionAccessUI):
         """
         wwids = []
         for row in self.get_lun_discovery_rows():
-            by_value, by = STRETCH_CLUSTER_LOCATORS["lun_row_wwid_cell"]
+            by_value, by = self.stretch_cluster_loc["lun_row_wwid_cell"]
             cells = row.find_elements(by, by_value)
             if not cells:
-                by_value, by = STRETCH_CLUSTER_LOCATORS["lun_row_cells"]
+                by_value, by = self.stretch_cluster_loc["lun_row_cells"]
                 all_cells = row.find_elements(by, by_value)
                 logger.warning(
                     "LUN row has no WWID-labelled cell; using its second cell"

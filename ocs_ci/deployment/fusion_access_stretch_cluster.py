@@ -6,8 +6,11 @@ The base OCP cluster is already installed and zone-labelled by the provisioner;
 this module picks up from there:
 
     1. Apply topology zone labels to master and worker nodes (idempotent).
+       The arbiter node is always a worker; each data zone gets 2 worker
+       nodes and 1 master node.
     2. Identify the arbiter worker node.
-    3. Create LUNs/disks on all nodes (masters and non-arbiter workers) via the iSCSI server; exclude the arbiter node.
+    3. Create LUNs/disks on all nodes except the arbiter node via the iSCSI
+       server.
     4. Deploy IBM Fusion components.
     5. Install the standalone FDF service stack only — storage is skipped.
     6. Install the KMM operator.
@@ -61,6 +64,51 @@ DATA_ZONE_2 = "data-2"
 _LUN_GROUP_NAME_PREFIX = "lun-group-ha"
 
 
+def validate_stretch_cluster_topology():
+    """
+    Validate the Fusion Access HA stretch-cluster node topology.
+
+    Requirements:
+        - Exactly one node carries the arbiter zone label, and it is a
+          worker node (never a master).
+        - Each data zone (``data-1``, ``data-2``) has exactly two worker
+          nodes and exactly one master node.
+
+    Raises:
+        AssertionError: If any of the above conditions is not met.
+    """
+    all_masters = set(get_master_nodes())
+    all_workers = set(get_worker_nodes())
+
+    arbiter_nodes = get_nodes_by_zone(ARBITER_ZONE)
+    assert len(arbiter_nodes) == 1, (
+        f"Expected exactly one node with zone label "
+        f"'{constants.ZONE_LABEL}={ARBITER_ZONE}', found: {arbiter_nodes}"
+    )
+    assert arbiter_nodes[0] in all_workers and arbiter_nodes[0] not in all_masters, (
+        f"Arbiter node '{arbiter_nodes[0]}' must be a worker node, "
+        "not a master node"
+    )
+
+    for zone in (DATA_ZONE_1, DATA_ZONE_2):
+        zone_nodes = set(get_nodes_by_zone(zone))
+        zone_workers = zone_nodes & all_workers
+        zone_masters = zone_nodes & all_masters
+        assert len(zone_workers) == 2, (
+            f"Expected exactly 2 worker nodes in zone '{zone}', "
+            f"found {len(zone_workers)}: {sorted(zone_workers)}"
+        )
+        assert len(zone_masters) == 1, (
+            f"Expected exactly 1 master node in zone '{zone}', "
+            f"found {len(zone_masters)}: {sorted(zone_masters)}"
+        )
+
+    logger.info(
+        "Stretch cluster topology validated: arbiter is a worker node; "
+        "each data zone has 2 worker nodes and 1 master node"
+    )
+
+
 def apply_stretch_cluster_zone_labels():
     """
     Label all cluster nodes with the correct topology zone.
@@ -75,18 +123,27 @@ def apply_stretch_cluster_zone_labels():
     the labelling.  Otherwise nodes are expected to carry cloud-provider zone
     labels already and this step is a no-op.
 
+    The resulting topology is always validated via
+    :func:`validate_stretch_cluster_topology`: the arbiter zone must contain
+    exactly one worker node (never a master), and each data zone must
+    contain exactly two worker nodes and one master node.
+
     Raises:
-        AssertionError: If the zone labels are still missing after labelling.
+        AssertionError: If the zone labels are still missing, or the
+            resulting topology does not match the stretch-cluster
+            requirements, after labelling.
     """
     if not config.DEPLOYMENT.get("dummy_zone_node_labels", False):
         logger.info(
             "dummy_zone_node_labels is not enabled; "
             "assuming cloud-provider zone labels are already present"
         )
+        validate_stretch_cluster_topology()
         return
 
     if are_zone_labels_present():
         logger.info("Zone labels already present on all nodes — skipping labelling")
+        validate_stretch_cluster_topology()
         return
 
     logger.info(
@@ -98,6 +155,7 @@ def apply_stretch_cluster_zone_labels():
     assert (
         are_zone_labels_present()
     ), "Zone labels are still missing on at least one node after labelling"
+    validate_stretch_cluster_topology()
     logger.info("Zone labels successfully applied to all cluster nodes")
 
 
@@ -105,30 +163,30 @@ def get_arbiter_node_name():
     """
     Verify and return the arbiter worker node name.
 
-    Confirms that exactly one worker node carries
-    ``topology.kubernetes.io/zone=arbiter``.
+    Confirms that exactly one node carries
+    ``topology.kubernetes.io/zone=arbiter`` and that it is a worker node.
 
     Returns:
         str: Name of the arbiter worker node.
 
     Raises:
-        AssertionError: If the number of worker nodes carrying the arbiter zone
-            label is not exactly one.
+        AssertionError: If the arbiter zone label is not on exactly one
+            node, or if that node is not a worker node.
     """
     node_ocp = OCP(kind="node")
     selector = f"{constants.ZONE_LABEL}={ARBITER_ZONE}"
     arbiter_nodes = node_ocp.get(selector=selector).get("items", [])
-    all_workers = set(get_worker_nodes())
-    arbiter_worker_names = [
-        n["metadata"]["name"]
-        for n in arbiter_nodes
-        if n["metadata"]["name"] in all_workers
-    ]
-    assert len(arbiter_worker_names) == 1, (
-        f"Expected exactly one worker with zone label "
-        f"'{constants.ZONE_LABEL}={ARBITER_ZONE}', found: {arbiter_worker_names}"
+    arbiter_node_names = [n["metadata"]["name"] for n in arbiter_nodes]
+    assert len(arbiter_node_names) == 1, (
+        f"Expected exactly one node with zone label "
+        f"'{constants.ZONE_LABEL}={ARBITER_ZONE}', found: {arbiter_node_names}"
     )
-    arbiter_name = arbiter_worker_names[0]
+    arbiter_name = arbiter_node_names[0]
+    all_workers = set(get_worker_nodes())
+    assert arbiter_name in all_workers, (
+        f"Arbiter node '{arbiter_name}' must be a worker node, but it was "
+        "not found in the worker node list"
+    )
     logger.info(f"Arbiter worker node: {arbiter_name}")
     return arbiter_name
 
@@ -763,9 +821,12 @@ def deploy_fusion_access_stretch_cluster():
     followed by UI deployment validation.
 
     Deployment steps:
-        1. Apply topology zone labels (arbiter + data zones).
+        1. Apply topology zone labels (arbiter + data zones). The arbiter
+           node is always a worker node; each data zone gets 2 worker
+           nodes and 1 master node.
         2. Identify the arbiter worker node.
-        3. Create the SAN LUNs on all nodes (masters + non-arbiter workers) over iSCSI.
+        3. Create the SAN LUNs on all nodes except the arbiter node, over
+           iSCSI.
         4. Deploy IBM Fusion components.
         5. Install the standalone FDF service stack only (storage skipped).
         6. Install the KMM operator.
@@ -791,9 +852,7 @@ def deploy_fusion_access_stretch_cluster():
     arbiter_node = get_arbiter_node_name()
     logger.info(f"Arbiter node confirmed: {arbiter_node}")
 
-    logger.info(
-        "Step 3 — Create iSCSI LUNs on all nodes (masters + non-arbiter workers)"
-    )
+    logger.info("Step 3 — Create iSCSI LUNs on all nodes except the arbiter node")
     setup_iscsi_luns_on_all_nodes()
 
     logger.info("Step 4 — Deploy IBM Fusion components")

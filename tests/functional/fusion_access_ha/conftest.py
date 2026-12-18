@@ -7,9 +7,10 @@ metadata to individual test cases.
 Deployment is NOT triggered here.  When Jenkins runs with ``--deploy``, the
 ``Deployment.do_deploy_fusion_access_stretch_cluster()`` method in
 ``ocs_ci/deployment/deployment.py`` is called automatically as part of the
-main ``deploy_cluster()`` chain, triggered by ``DEPLOYMENT.fusion_access: true``
-in the deployment config YAML.  By the time any test in this suite executes,
-the cluster is already fully deployed and validated.
+main ``deploy_cluster()`` chain, triggered by
+``DEPLOYMENT.fusion_access_ha_deployment: true`` in the deployment config
+YAML.  By the time any test in this suite executes, the cluster is already
+fully deployed and validated.
 """
 
 import logging
@@ -41,12 +42,12 @@ def fusion_access_stretch_cluster_setup():
     metadata for use by individual test cases.
 
     Deployment is handled by the main ``deploy_cluster()`` chain (Jenkins
-    ``--deploy`` flag + ``DEPLOYMENT.fusion_access: true`` in the YAML config).
-    This fixture assumes the cluster is already deployed and simply reads the
-    current node topology.
+    ``--deploy`` flag + ``DEPLOYMENT.fusion_access_ha_deployment: true`` in
+    the YAML config). This fixture assumes the cluster is already deployed
+    and simply reads the current node topology.
 
-    Skipped automatically on clusters where ``DEPLOYMENT.fusion_access`` is
-    not True.
+    Skipped automatically on clusters where
+    ``DEPLOYMENT.fusion_access_ha_deployment`` is not True.
 
     Yields:
         dict:
@@ -56,10 +57,11 @@ def fusion_access_stretch_cluster_setup():
             - ``all_master_nodes`` (list[str]): all master node names
             - ``all_worker_nodes`` (list[str]): all worker node names
     """
-    if not config.DEPLOYMENT.get("fusion_access", False):
+    if not config.DEPLOYMENT.get("fusion_access_ha_deployment", False):
         pytest.skip(
             "Fusion Access HA cluster is not configured "
-            "(set DEPLOYMENT.fusion_access: true in the deployment config)"
+            "(set DEPLOYMENT.fusion_access_ha_deployment: true in the "
+            "deployment config)"
         )
 
     cluster_info = {

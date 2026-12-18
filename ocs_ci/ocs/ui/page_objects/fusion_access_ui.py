@@ -186,6 +186,33 @@ class FusionAccessUI(PageNavigator, BaseUI):
         self.do_click(FDF_SAN_LOCATORS["san_storage_link"], enable_screenshot=True)
         logger.info("Navigated to storage san dashboard")
 
+    def navigate_to_connect_external_storage_san(self):
+        """
+        Navigate through the wizard to the node-selection step for SAN storage.
+
+        Clicks: Storage > External systems → Connect external systems →
+        SAN radio → Next.
+
+        Returns:
+            StretchClusterSANUI: A fresh page-object instance for the
+                node-selection wizard page reached by this navigation.
+        """
+        logger.info("Navigating to Connect External Storage > Storage for SAN")
+        self.nav_external_systems_page()
+        self.click_connect_external_systems()
+        self.select_storage_area_network()
+        self.click_next_button()
+
+        from ocs_ci.ocs.ui.page_objects.stretch_cluster_san_ui import (
+            StretchClusterSANUI,
+        )
+
+        san_ui = StretchClusterSANUI()
+        logger.info("Waiting for the SAN node-selection page to render")
+        san_ui._wait_for_node_table()
+        logger.info("Reached the SAN node-selection wizard page")
+        return san_ui
+
     @retry((AssertionError, TimeoutExpiredError), tries=40, delay=30, backoff=1)
     def wait_for_filesystem_and_verify_connection(self, lun_group_name):
         """

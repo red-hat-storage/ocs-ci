@@ -990,9 +990,10 @@ class Deployment(object):
         ``conf/deployment/vsphere/upi_2az_rhcos_vsan_lso_vmdk_3m_4w_arbiter_fusion_access.yaml``).
 
         Runs the full sequence:
-            1. Zone labels
-            2. Arbiter master identification
-            3. iSCSI LUNs on all nodes, masters included
+            1. Zone labels (arbiter node is always a worker; each data zone
+               gets 2 worker nodes and 1 master node)
+            2. Arbiter worker node identification
+            3. iSCSI LUNs on all nodes except the arbiter node
             4. IBM Fusion operator
             5. FDF service stack only (storage skipped)
             6. KMM operator
