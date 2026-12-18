@@ -22,6 +22,6 @@ ENV_DATA:
   acm_version: "5.0"
   mce_version: "5.0"
     # Remove below line for GAed config
-  unreleased_mce: true
+  unreleased_mce: false
   submariner_version: "0.25.0"
   oadp_version: "1.6"
