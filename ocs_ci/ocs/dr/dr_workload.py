@@ -920,28 +920,29 @@ class BusyBox_AppSet(DRWorkload):
                     app_set_yaml_data["spec"]["template"]["metadata"]["labels"][
                         "apps.open-cluster-management.io/pull-to-ocm-managed-cluster"
                     ] = "true"
-                    if config.ENV_DATA.get("deploy_via_cli"):
-                        app_set_yaml_data["spec"]["template"]["spec"]["destination"][
-                            "namespace"
-                        ] = self.workload_namespace
-                        app_set_yaml_data["spec"]["template"]["spec"]["sources"][0][
-                            "repoURL"
-                        ] = self.workload_repo_url
-                        app_set_yaml_data["spec"]["template"]["spec"]["sources"][0][
-                            "targetRevision"
-                        ] = self.workload_repo_branch
-                        app_set_yaml_data["spec"]["template"]["spec"]["sources"][0][
-                            "path"
-                        ] = self.workload_path
-                        app_set_yaml_data["spec"]["template"]["metadata"][
-                            "name"
-                        ] = f"{self.workload_namespace}-{{{{name}}}}"
-                        app_set_yaml_data["spec"]["generators"][0][
-                            "clusterDecisionResource"
-                        ]["labelSelector"]["matchLabels"][
-                            "cluster.open-cluster-management.io/placement"
-                        ] = self.appset_placement_name
-                        app_set_yaml_data["metadata"]["name"] = self.workload_namespace
+
+                if config.ENV_DATA.get("deploy_via_cli"):
+                    app_set_yaml_data["spec"]["template"]["spec"]["destination"][
+                        "namespace"
+                    ] = self.workload_namespace
+                    app_set_yaml_data["spec"]["template"]["spec"]["sources"][0][
+                        "repoURL"
+                    ] = self.workload_repo_url
+                    app_set_yaml_data["spec"]["template"]["spec"]["sources"][0][
+                        "targetRevision"
+                    ] = self.workload_repo_branch
+                    app_set_yaml_data["spec"]["template"]["spec"]["sources"][0][
+                        "path"
+                    ] = self.workload_path
+                    app_set_yaml_data["spec"]["template"]["metadata"][
+                        "name"
+                    ] = f"{self.workload_namespace}-{{{{name}}}}"
+                    app_set_yaml_data["spec"]["generators"][0][
+                        "clusterDecisionResource"
+                    ]["labelSelector"]["matchLabels"][
+                        "cluster.open-cluster-management.io/placement"
+                    ] = self.appset_placement_name
+                    app_set_yaml_data["metadata"]["name"] = self.workload_namespace
 
         if config.ENV_DATA.get("deploy_via_cli"):
             self.appset_data_yaml = tempfile.NamedTemporaryFile(
