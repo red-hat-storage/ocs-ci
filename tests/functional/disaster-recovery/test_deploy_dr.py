@@ -11,9 +11,9 @@ Usage:
         --ocsci-conf conf/ocsci/multicluster_dr_rbd.yaml \
         --ocsci-conf conf/ocsci/multicluster_mode_rdr.yaml \
         --cluster1 --cluster-name acm-hub --cluster-path /path/to/acm ... \
-        --cluster1 --cluster-name base-cluster --cluster-path /path/to/base-cluster ... \
-        --cluster2 --cluster-name primary --cluster-path /path/to/primary ... \
-        --cluster3 --cluster-name secondary --cluster-path /path/to/secondary ...
+        --cluster2 --cluster-name base-cluster --cluster-path /path/to/base-cluster ... \
+        --cluster3 --cluster-name primary --cluster-path /path/to/primary ... \
+        --cluster4 --cluster-name secondary --cluster-path /path/to/secondary ...
 
     base-cluster is required for provider - client configuration when configuring DR for clients
 
@@ -342,7 +342,10 @@ def test_deploy_rdr():
                     log.info(
                         f"Skipping IDMS for cluster index {cluster.MULTICLUSTER['multicluster_index']}"
                     )
-                if cluster.ENV_DATA.get("cluster_type").lower() in constants.HCI_CLIENT:
+                elif (
+                    cluster.ENV_DATA.get("cluster_type", "").lower()
+                    == constants.HCI_CLIENT
+                ):
                     log.info(
                         f"Skipping IDMS for HCP cluster index {cluster.MULTICLUSTER['multicluster_index']}"
                     )
