@@ -737,7 +737,7 @@ def prepare_disconnected_ocs_deployment(upgrade=False):
         return mirrored_index_image
 
 
-@retry((CommandFailed,), tries=3, delay=10, backoff=2)
+@retry((CommandFailed,), tries=5, delay=30, backoff=2)
 def mirror_ocp_release_images(ocp_image_path, ocp_version):
     """
     Mirror OCP release images to mirror registry via oc-mirror v2.
@@ -816,7 +816,13 @@ def mirror_ocp_release_images(ocp_image_path, ocp_version):
         f"oc mirror --config {imageset_config_file} docker://{mirror_registry} "
         f"--workspace file://{workspace_dir} --v2 "
         f"--dest-tls-verify=false --image-timeout 30m "
-        f"{ignore_release_signature}",
+        # disconnected mirror registries/proxies are prone to dropping
+        # connections under load (blob upload fails with "EOF"); lowering
+        # parallelism and letting oc-mirror retry failing blobs more than
+        # the default 5 times makes a single `oc mirror` invocation more
+        # likely to succeed without having to restart mirroring of
+        # already-copied images from scratch
+        f"--parallel-images 2 --retry-times 10 {ignore_release_signature}",
         timeout=7200,
     )
 
