@@ -4,7 +4,9 @@ import pytest
 
 from ocs_ci.ocs import constants
 from ocs_ci.framework import config
+from ocs_ci.helpers import helpers
 from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
+from ocs_ci.ocs.ocp import OCP
 from ocs_ci.utility import version
 
 log = logging.getLogger(__name__)
@@ -50,6 +52,52 @@ def test_resources_cleanup(request):
 
     request.addfinalizer(resource_teardown)
     return resources
+
+
+@pytest.fixture
+def rbd_storageclass_with_image_features_factory(request):
+    """
+    Factory that creates a copy of the default RBD StorageClass with the given
+    ``imageFeatures``. The default StorageClass is not changed.
+
+    Returns:
+        function: ``factory(image_features)`` that returns the created
+            StorageClass OCS object, deleted on teardown.
+
+    """
+
+    def factory(image_features):
+        """
+        Args:
+            image_features (str): Comma separated RBD image features, for
+                example ``layering,deep-flatten``
+
+        Returns:
+            OCS: The created StorageClass
+
+        """
+        default_sc = helpers.default_storage_class(constants.CEPHBLOCKPOOL)
+        default_sc_data = OCP(kind=constants.STORAGECLASS).get(
+            resource_name=default_sc.name
+        )
+        sc_data = {
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": constants.STORAGECLASS,
+            "metadata": {"name": helpers.create_unique_resource_name("features", "sc")},
+            "provisioner": default_sc_data["provisioner"],
+            "parameters": {
+                **default_sc_data["parameters"],
+                "imageFeatures": image_features,
+            },
+            "reclaimPolicy": default_sc_data["reclaimPolicy"],
+            "allowVolumeExpansion": default_sc_data.get("allowVolumeExpansion", True),
+            "volumeBindingMode": default_sc_data["volumeBindingMode"],
+        }
+        sc_obj = helpers.create_resource(**sc_data)
+        request.addfinalizer(sc_obj.delete)
+        return sc_obj
+
+    return factory
 
 
 def pytest_collection_modifyitems(items):

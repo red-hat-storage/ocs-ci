@@ -1,9 +1,15 @@
+import json
 import logging
 import random
+import shlex
 import time
 
 from ocs_ci.ocs.constants import VOLUME_MODE_BLOCK
-from ocs_ci.ocs.resources.pod import calculate_md5sum_of_pod_files
+from ocs_ci.ocs.resources.pod import (
+    cal_md5sum,
+    calculate_md5sum_of_pod_files,
+    verify_data_integrity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -238,3 +244,105 @@ def run_io_on_small_groups_of_pods(
             wait_between_groups,
         )
         time.sleep(wait_between_groups)
+
+
+def exec_python_script_on_pod(pod_obj, script_path, *args, timeout=600):
+    """
+    Run a python script file in a pod with ``python3 -c``. The script reads its
+    arguments from ``sys.argv[1]`` as a JSON list and prints a JSON value.
+
+    Args:
+        pod_obj (Pod): The pod to run the script in
+        script_path (str): Path of the script file on the local machine
+        *args: JSON serializable arguments of the script
+        timeout (int): Timeout in seconds of the command
+
+    Returns:
+        object: The JSON value printed by the script
+
+    Example:
+        A script that reads its arguments from ``sys.argv[1]`` and prints a
+        JSON value::
+
+            import json
+            import sys
+
+            pool, image = json.loads(sys.argv[1])
+            print(json.dumps({"spec": f"{pool}/{image}"}))
+
+        Run it in the Ceph tools pod and use the returned value::
+
+            result = exec_python_script_on_pod(
+                get_ceph_tools_pod(), "/path/to/script.py", "my-pool", "my-image"
+            )
+            # result == {"spec": "my-pool/my-image"}
+    """
+    with open(script_path) as script_file:
+        script = script_file.read()
+    command = f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(args))}"
+    output = pod_obj.exec_cmd_on_pod(command, out_yaml_format=False, timeout=timeout)
+    return json.loads(output)
+
+
+def write_file_with_fio(pod_obj, file_name, size_mb):
+    """
+    Write a file to the pod volume with fio and calculate its md5sum.
+
+    Args:
+        pod_obj (Pod): Pod that mounts the volume
+        file_name (str): File name
+        size_mb (int): File size in MiB
+
+    Returns:
+        str: The md5sum of the file
+    """
+    pod_obj.run_io(
+        storage_type="fs",
+        size=f"{size_mb}M",
+        io_direction="wo",
+        runtime=0,
+        rate="1g",
+        rate_process=None,
+        bs="1M",
+        fio_filename=file_name,
+        end_fsync=1,
+    )
+    pod_obj.get_fio_results()
+    return cal_md5sum(pod_obj, file_name)
+
+
+def verify_files_md5sum(pod_obj, expected_md5sums):
+    """
+    Verify that the files exist on the pod volume and have the saved checksums.
+
+    Args:
+        pod_obj (Pod): Pod that mounts the volume
+        expected_md5sums (dict): File name to md5sum
+
+    Raises:
+        AssertionError: If a file doesn't exist or its md5sum mismatches
+    """
+    for file_name, md5sum in expected_md5sums.items():
+        logger.info(f"Checksum of {file_name} on pod {pod_obj.name} is unchanged")
+        verify_data_integrity(pod_obj, file_name, md5sum)
+
+
+def write_and_verify_files(pod_obj, prefix, num_of_files=3, size_mb=16):
+    """
+    Write files with fio and read them back, verifying their checksums.
+
+    Args:
+        pod_obj (Pod): Pod that mounts the volume
+        prefix (str): File name prefix
+        num_of_files (int): Number of files to write
+        size_mb (int): Size of each file in MiB
+
+    Returns:
+        dict: File name to md5sum of the written files
+    """
+    written = {}
+    for index in range(num_of_files):
+        file_name = f"{prefix}-{index}.bin"
+        written[file_name] = write_file_with_fio(pod_obj, file_name, size_mb)
+    verify_files_md5sum(pod_obj, written)
+    return written
