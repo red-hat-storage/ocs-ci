@@ -1,0 +1,57 @@
+---
+# The CNSA Cluster CR, as the Fusion Access console wizard writes it.
+#
+# On the cluster that creates the LUN group the wizard produces this, but the
+# peer site of a Metro-DR pair never runs the wizard and so would be left with
+# the operators installed and no GPFS cluster at all. Both sites need the
+# daemon running; they differ only in which of them owns the filesystem.
+#
+# gpfsModuleManagement.kmm.imageRepository is filled in from the san_* keys
+# before this is applied, because the kmod image lands in the environment's
+# own registry.
+apiVersion: scale.spectrum.ibm.com/v1beta1
+kind: Cluster
+metadata:
+  name: ibm-spectrum-scale
+spec:
+  daemon:
+    clusterProfile:
+      backgroundSpaceReclaimThreshold: "15"
+      controlSetxattrImmutableSELinux: "yes"
+      enforceFilesetQuotaOnRoot: "yes"
+      ignorePrefetchLUNCount: "yes"
+      ignoreReplicaSpaceOnStat: "yes"
+      ignoreReplicationForQuota: "yes"
+      ignoreReplicationOnStatfs: "yes"
+      initPrefetchBuffers: "128"
+      maxblocksize: 16M
+      prefetchPct: "25"
+      prefetchTimeout: "30"
+      readReplicaPolicy: local
+      tscCmdPortRange: 60000-61000
+    nodeSelector:
+      scale.spectrum.ibm.com/daemon-selector: ""
+    nsdDevicesConfig:
+      bypassDiscovery: true
+    resources:
+      requests:
+        cpu: "2"
+        memory: 6Gi
+    roles: []
+    update:
+      paused: false
+  gpfsModuleManagement:
+    kmm:
+      imageRepository:
+        registry: quay.io
+        registrySecret: quayio-secret
+        repo: rhceph-dev/ibm-cnsa-qe
+      moduleSigning: {}
+  grafanaBridge:
+    enablePrometheusExporter: true
+  gui:
+    enableSessionIPCheck: true
+  license:
+    accept: true
+    license: data-management
+  pmcollector: {}
