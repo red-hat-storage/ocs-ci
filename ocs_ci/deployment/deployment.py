@@ -5869,9 +5869,11 @@ class RDRMultiClusterDROperatorsDeploy(MultiClusterDROperatorsDeploy):
                 s3_endpoint=s3_endpoint if odf_credentials else None,
             )
 
-        config.switch_acm_ctx()
         if config.ENV_DATA["platform"] == constants.IBMCLOUD_PLATFORM:
-            apply_oadp_workaround(namespace=constants.ACM_HUB_BACKUP_NAMESPACE)
+            for i in acm_indexes:
+                config.switch_ctx(i)
+                apply_oadp_workaround(namespace=constants.ACM_HUB_BACKUP_NAMESPACE)
+        config.switch_acm_ctx()
         # Only on the active hub enable managedserviceaccount-preview
         managed_clusters = get_non_acm_cluster_config()
         for cluster in managed_clusters:
