@@ -207,7 +207,7 @@ class IBMStorageScaleOperator(ScaleCatalogOperator):
     """
 
     name = constants.IBM_STORAGE_SCALE_OPERATOR_PACKAGE
-    default_channel = constants.IBM_STORAGE_SCALE_CHANNEL
+    default_channel = constants.IBM_STORAGE_SCALE_OPERATOR_CHANNEL
     channel_key = "ibm_storage_scale_channel"
 
 

@@ -972,6 +972,27 @@ class Deployment(object):
         """
         Enable IBM Fusion Access for SAN operator deployment after OCP is deployed.
         Triggered when ``config.DEPLOYMENT["fusion_access_deployment"]`` is True.
+        """
+        if (
+            config.DEPLOYMENT.get("fusion_access_deployment")
+            and config.ENV_DATA["skip_ocs_deployment"]
+        ):
+            from ocs_ci.deployment.fusion_access import FusionAccessOperator
+
+            FusionAccessOperator().deploy()
+
+    def do_deploy_fusion_access_mdr(self):
+        """
+        Deploy the Fusion Access Metro-DR storage stack on every managed cluster.
+        Triggered when ``config.DEPLOYMENT["fusion_access_storage"]`` is True.
+
+        Separate from :meth:`do_deploy_fusion_access` on purpose. That one, and
+        :meth:`do_deploy_fusion_access_storage_cluster`, drive the premigration
+        Fusion Access path on 4.21, which installs the Fusion Access operator
+        and builds the storage cluster through its console wizard. Metro-DR
+        drives the scale.spectrum.ibm.com CRDs directly and has a different
+        per-cluster ordering, so it gets its own entry point rather than adding
+        branches to the premigration one.
 
         Per cluster the order is KMM, pull secret, operator, storage:
 
@@ -997,9 +1018,27 @@ class Deployment(object):
         talks to the console UI, so letting one cluster's failure abort the
         loop used to leave every later cluster with no CNSA at all. Failures
         are collected and re-raised once every cluster has been attempted.
+
+        Raises:
+            CommandFailed: If the conf stack asks for both paths at once.
+
         """
+        if config.DEPLOYMENT.get("fusion_access_storage") and config.DEPLOYMENT.get(
+            "fusion_access_deployment"
+        ):
+            raise CommandFailed(
+                "fusion_access_storage and fusion_access_deployment are both set. "
+                "The first builds the Metro-DR storage stack on every managed "
+                "cluster, the second runs the premigration path on the current "
+                "context and then the storage cluster console wizard, so running "
+                "both would deploy the operator twice and drive the wizard against "
+                "a storage cluster that already exists. Pass "
+                "conf/ocsci/fusion_access_storage_deployment.yaml for Metro-DR or "
+                "conf/ocsci/fusion_access_deployment.yaml for premigration, not both."
+            )
+
         if not (
-            config.DEPLOYMENT.get("fusion_access_deployment")
+            config.DEPLOYMENT.get("fusion_access_storage")
             and config.ENV_DATA["skip_ocs_deployment"]
         ):
             return
@@ -1028,8 +1067,7 @@ class Deployment(object):
                 FusionAccessOperator().deploy()
 
         def deploy_storage():
-            if config.DEPLOYMENT.get("fusion_access_storage"):
-                FusionAccessStorage().deploy()
+            FusionAccessStorage().deploy()
 
         old_ctx = config.cur_index
         failures = []
@@ -1071,23 +1109,8 @@ class Deployment(object):
         1. Navigate to Storage → Fusion Access for SAN.
         2. Click "Create storage cluster" and select all worker nodes.
         3. Submit the storage cluster creation form.
-
-        Mutually exclusive with the API driven path. When
-        ``DEPLOYMENT.fusion_access_storage`` is set, do_deploy_fusion_access()
-        has already provisioned the storage cluster on every managed cluster,
-        and running the wizard again would either fail against the existing
-        storage cluster or target whichever context is current, which after
-        do_deploy_fusion_access() restores it may well be the ACM hub.
         """
         if not config.DEPLOYMENT.get("fusion_access_deployment"):
-            return
-
-        if config.DEPLOYMENT.get("fusion_access_storage"):
-            logger.info(
-                "Skipping the Fusion Access storage cluster UI wizard — "
-                "fusion_access_storage=True, the storage cluster was already "
-                "created through the API in do_deploy_fusion_access()"
-            )
             return
 
         if not ui_deployment_conditions():
@@ -1250,12 +1273,13 @@ class Deployment(object):
         self.do_deploy_oadp()
         self.do_deploy_ocs()
         # Must precede the DR operators, it provides the storage the DRPolicy needs.
-        self.do_deploy_fusion_access()
+        self.do_deploy_fusion_access_mdr()
         self.do_deploy_rdr()
         self.do_deploy_mce()
         self.do_deploy_cnv()
         self.do_deploy_hyperconverged()
         self.do_deploy_metallb()
+        self.do_deploy_fusion_access()
         self.do_deploy_fusion_access_storage_cluster()
         self.do_deploy_hosted_spoke_clusters()
         self.do_deploy_external_spoke_clusters()

@@ -202,6 +202,8 @@ version.
 * `fusion_access_deployment` - Enable IBM Fusion Access for SAN operator deployment after OCP is deployed. When `true`, the `openshift-fusion-access-operator` is installed from the `certified-operators` CatalogSource. (Default: false). Use with `conf/ocsci/fusion_access_deployment.yaml`.
 * `fusion_access_channel` - Subscription channel for the Fusion Access operator. (Default: `"stable-v1"`)
 * `fusion_access_skip_cr` - When `true`, skip creation of the `FusionAccess` CR after the operator CSV reaches `Succeeded`. Useful when the CR is managed externally or created manually. (Default: false)
+* `fusion_access_storage` - Deploy the Fusion Access Metro-DR storage stack (KMM, pull secrets, the Scale operator and the LUN group) on every managed cluster. This is the Metro-DR entry point and is independent of `fusion_access_deployment`, which selects the premigration path instead - do not set both. (Default: false). Use with `conf/ocsci/fusion_access_storage_deployment.yaml`.
+* `ibm_storage_scale_deployment` - Install IBM Storage Scale (CNSA) from the FDF catalog instead of the Fusion Access operator. Fusion Access only adds a console plugin over the same `scale.spectrum.ibm.com` CRDs, which a Metro-DR run drives directly. Requires `fusion_access_storage`. (Default: false). Use with `conf/ocsci/ibm_storage_scale_deployment.yaml`.
 
 #### REPORTING
 
