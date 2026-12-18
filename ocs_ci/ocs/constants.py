@@ -176,6 +176,22 @@ HEALTHY_PV_BS = ["OPTIMAL", "LOW_CAPACITY"]
 BUCKET_MODE_EXCEEDING_QUOTA = "EXCEEDING_QUOTA"
 BUCKET_MODE_NOT_ENOUGH_HEALTHY_RESOURCES = "NOT_ENOUGH_HEALTHY_RESOURCES"
 
+# Bucket quota enforcement. "strict" is the opt-in real time mode, which keeps a
+# live counter and refuses a write before it is stored. Leaving the mode unset
+# keeps the default asynchronous enforcement.
+QUOTA_MODE_STRICT = "strict"
+QUOTA_MODE_ASYNC = "async"
+QUOTA_MODE_KEY = "mode"
+QUOTA_SCOPE_BUCKET = "bucket"
+# Refusal by the strict quota, HTTP 403. The asynchronous quota refuses with
+# 409 ObjectQuotaExceeded instead, and a strict bucket must never return that.
+S3_ERROR_QUOTA_EXCEEDED = "QuotaExceeded"
+S3_ERROR_OBJECT_QUOTA_EXCEEDED = "ObjectQuotaExceeded"
+# The smallest size quota NooBaa can express. The core API takes a unit of
+# G, T or P with a minimum value of 1, and the operator rejects anything below
+# this with "invalid obcMaxSizeValue value: min 1Gi, max 1023Pi".
+MIN_BUCKET_QUOTA_SIZE = "1Gi"
+
 # Storage-Auto-Scaler statuses
 NOT_STARTED = "NotStarted"
 IN_PROGRES = "InProgress"
