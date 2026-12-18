@@ -4274,6 +4274,9 @@ def clone_repo(
     if sparse_checkout_dirs:
         git_params += " --sparse"
 
+    if "odf-qe-ocs-workloads" in url:
+        clone_token = config.AUTH["ibm_hci"]["github_token"]
+
     if not os.path.isdir(location) or (tmp_repo and os.path.isdir(location)):
         log.info("Cloning repository into %s", location)
         if clone_token:
