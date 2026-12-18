@@ -451,4 +451,162 @@ ENV_DATA:
       dr_workload_app_recipe_name_selector_value: "busybox-*",
     },
   ]
+
+  # Complex data-centric RDR workloads (rdr/complex-workloads/), deployed via `oc apply -k`
+  # (discovered-apps model). Images: quay.io/ocsci/* digest-pinned (public).
+  # NOTE: pod_selector assumes an `appname: <wl>_app_1` label is present on every pod
+  # template (see Notes #1). The PVC selector is already correct on all PVCs.
+  dr_workload_discovered_apps_complex_rbd: [
+    { name: "cx-postgres-rbd",     workload_dir: "rdr/complex-workloads/postgres/rbd/workloads/deployments/app-postgres-1",
+      pod_count: 3,  pvc_count: 1,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "postgres_app_1",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "postgres_app_1",
+      workload_namespace: "cx-postgres-rbd", dr_workload_app_placement_name: "cx-postgres-rbd" },
+
+    { name: "cx-postgres-wal-rbd", workload_dir: "rdr/complex-workloads/postgres-wal/rbd/workloads/deployments/app-postgres-wal-1",
+      pod_count: 4,  pvc_count: 2,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "postgres-wal_app_1",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "postgres-wal_app_1",
+      workload_namespace: "cx-postgres-wal-rbd", dr_workload_app_placement_name: "cx-postgres-wal-rbd" },
+
+    { name: "cx-redis-rbd",        workload_dir: "rdr/complex-workloads/redis/rbd/workloads/deployments/app-redis-1",
+      pod_count: 3,  pvc_count: 1,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "redis_app_1",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "redis_app_1",
+      workload_namespace: "cx-redis-rbd", dr_workload_app_placement_name: "cx-redis-rbd" },
+
+    { name: "cx-rabbitmq-rbd",     workload_dir: "rdr/complex-workloads/rabbitmq/rbd/workloads/deployments/app-rabbitmq-1",
+      pod_count: 4,  pvc_count: 3,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "rabbitmq_app_1",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "rabbitmq_app_1",
+      workload_namespace: "cx-rabbitmq-rbd", dr_workload_app_placement_name: "cx-rabbitmq-rbd" },
+
+    { name: "cx-kafka-rbd",        workload_dir: "rdr/complex-workloads/kafka/rbd/workloads/deployments/app-kafka-1",
+      pod_count: 7,  pvc_count: 4,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "kafka_app_1",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "kafka_app_1",
+      workload_namespace: "cx-kafka-rbd", dr_workload_app_placement_name: "cx-kafka-rbd" },
+
+    { name: "cx-orders-rbd",       workload_dir: "rdr/complex-workloads/orders/rbd/workloads/deployments/app-orders-1",
+      pod_count: 9,  pvc_count: 3,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "orders_app_1",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "orders_app_1",
+      workload_namespace: "cx-orders-rbd", dr_workload_app_placement_name: "cx-orders-rbd" },
+  ]
+
+  dr_workload_discovered_apps_complex_cephfs: [
+    { name: "cx-postgres-cephfs",     workload_dir: "rdr/complex-workloads/postgres/cephfs/workloads/deployments/app-postgres-1",
+      pod_count: 3,  pvc_count: 1,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "postgres_app_1_cephfs",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "postgres_app_1_cephfs",
+      workload_namespace: "cx-postgres-cephfs", dr_workload_app_placement_name: "cx-postgres-cephfs" },
+
+    { name: "cx-postgres-wal-cephfs", workload_dir: "rdr/complex-workloads/postgres-wal/cephfs/workloads/deployments/app-postgres-wal-1",
+      pod_count: 4,  pvc_count: 2,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "postgres-wal_app_1_cephfs",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "postgres-wal_app_1_cephfs",
+      workload_namespace: "cx-postgres-wal-cephfs", dr_workload_app_placement_name: "cx-postgres-wal-cephfs" },
+
+    { name: "cx-redis-cephfs",        workload_dir: "rdr/complex-workloads/redis/cephfs/workloads/deployments/app-redis-1",
+      pod_count: 3,  pvc_count: 1,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "redis_app_1_cephfs",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "redis_app_1_cephfs",
+      workload_namespace: "cx-redis-cephfs", dr_workload_app_placement_name: "cx-redis-cephfs" },
+
+    { name: "cx-rabbitmq-cephfs",     workload_dir: "rdr/complex-workloads/rabbitmq/cephfs/workloads/deployments/app-rabbitmq-1",
+      pod_count: 4,  pvc_count: 3,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "rabbitmq_app_1_cephfs",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "rabbitmq_app_1_cephfs",
+      workload_namespace: "cx-rabbitmq-cephfs", dr_workload_app_placement_name: "cx-rabbitmq-cephfs" },
+
+    { name: "cx-kafka-cephfs",        workload_dir: "rdr/complex-workloads/kafka/cephfs/workloads/deployments/app-kafka-1",
+      pod_count: 7,  pvc_count: 4,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "kafka_app_1_cephfs",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "kafka_app_1_cephfs",
+      workload_namespace: "cx-kafka-cephfs", dr_workload_app_placement_name: "cx-kafka-cephfs" },
+
+    { name: "cx-orders-cephfs",       workload_dir: "rdr/complex-workloads/orders/cephfs/workloads/deployments/app-orders-1",
+      pod_count: 9,  pvc_count: 3,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "orders_app_1_cephfs",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "orders_app_1_cephfs",
+      workload_namespace: "cx-orders-cephfs", dr_workload_app_placement_name: "cx-orders-cephfs" },
+
+    # shared-files is CephFS/RWX-only (no RBD variant); appname is NOT suffixed (no overlay patch)
+    { name: "cx-shared-files-cephfs", workload_dir: "rdr/complex-workloads/shared-files/cephfs/workloads/deployments/app-shared-files-1",
+      pod_count: 4,  pvc_count: 1,
+      dr_workload_app_pod_selector_key: "appname", dr_workload_app_pod_selector_value: "shared-files_app_1",
+      dr_workload_app_pvc_selector_key: "appname", dr_workload_app_pvc_selector_value: "shared-files_app_1",
+      workload_namespace: "cx-shared-files-cephfs", dr_workload_app_placement_name: "cx-shared-files-cephfs" },
+  ]
+
+  dr_workload_appset_complex_rbd: [
+    { name: "cx-postgres-rbd", workload_dir: "rdr/complex-workloads/postgres/rbd/workloads/deployments/app-postgres-1",
+      dr_workload_app_placement_name: "cx-postgres-rbd-placement",
+      dr_workload_app_pvc_selector: {'appname': 'postgres_app_1'}, pod_count: 3, pvc_count: 1,
+      workload_path: "rdr/complex-workloads/postgres/rbd/workloads/deployments/app-postgres-1"
+    },
+    { name: "cx-postgres-wal-rbd", workload_dir: "rdr/complex-workloads/postgres-wal/rbd/workloads/deployments/app-postgres-wal-1",
+      dr_workload_app_placement_name: "cx-postgres-wal-rbd-placement",
+      dr_workload_app_pvc_selector: {'appname': 'postgres-wal_app_1'}, pod_count: 4, pvc_count: 2,
+      workload_path: "rdr/complex-workloads/postgres-wal/rbd/workloads/deployments/app-postgres-wal-1"
+    },
+    { name: "cx-redis-rbd", workload_dir: "rdr/complex-workloads/redis/rbd/workloads/deployments/app-redis-1",
+      dr_workload_app_placement_name: "cx-redis-rbd-placement",
+      dr_workload_app_pvc_selector: {'appname': 'redis_app_1'}, pod_count: 3, pvc_count: 1,
+      workload_path: "rdr/complex-workloads/redis/rbd/workloads/deployments/app-redis-1"
+    },
+    { name: "cx-rabbitmq-rbd", workload_dir: "rdr/complex-workloads/rabbitmq/rbd/workloads/deployments/app-rabbitmq-1",
+      dr_workload_app_placement_name: "cx-rabbitmq-rbd-placement",
+      dr_workload_app_pvc_selector: {'appname': 'rabbitmq_app_1'}, pod_count: 4, pvc_count: 3,
+      workload_path: "rdr/complex-workloads/rabbitmq/rbd/workloads/deployments/app-rabbitmq-1"
+    },
+    { name: "cx-kafka-rbd", workload_dir: "rdr/complex-workloads/kafka/rbd/workloads/deployments/app-kafka-1",
+      dr_workload_app_placement_name: "cx-kafka-rbd-placement",
+      dr_workload_app_pvc_selector: {'appname': 'kafka_app_1'}, pod_count: 7, pvc_count: 4,
+      workload_path: "rdr/complex-workloads/kafka/rbd/workloads/deployments/app-kafka-1"
+    },
+    { name: "cx-orders-rbd", workload_dir: "rdr/complex-workloads/orders/rbd/workloads/deployments/app-orders-1",
+      dr_workload_app_placement_name: "cx-orders-rbd-placement",
+      dr_workload_app_pvc_selector: {'appname': 'orders_app_1'}, pod_count: 9, pvc_count: 3,
+      workload_path: "rdr/complex-workloads/orders/rbd/workloads/deployments/app-orders-1"
+    },
+  ]
+
+  dr_workload_appset_complex_cephfs: [
+    { name: "cx-postgres-cephfs", workload_dir: "rdr/complex-workloads/postgres/cephfs/workloads/deployments/app-postgres-1",
+      dr_workload_app_placement_name: "cx-postgres-cephfs-placement",
+      dr_workload_app_pvc_selector: {'appname': 'postgres_app_1_cephfs'}, pod_count: 3, pvc_count: 1,
+      workload_path: "rdr/complex-workloads/postgres/cephfs/workloads/deployments/app-postgres-1"
+    },
+    { name: "cx-postgres-wal-cephfs", workload_dir: "rdr/complex-workloads/postgres-wal/cephfs/workloads/deployments/app-postgres-wal-1",
+      dr_workload_app_placement_name: "cx-postgres-wal-cephfs-placement",
+      dr_workload_app_pvc_selector: {'appname': 'postgres-wal_app_1_cephfs'}, pod_count: 4, pvc_count: 2,
+      workload_path: "rdr/complex-workloads/postgres-wal/cephfs/workloads/deployments/app-postgres-wal-1"
+    },
+    { name: "cx-redis-cephfs", workload_dir: "rdr/complex-workloads/redis/cephfs/workloads/deployments/app-redis-1",
+      dr_workload_app_placement_name: "cx-redis-cephfs-placement",
+      dr_workload_app_pvc_selector: {'appname': 'redis_app_1_cephfs'}, pod_count: 3, pvc_count: 1,
+      workload_path: "rdr/complex-workloads/redis/cephfs/workloads/deployments/app-redis-1"
+    },
+    { name: "cx-rabbitmq-cephfs", workload_dir: "rdr/complex-workloads/rabbitmq/cephfs/workloads/deployments/app-rabbitmq-1",
+      dr_workload_app_placement_name: "cx-rabbitmq-cephfs-placement",
+      dr_workload_app_pvc_selector: {'appname': 'rabbitmq_app_1_cephfs'}, pod_count: 4, pvc_count: 3,
+      workload_path: "rdr/complex-workloads/rabbitmq/cephfs/workloads/deployments/app-rabbitmq-1"
+    },
+    { name: "cx-kafka-cephfs", workload_dir: "rdr/complex-workloads/kafka/cephfs/workloads/deployments/app-kafka-1",
+      dr_workload_app_placement_name: "cx-kafka-cephfs-placement",
+      dr_workload_app_pvc_selector: {'appname': 'kafka_app_1_cephfs'}, pod_count: 7, pvc_count: 4,
+      workload_path: "rdr/complex-workloads/kafka/cephfs/workloads/deployments/app-kafka-1"
+    },
+    { name: "cx-orders-cephfs", workload_dir: "rdr/complex-workloads/orders/cephfs/workloads/deployments/app-orders-1",
+      dr_workload_app_placement_name: "cx-orders-cephfs-placement",
+      dr_workload_app_pvc_selector: {'appname': 'orders_app_1_cephfs'}, pod_count: 9, pvc_count: 3,
+      workload_path: "rdr/complex-workloads/orders/cephfs/workloads/deployments/app-orders-1"
+    },
+    { name: "cx-shared-files-cephfs", workload_dir: "rdr/complex-workloads/shared-files/cephfs/workloads/deployments/app-shared-files-1",
+      dr_workload_app_placement_name: "cx-shared-files-cephfs-placement",
+      dr_workload_app_pvc_selector: {'appname': 'shared-files_app_1'}, pod_count: 4, pvc_count: 1,
+      workload_path: "rdr/complex-workloads/shared-files/cephfs/workloads/deployments/app-shared-files-1"
+    },
+  ]
   # dr_policy_name: PLACEHOLDER
