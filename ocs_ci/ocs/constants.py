@@ -674,6 +674,7 @@ AUTO_REPAIR = True
 # CNV VM constants
 VIRTUAL_MACHINE = "VirtualMachine"
 VIRTUAL_MACHINE_INSTANCE = "VirtualMachineInstance"
+VIRTUAL_MACHINE_RESTORE = "VirtualMachineRestore"
 VM_RUNNING = "Running"
 CNV_VM_STOPPED = "Stopped"
 VM_PAUSED = "Paused"
