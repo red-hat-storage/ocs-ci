@@ -213,6 +213,7 @@ class TestFailoverAndRelocateWithDiscoveredApps:
                 workload_namespace=rdr_workload.workload_namespace,
                 workload_dir=rdr_workload.workload_dir,
                 vrg_name=rdr_workload.discovered_apps_placement_name,
+                dr_action="app-failover",
             )
 
         # Verify ApplicationCleanupPending alert resolved after cleanup (OCS 4.22+)
@@ -330,6 +331,7 @@ class TestFailoverAndRelocateWithDiscoveredApps:
                     workload_namespace=rdr_workload.workload_namespace,
                     workload_dir=rdr_workload.workload_dir,
                     vrg_name=rdr_workload.discovered_apps_placement_name,
+                    dr_action="app-relocate",
                 )
 
             # Verify alert resolved for each workload
