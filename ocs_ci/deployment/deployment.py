@@ -1543,6 +1543,65 @@ class Deployment(object):
         logger.info("Sleeping for 30 seconds after CSV created")
         time.sleep(30)
 
+    def install_recipe_operator(self):
+        """
+        Install the Recipe operator on a RDR managed cluster.
+
+        Starting from ODF 5.1 the recipe operator is no longer installed as an
+        odf-operator dependency, so it has to be subscribed explicitly on
+        Regional DR clusters. Channel and source are taken from the already
+        created odf-operator Subscription, so they follow the same logic
+        (custom/default channel, live or internal catalog source).
+
+        """
+        if not (
+            config.multicluster
+            and config.MULTICLUSTER.get("multicluster_mode") == "regional-dr"
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_5_1
+        ):
+            logger.info("Recipe operator installation is not required, skipping")
+            return
+
+        odf_subscription = ocp.OCP(
+            kind=constants.SUBSCRIPTION_COREOS,
+            resource_name=defaults.ODF_OPERATOR_NAME,
+            namespace=self.namespace,
+        ).get()
+        odf_sub_spec = odf_subscription["spec"]
+        recipe_subscription_data = templating.load_yaml(
+            constants.RECIPE_OPERATOR_SUBSCRIPTION_YAML
+        )
+        recipe_subscription_data["spec"]["channel"] = odf_sub_spec["channel"]
+        recipe_subscription_data["spec"]["source"] = odf_sub_spec["source"]
+        logger.info(
+            f"Subscribing to {defaults.RECIPE_OPERATOR} operator, "
+            f"channel: {odf_sub_spec['channel']}, source: {odf_sub_spec['source']}"
+        )
+        recipe_subscription_manifest = tempfile.NamedTemporaryFile(
+            mode="w+", prefix="recipe_subscription_manifest", delete=False
+        )
+        templating.dump_data_to_temp_yaml(
+            recipe_subscription_data, recipe_subscription_manifest.name
+        )
+        exec_cmd(f"oc apply -f {recipe_subscription_manifest.name}")
+        self.wait_for_subscription(
+            defaults.RECIPE_OPERATOR, namespace=constants.OPENSHIFT_OPERATORS
+        )
+        recipe_subscription = ocp.OCP(
+            kind=constants.SUBSCRIPTION_COREOS,
+            resource_name=defaults.RECIPE_OPERATOR,
+            namespace=constants.OPENSHIFT_OPERATORS,
+        )
+        for sample in TimeoutSampler(300, 10, recipe_subscription.get):
+            recipe_csv_name = sample.get("status", {}).get("currentCSV")
+            if recipe_csv_name:
+                break
+        recipe_csv = CSV(
+            resource_name=recipe_csv_name, namespace=constants.OPENSHIFT_OPERATORS
+        )
+        recipe_csv.wait_for_phase("Succeeded", timeout=720)
+        logger.info("Recipe operator installed successfully")
+
     def wait_for_subscription(self, subscription_name, namespace=None):
         """
         Wait for the subscription to appear
@@ -2034,6 +2093,7 @@ class Deployment(object):
             return
         log_step("Subscribe to ODF(OCS) operator and wait CSV to be 'Succeeded'")
         self.subscribe_ocs()
+        self.install_recipe_operator()
         operator_selector = get_selector_for_ocs_operator()
         subscription_plan_approval = config.DEPLOYMENT.get("subscription_plan_approval")
         ocs_version = version.get_semantic_ocs_version_from_config()
@@ -4096,6 +4156,8 @@ class MultiClusterDROperatorsDeploy(object):
         )
         # Update all the participating clusters in mirror_peer_yaml
         dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
+        # Managed cluster names of the hosted (provider/client) DR clusters
+        hosted_dr_clusters = set()
         if dr_cluster_relations:
             current_dr_clusters_list = []
             for item in dr_cluster_relations[0]:
@@ -4105,9 +4167,11 @@ class MultiClusterDROperatorsDeploy(object):
                 except Exception:
                     hosted = False
                 if hosted:
-                    current_dr_clusters_list.append(
+                    hosted_cluster_name = (
                         f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-{item}"
                     )
+                    current_dr_clusters_list.append(hosted_cluster_name)
+                    hosted_dr_clusters.add(hosted_cluster_name)
                 else:
                     current_dr_clusters_list.append(item)
         else:
@@ -4177,7 +4241,179 @@ class MultiClusterDROperatorsDeploy(object):
             )
         else:
             exec_cmd(f"oc create -f {mirror_peer_yaml.name}")
+
+        # S3Configuration CR is required along with the MirrorPeer for RDR on ODF 5.1+
+        s3_configuration_required = (
+            config.MULTICLUSTER["multicluster_mode"] == "regional-dr"
+            and version.get_semantic_ocs_version_from_config() >= version.VERSION_5_1
+        )
+        if s3_configuration_required:
+            for managed_cluster in current_dr_clusters_list:
+                self.create_s3_configuration(
+                    managed_cluster, hosted=managed_cluster in hosted_dr_clusters
+                )
+
         self.validate_mirror_peer(mirror_peer_data["metadata"]["name"])
+
+        if s3_configuration_required:
+            for managed_cluster in current_dr_clusters_list:
+                self.validate_s3_configuration(f"s3-{managed_cluster}")
+
+    def get_provider_cluster_name(self, managed_cluster_name, timeout=600):
+        """
+        Get the provider managed cluster name of a hosted client cluster from the
+        odf-client-info ConfigMap on the hub.
+
+        Args:
+            managed_cluster_name (str): Managed cluster name of the hosted cluster
+            timeout (int): Time in seconds to wait for the entry to appear
+
+        Returns:
+            str: Provider managed cluster name
+
+        Raises:
+            TimeoutExpiredError: If the entry is not found within the timeout
+
+        """
+        # The client entry may be keyed with or without the DR discovery prefix
+        prefix = f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-"
+        candidates = {managed_cluster_name}
+        if managed_cluster_name.startswith(prefix):
+            candidates.add(managed_cluster_name[len(prefix) :])
+
+        client_info = ocp.OCP(
+            kind=constants.CONFIGMAP,
+            resource_name=constants.ODF_CLIENT_INFO_CONFIGMAP,
+            namespace=constants.OPENSHIFT_OPERATORS,
+        )
+
+        def _find_provider():
+            try:
+                data = client_info.get().get("data", {})
+            except CommandFailed:
+                return None
+            for value in data.values():
+                info = json.loads(value)
+                if info.get("clientManagedClusterName") in candidates:
+                    return info.get("providerInfo", {}).get(
+                        "providerManagedClusterName"
+                    )
+            return None
+
+        for provider_name in TimeoutSampler(
+            timeout=timeout, sleep=10, func=_find_provider
+        ):
+            if provider_name:
+                logger.info(
+                    f"Provider cluster for '{managed_cluster_name}' "
+                    f"is '{provider_name}'"
+                )
+                return provider_name
+
+    def create_s3_configuration(self, managed_cluster_name, hosted=False):
+        """
+        Create S3Configuration CR for a managed cluster (RDR).
+        Creation is skipped when an S3Configuration with the same name exists.
+
+        Args:
+            managed_cluster_name (str): Managed cluster name
+            hosted (bool): True if the cluster is a hosted client cluster, in which
+                case spec.internalS3.providerCluster is the provider cluster name
+                taken from the odf-client-info ConfigMap
+
+        """
+        s3_config_name = f"s3-{managed_cluster_name}"
+        # Resolve and compare the provider before the existence check so that a
+        # mismatch is also reported on reruns when the resource already exists
+        if hosted:
+            provider_cluster = self.get_provider_cluster_name(managed_cluster_name)
+            # ENV_DATA provider_cluster_name of the hosted cluster config must
+            # match the provider name reported in odf-client-info
+            prefix = f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-"
+            cluster_name = managed_cluster_name
+            if cluster_name.startswith(prefix):
+                cluster_name = cluster_name[len(prefix) :]
+            expected_provider = config.clusters[
+                config.get_cluster_index_by_name(cluster_name)
+            ].ENV_DATA.get("provider_cluster_name")
+            if expected_provider:
+                assert expected_provider == provider_cluster, (
+                    f"provider_cluster_name '{expected_provider}' in ENV_DATA of "
+                    f"'{cluster_name}' does not match providerManagedClusterName "
+                    f"'{provider_cluster}' from "
+                    f"{constants.ODF_CLIENT_INFO_CONFIGMAP}"
+                )
+            else:
+                logger.warning(
+                    f"provider_cluster_name is not set in ENV_DATA of "
+                    f"'{cluster_name}', skipping comparison with "
+                    f"'{provider_cluster}'"
+                )
+        else:
+            provider_cluster = managed_cluster_name
+
+        s3_config_obj = ocp.OCP(
+            kind=constants.S3_CONFIGURATION,
+            resource_name=s3_config_name,
+            namespace=constants.DR_DEFAULT_NAMESPACE,
+        )
+        if s3_config_obj.is_exist():
+            logger.info(
+                f"S3Configuration '{s3_config_name}' already exists "
+                "— skipping creation"
+            )
+        else:
+            s3_config_data = templating.load_yaml(constants.S3_CONFIGURATION_YAML)
+            s3_config_data["metadata"]["name"] = s3_config_name
+            s3_config_data["spec"]["internalS3"]["providerCluster"] = provider_cluster
+            s3_config_data["spec"]["managedClusters"] = [managed_cluster_name]
+            s3_config_yaml = tempfile.NamedTemporaryFile(
+                mode="w+", prefix="s3_configuration", delete=False
+            )
+            templating.dump_data_to_temp_yaml(s3_config_data, s3_config_yaml.name)
+            logger.info(f"Creating S3Configuration '{s3_config_name}'")
+            exec_cmd(f"oc create -f {s3_config_yaml.name}")
+
+    def validate_s3_configuration(self, resource_name):
+        """
+        Validate S3Configuration is in 'Ready' phase and the status message is
+        'S3 configured successfully'.
+
+        Args:
+            resource_name (str): Name of the S3Configuration
+
+        Raises:
+            ResourceWrongStatusException: If phase or message is not as expected
+
+        """
+        expected_message = "S3 configured successfully"
+        s3_config = ocp.OCP(
+            kind=constants.S3_CONFIGURATION,
+            namespace=constants.DR_DEFAULT_NAMESPACE,
+            resource_name=resource_name,
+        )
+
+        def _get_status():
+            # phase and message are read from the same response
+            status = s3_config.get().get("status", {})
+            return status.get("phase", ""), status.get("message", "")
+
+        status = ("", "")
+        try:
+            # Single bounded wait (600s) for both phase and message
+            for status in TimeoutSampler(timeout=600, sleep=10, func=_get_status):
+                if status == ("Ready", expected_message):
+                    break
+                logger.debug(
+                    f"S3Configuration '{resource_name}' phase/message: {status}, "
+                    f"waiting for ('Ready', '{expected_message}')"
+                )
+        except TimeoutExpiredError:
+            raise ResourceWrongStatusException(
+                f"S3Configuration '{resource_name}' did not reach phase 'Ready' "
+                f"with message '{expected_message}'. Last phase/message: {status}"
+            )
+        logger.info(f"S3Configuration '{resource_name}' is Ready: {expected_message}")
 
     def validate_mirror_peer(self, resource_name):
         """
@@ -4186,7 +4422,8 @@ class MultiClusterDROperatorsDeploy(object):
 
         1. Check phase: if OCP >= 4.22: 'Ready' (both RDR and MDR)
                         if OCP < 4.22:  RDR → 'ExchangedSecret', MDR → 'S3ProfileSynced'
-        2. Check token-exchange-agent pod in 'Running' phase
+        2. For RDR with phase 'Ready': check status message 'Setup is completed'
+        3. Check token-exchange-agent pod in 'Running' phase
 
         Raises:
             ResourceWrongStatusException: If pod is not in expected state
@@ -4218,6 +4455,32 @@ class MultiClusterDROperatorsDeploy(object):
         except ResourceWrongStatusException:
             logger.exception("Mirror peer couldn't attain expected phase")
             raise
+
+        if (
+            config.MULTICLUSTER["multicluster_mode"] == "regional-dr"
+            and expected_phase == "Ready"
+        ):
+            expected_message = "Setup is completed"
+            logger.info(f"Waiting for MirrorPeer status message '{expected_message}'")
+            message = ""
+            try:
+                for message in TimeoutSampler(
+                    timeout=300,
+                    sleep=10,
+                    func=lambda: mirror_peer.get().get("status", {}).get("message", ""),
+                ):
+                    if message == expected_message:
+                        break
+                    logger.debug(
+                        f"Current MirrorPeer status message: '{message}', "
+                        f"waiting for '{expected_message}'"
+                    )
+            except TimeoutExpiredError:
+                raise ResourceWrongStatusException(
+                    f"Timeout waiting for MirrorPeer status message. "
+                    f"Current message: '{message}', expected: '{expected_message}'"
+                )
+            logger.info(f"MirrorPeer status message: {message}")
 
         # Check for token-exchange-agent pod and its status has to be running
         # on all participating clusters except HUB
@@ -4408,6 +4671,26 @@ class MultiClusterDROperatorsDeploy(object):
         # Create DR policy on ACM hub cluster
         dr_policy_hub_data = templating.load_yaml(constants.DR_POLICY_ACM_HUB)
         policy_name_from_yaml = dr_policy_hub_data["metadata"]["name"]
+        # Apply a configured dr_policy_interval to both the policy name and the
+        # schedulingInterval (same naming as the UI flow). Not applicable for
+        # metro-dr (always 0m) and IBM Cloud managed (fixed 10m).
+        configured_interval = config.ENV_DATA.get("dr_policy_interval")
+        if configured_interval:
+            if config.MULTICLUSTER["multicluster_mode"] == "metro-dr" or (
+                config.ENV_DATA["platform"] == constants.IBMCLOUD_PLATFORM
+                and config.ENV_DATA["deployment_type"] == "managed"
+            ):
+                logger.warning(
+                    f"dr_policy_interval={configured_interval} is not applicable "
+                    "for metro-dr or IBM Cloud managed deployments, ignoring it"
+                )
+            else:
+                dr_policy_hub_data["metadata"][
+                    "name"
+                ] = f"odr-policy-{configured_interval}m"
+                dr_policy_hub_data["spec"][
+                    "schedulingInterval"
+                ] = f"{configured_interval}m"
         # Update DR cluster name and s3profile name
         dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
         primary_cluster_name = get_primary_cluster_config().ENV_DATA["cluster_name"]
@@ -4445,6 +4728,12 @@ class MultiClusterDROperatorsDeploy(object):
             ] + "-".join(dr_cluster_names)
         else:
             cluster_configs = get_non_acm_cluster_config()
+            # Honor a configured dr_policy_name (as the UI flow does) so that
+            # workloads referencing it use the policy that gets created
+            if config.ENV_DATA.get("dr_policy_name"):
+                dr_policy_hub_data["metadata"]["name"] = config.ENV_DATA[
+                    "dr_policy_name"
+                ]
         for cluster in cluster_configs:
             if (
                 cluster.ENV_DATA["cluster_name"]

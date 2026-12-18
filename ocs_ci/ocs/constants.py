@@ -1731,12 +1731,18 @@ ODF_ORCHESTRATOR_OPERATOR_GROUP = os.path.join(
 )
 MIRROR_PEER_RDR = os.path.join(TEMPLATE_MULTICLUSTER_DIR, "mirror_peer_rdr.yaml")
 MIRROR_PEER_MDR = os.path.join(TEMPLATE_MULTICLUSTER_DIR, "mirror_peer_mdr.yaml")
+S3_CONFIGURATION_YAML = os.path.join(TEMPLATE_MULTICLUSTER_DIR, "s3configuration.yaml")
+S3_CONFIGURATION = "S3Configuration"
+ODF_CLIENT_INFO_CONFIGMAP = "odf-client-info"
 
 VOLUME_REPLICATION_CLASS = os.path.join(
     TEMPLATE_MULTICLUSTER_DIR, "volume_replication_class.yaml"
 )
 OPENSHIFT_DR_CLUSTER_OPERATOR = os.path.join(
     TEMPLATE_MULTICLUSTER_DIR, "openshift_dr_cluster_operator.yaml"
+)
+RECIPE_OPERATOR_SUBSCRIPTION_YAML = os.path.join(
+    TEMPLATE_MULTICLUSTER_DIR, "recipe_operator_subscription.yaml"
 )
 OPENSHIFT_DR_HUB_OPERATOR = os.path.join(
     TEMPLATE_MULTICLUSTER_DIR, "openshift_dr_hub_operator.yaml"
