@@ -856,13 +856,14 @@ def exec_cmd(
                 log.info(f"Found oc plugin {subcmd}")
         cmd = list_insert_at_position(cmd, kube_index, ["--kubeconfig"])
         cmd = list_insert_at_position(cmd, kube_index + 1, [kubeconfig_path])
+    if kwargs.get("shell"):
+        masked_cmd = mask_secrets(cmd, secrets)
+    else:
+        masked_cmd = shlex.join(mask_secrets(cmd, secrets))
+    log.log(cmd_log_level, f"Executing command: {masked_cmd}")
+    is_oc_cmd = cmd[0] == "oc"
     try:
-        if kwargs.get("shell"):
-            masked_cmd = mask_secrets(cmd, secrets)
-        else:
-            masked_cmd = shlex.join(mask_secrets(cmd, secrets))
-        log.log(cmd_log_level, f"Executing command: {masked_cmd}")
-        if threading_lock and cmd[0] == "oc":
+        if threading_lock and is_oc_cmd:
             threading_lock.acquire(timeout=lock_timeout)
         run_kw = {
             "stdout": subprocess.PIPE,
@@ -875,8 +876,16 @@ def exec_cmd(
         if "input" not in kwargs and "stdin" not in kwargs:
             run_kw["stdin"] = subprocess.PIPE
         completed_process = subprocess.run(cmd, **run_kw, **kwargs)
+    except BaseException:
+        # Scrub the unmasked command/secrets from this frame before the
+        # exception propagates, so a failure traceback (e.g. pytest
+        # --showlocals) can never expose plaintext secrets such as API
+        # keys or passwords that were only meant to be masked in logs.
+        cmd = masked_cmd
+        secrets = None
+        raise
     finally:
-        if threading_lock and cmd[0] == "oc":
+        if threading_lock and is_oc_cmd:
             threading_lock.release()
     masked_stdout = mask_secrets(completed_process.stdout.decode(), secrets)
     log_stdout = filter_verbose_yaml(masked_stdout)
@@ -900,6 +909,13 @@ def exec_cmd(
         if not silent:
             log.debug("Command stderr is empty")
     log.debug(f"Command return code: {completed_process.returncode}")
+    # All needed output has already been masked above into masked_stdout/
+    # masked_stderr/masked_cmd; scrub the raw values from this frame and from
+    # the CompletedProcess so a failure traceback (e.g. pytest --showlocals)
+    # cannot expose plaintext secrets such as API keys or passwords.
+    completed_process.args = masked_cmd
+    cmd = masked_cmd
+    secrets = None
     if completed_process.returncode and not ignore_error:
         masked_stderr = bin_xml_escape(filter_out_emojis(masked_stderr))
         if (

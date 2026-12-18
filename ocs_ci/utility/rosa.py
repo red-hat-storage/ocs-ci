@@ -35,7 +35,7 @@ from ocs_ci.utility.managedservice import (
 )
 from ocs_ci.utility.openshift_dedicated import get_cluster_details
 from ocs_ci.utility.retry import catch_exceptions
-from ocs_ci.utility.utils import exec_cmd, TimeoutSampler
+from ocs_ci.utility.utils import exec_cmd, mask_secrets, TimeoutSampler
 from ocs_ci.utility import version
 
 logger = logging.getLogger(__name__)
@@ -57,7 +57,13 @@ def login():
         # default MS environment consider is staging
         cmd += " --env=staging"
     logger.info("Logging in to ROSA cli")
-    utils.run_cmd(cmd, secrets=[token])
+    try:
+        utils.run_cmd(cmd, secrets=[token])
+    finally:
+        # Scrub the plaintext token from this frame's locals so a failure
+        # traceback (e.g. pytest --showlocals) can never expose it, even
+        # though it is already masked in the log messages above.
+        cmd = mask_secrets(cmd, [token])
     logger.info("Successfully logged in to ROSA")
 
 

@@ -11,7 +11,7 @@ import json
 
 from ocs_ci.framework import config
 from ocs_ci.ocs.exceptions import CommandFailed
-from ocs_ci.utility.utils import run_cmd, exec_cmd
+from ocs_ci.utility.utils import run_cmd, exec_cmd, mask_secrets  # IgnoreDeprecation
 from ocs_ci.utility import utils
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,13 @@ def login():
         cmd += " --url=staging"
 
     logger.info("Logging in to OCM cli")
-    run_cmd(cmd, secrets=[token])
+    try:
+        run_cmd(cmd, secrets=[token])  # IgnoreDeprecation
+    finally:
+        # Scrub the plaintext token from this frame's locals so a failure
+        # traceback (e.g. pytest --showlocals) can never expose it, even
+        # though it is already masked in the log messages above.
+        cmd = mask_secrets(cmd, [token])
     logger.info("Successfully logged in to OCM")
 
 
