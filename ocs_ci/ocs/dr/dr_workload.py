@@ -1711,6 +1711,11 @@ class BusyboxDiscoveredApps(DRWorkload):
                     + self.preferred_secondary_cluster
                 )
         self.workload_dir = kwargs.get("workload_dir")
+        # Set once the workload manifests are applied; None until then.
+        self.workload_path = None
+        # multicluster_index of every cluster where the workload namespace was
+        # successfully created, so teardown can clean up partial deployments.
+        self.created_namespace_cluster_indexes = []
 
         self.drpc_yaml_file = os.path.join(constants.DRPC_PATH)
         self.drpc_recipe_yaml_file = os.path.join(constants.DRPC_RECIPE_PATH)
@@ -1751,13 +1756,16 @@ class BusyboxDiscoveredApps(DRWorkload):
             "discovered_apps_name_selector_value"
         )
 
-    def deploy_workload(self, recipe=None):
+    def deploy_workload(self, recipe=None, skip_drpc=False):
         """
 
         Deployment specific to busybox workload for Discovered/Imperative Apps
 
         Args:
             recipe (bool): true if deploying workload with recipe, false otherwise
+            skip_drpc (bool): When True, skip DRPC creation and workload
+                verification entirely.  Use this when the caller will create
+                the DRPC itself (e.g. after generating a Recipe via OLS).
 
         """
         self._deploy_prereqs()
@@ -1769,8 +1777,10 @@ class BusyboxDiscoveredApps(DRWorkload):
         else:
             non_acm_cluster_config = get_non_acm_cluster_config()
         for cluster in non_acm_cluster_config:
-            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+            cluster_index = cluster.MULTICLUSTER["multicluster_index"]
+            config.switch_ctx(cluster_index)
             self.create_namespace()
+            self.created_namespace_cluster_indexes.append(cluster_index)
         config.switch_to_cluster_by_name(self.preferred_primary_cluster)
         self.workload_path = self.target_clone_dir + "/" + self.workload_dir
         run_cmd(f"oc create -k {self.workload_path} -n {self.workload_namespace} ")
@@ -1778,6 +1788,12 @@ class BusyboxDiscoveredApps(DRWorkload):
         config.switch_acm_ctx()
         if not self.discovered_apps_multi_ns:
             self.create_placement()
+
+        if skip_drpc:
+            log.info(
+                f"skip_drpc=True — skipping DRPC creation for workload '{self.workload_namespace}'"
+            )
+            return
 
         if recipe:
             log.info("Creating workload with recipe")
@@ -1981,10 +1997,18 @@ class BusyboxDiscoveredApps(DRWorkload):
         log.info("Creating DRPC")
         run_cmd(f"oc create -f {drcp_data_yaml.name}")
 
-    def create_drpc_for_apps_with_recipe(self):
+    def create_drpc_for_apps_with_recipe(self, recipe_name=None):
         """
-        Create drpc for discovered apps with recipe
+        Create drpc for discovered apps with recipe.
+
+        Args:
+            recipe_name (str): Name of the Recipe CR to reference in
+                ``recipeRef.name``.  Defaults to ``self.workload_namespace``
+                which matches the name set by ``create_recipe_with_checkhooks``.
         """
+        _recipe_name = (
+            recipe_name if recipe_name is not None else self.workload_namespace
+        )
 
         drpc_yaml_data = templating.load_yaml(self.drpc_recipe_yaml_file)
         drpc_yaml_data["spec"].setdefault("kubeObjectProtection", {})
@@ -2011,7 +2035,7 @@ class BusyboxDiscoveredApps(DRWorkload):
         ] = self.kubeobject_capture_interval
         drpc_yaml_data["spec"]["kubeObjectProtection"]["recipeRef"][
             "name"
-        ] = self.workload_namespace
+        ] = _recipe_name
         drpc_yaml_data["spec"]["kubeObjectProtection"]["recipeRef"][
             "namespace"
         ] = self.workload_namespace
@@ -2050,21 +2074,17 @@ class BusyboxDiscoveredApps(DRWorkload):
         current_test = (
             os.environ.get("PYTEST_CURRENT_TEST").split("::")[-1].split(" ")[0]
         )
-        ignore_not_found_param = ""
-        if self.discovered_apps_multi_ns:
-            ignore_not_found_param = "--ignore-not-found=true"
-
         if "test_disable_dr" not in current_test:
             log.info("Deleting DRPC")
             config.switch_acm_ctx()
             run_cmd(
                 f"oc delete drpc -n {constants.DR_OPS_NAMESPACE} {drpc_name or self.discovered_apps_placement_name} "
-                f"{ignore_not_found_param}"
+                f"--ignore-not-found=true"
             )
             log.info("Deleting Placement")
             run_cmd(
                 f"oc delete placement -n {constants.DR_OPS_NAMESPACE} "
-                f"{self.discovered_apps_placement_name}-plmnt-1 {ignore_not_found_param}"
+                f"{self.discovered_apps_placement_name}-plmnt-1 --ignore-not-found=true"
             )
 
         dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
@@ -2075,12 +2095,20 @@ class BusyboxDiscoveredApps(DRWorkload):
         else:
             non_acm_cluster_config = get_non_acm_cluster_config()
         for cluster in non_acm_cluster_config:
-            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
-            log.info(f"Deleting workload from {cluster.ENV_DATA['cluster_name']}")
-            run_cmd(
-                f"oc delete -k {self.workload_path} -n {self.workload_namespace}",
-                ignore_error=True,
-            )
+            cluster_index = cluster.MULTICLUSTER["multicluster_index"]
+            if cluster_index not in self.created_namespace_cluster_indexes:
+                log.info(
+                    f"Namespace {self.workload_namespace} was not created on "
+                    f"{cluster.ENV_DATA['cluster_name']} — nothing to clean up"
+                )
+                continue
+            config.switch_ctx(cluster_index)
+            if self.workload_path:
+                log.info(f"Deleting workload from {cluster.ENV_DATA['cluster_name']}")
+                run_cmd(  # IgnoreDeprecation
+                    f"oc delete -k {self.workload_path} -n {self.workload_namespace}",
+                    ignore_error=True,
+                )
             log.info(f"Deleting recipe from {cluster.ENV_DATA['cluster_name']}")
             run_cmd(
                 cmd=f"oc delete recipe --all -n {self.workload_namespace}",
