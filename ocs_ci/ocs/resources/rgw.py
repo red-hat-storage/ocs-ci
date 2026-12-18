@@ -31,14 +31,58 @@ class RGW(object):
         self.storageclass = OCP(
             kind="storageclass", namespace=namespace, resource_name=sc_name
         )
-        self.s3_internal_endpoint = (
-            f"https://{constants.RGW_SERVICE_INTERNAL_MODE}.{self.namespace}.svc:443"
-        )
+        self.s3_internal_endpoint = self.get_s3_internal_endpoint()
         self.region = self.storageclass.get().get("parameters").get("region")
         # Todo: Implement retrieval in cases where CephObjectStoreUser is available
         self.key_id = None
         self.secret_key = None
         self.s3_resource = None
+
+    def get_external_mode_endpoint(self):
+        """
+        Get the S3 endpoint of an external mode RGW from the CephObjectStore status
+
+        Returns:
+            str: The external RGW S3 endpoint
+
+        """
+        cephobjectstore = OCP(
+            kind=constants.CEPHOBJECTSTORE,
+            namespace=self.namespace,
+            resource_name=constants.RGW_ROUTE_EXTERNAL_MODE,
+        ).get()
+        endpoints = cephobjectstore["status"]["endpoints"]
+        if config.EXTERNAL_MODE.get("rgw_secure"):
+            return endpoints["secure"][0]
+        return endpoints["insecure"][0]
+
+    def get_s3_internal_endpoint(self):
+        """
+        Get the S3 endpoint that in-cluster consumers, such as MCG backingstores
+        and namespacestores, should use to reach the RGW.
+
+        In external mode the RGW runs outside of the cluster, so the endpoint is
+        taken from the CephObjectStore status. In internal mode it is built from
+        the RGW service, preferring the secure port when the service exposes one.
+
+        Returns:
+            str: The in-cluster RGW S3 endpoint
+
+        """
+        if storagecluster_independent_check():
+            return self.get_external_mode_endpoint()
+
+        rgw_service = OCP(
+            kind=constants.SERVICE,
+            namespace=self.namespace,
+            resource_name=constants.RGW_SERVICE_INTERNAL_MODE,
+        ).get()
+        ports = {port["name"]: port["port"] for port in rgw_service["spec"]["ports"]}
+        scheme = "https" if "https" in ports else "http"
+        return (
+            f"{scheme}://{constants.RGW_SERVICE_INTERNAL_MODE}."
+            f"{self.namespace}.svc:{ports[scheme]}"
+        )
 
     def get_credentials(self, secret_name=constants.NOOBAA_OBJECTSTOREUSER_SECRET):
         """
@@ -58,17 +102,7 @@ class RGW(object):
 
         if storagecluster_independent_check():
             secret_name = constants.EXTERNAL_MODE_NOOBAA_OBJECTSTOREUSER_SECRET
-            cos_ocp_obj = OCP(
-                kind=constants.CEPHOBJECTSTORE,
-                namespace=config.ENV_DATA["cluster_namespace"],
-            )
-            cephobjectstore = cos_ocp_obj.get(
-                resource_name=constants.RGW_ROUTE_EXTERNAL_MODE
-            )
-            if config.EXTERNAL_MODE.get("rgw_secure"):
-                endpoint = cephobjectstore["status"]["endpoints"]["secure"][0]
-            else:
-                endpoint = cephobjectstore["status"]["endpoints"]["insecure"][0]
+            endpoint = self.get_external_mode_endpoint()
 
         else:
             route_ocp_obj = OCP(
