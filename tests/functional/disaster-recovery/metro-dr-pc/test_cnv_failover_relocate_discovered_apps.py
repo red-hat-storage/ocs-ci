@@ -32,6 +32,7 @@ from ocs_ci.ocs import constants
 from ocs_ci.ocs.dr.dr_workload import validate_data_integrity_vm
 from ocs_ci.ocs.node import get_node_objs, wait_for_nodes_status
 from ocs_ci.ocs.resources.drpc import DRPC
+from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
 
 logger = logging.getLogger(__name__)
 
@@ -435,6 +436,8 @@ class TestCnvDiscoveredAppsMDR:
                 username=cnv_wl.vm_username,
                 verify=True,
             )
+
+        for cnv_wl in cnv_workloads:
             verify_cluster_data_protected_status(
                 workload_type=constants.DISCOVERED_APPS,
                 namespace=constants.DR_OPS_NAMESPACE,
@@ -527,6 +530,10 @@ class TestCnvDiscoveredAppsMDR:
         )
         time.sleep(wait_time)
         wait_for_nodes_status([node.name for node in node_objs])
+        wait_for_pods_to_be_running(
+            namespace=constants.OPENSHIFT_DR_SYSTEM_NAMESPACE,
+            timeout=300,
+        )
 
         logger.test_step("Cleanup discovered apps on recovered primary")
         for cnv_wl in cnv_workloads:
@@ -537,6 +544,7 @@ class TestCnvDiscoveredAppsMDR:
                 workload_dir=cnv_wl.workload_dir,
                 vrg_name=cnv_wl.discovered_apps_placement_name,
                 skip_resource_deletion_verification=True,
+                progression_timeout=600,
             )
 
             mdr_post_failover_check(namespace=cnv_wl.workload_namespace)
@@ -634,6 +642,12 @@ class TestCnvDiscoveredAppsMDR:
                 namespace=cnv_wl.workload_namespace,
                 phase=constants.STATUS_RUNNING,
             )
+            with config.RunWithAcmConfigContext():
+                drpc_obj = DRPC(
+                    namespace=constants.DR_OPS_NAMESPACE,
+                    resource_name=resource_name,
+                )
+                drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
             validate_data_integrity_vm(
                 [cnv_wl],
                 vm_filepaths[0],
@@ -652,9 +666,3 @@ class TestCnvDiscoveredAppsMDR:
                 username=cnv_wl.vm_username,
                 verify=True,
             )
-            with config.RunWithAcmConfigContext():
-                drpc_obj = DRPC(
-                    namespace=constants.DR_OPS_NAMESPACE,
-                    resource_name=resource_name,
-                )
-                drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)

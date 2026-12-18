@@ -2605,7 +2605,8 @@ class CnvWorkloadDiscoveredApps(DRWorkload):
                 # This is needed when DRPolicy is applied via UI, where DRPC which is created has suffix -drpc
                 # hence deletion fails
                 run_cmd(
-                    f"oc delete drpc -n {constants.DR_OPS_NAMESPACE} {self.discovered_apps_placement_name}-drpc"
+                    f"oc delete drpc -n {constants.DR_OPS_NAMESPACE} {self.discovered_apps_placement_name}-drpc",
+                    ignore_error=True,
                 )
                 log.info("DRPC deleted")
             log.info("Deleting Placement")
@@ -2619,7 +2620,8 @@ class CnvWorkloadDiscoveredApps(DRWorkload):
                 placement_name = f"{self.discovered_apps_placement_name}-placement-1"
                 run_cmd(
                     f"oc delete placement -n {constants.DR_OPS_NAMESPACE} "
-                    f"{placement_name}"
+                    f"{placement_name}",
+                    ignore_error=True,
                 )
 
         for cluster in self._get_managed_cluster_configs():
