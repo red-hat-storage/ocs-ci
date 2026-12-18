@@ -3,6 +3,7 @@ This module contains functionality required for disconnected installation.
 """
 
 import glob
+import json
 import logging
 import os
 from pathlib import Path
@@ -754,7 +755,7 @@ def mirror_ocp_release_images(ocp_image_path, ocp_version):
     Returns:
         tuple (str, str, str, str): tuple with four strings:
             - mirrored image path,
-            - tag or checksum
+            - checksum of the mirrored release image
             - imageContentSources (for install-config.yaml)
             - ImageDigestMirrorSet (for running cluster)
 
@@ -762,10 +763,23 @@ def mirror_ocp_release_images(ocp_image_path, ocp_version):
         NotFoundError: when oc-mirror didn't generate the ImageDigestMirrorSet
 
     """
-    separator = "@" if ocp_version.startswith("sha256") else ":"
-    ocp_image = f"{ocp_image_path}{separator}{ocp_version}"
     mirror_registry = config.DEPLOYMENT["mirror_registry"]
     pull_secret_path = os.path.join(constants.DATA_DIR, "pull-secret")
+
+    if not ocp_version.startswith("sha256"):
+        # ImageDigestMirrorSet (used by oc-mirror v2) only redirects image
+        # references that are pulled by digest, never by tag. Resolve the tag
+        # to a digest upfront, so both the image we tell oc-mirror to mirror,
+        # and the image path/version this function returns (later used to
+        # trigger `oc adm upgrade --to-image=...`), consistently reference
+        # the release by digest.
+        inspect_result = exec_cmd(
+            f"skopeo inspect --authfile {pull_secret_path} "
+            f"docker://{ocp_image_path}:{ocp_version}"
+        )
+        ocp_version = json.loads(inspect_result.stdout.decode())["Digest"]
+
+    ocp_image = f"{ocp_image_path}@{ocp_version}"
 
     get_oc_mirror_tool()
     # login to mirror registry
