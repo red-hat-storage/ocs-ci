@@ -2158,29 +2158,9 @@ attach_storage = {
     "replication_3": ("//button[contains(., '3-way Replication')]", By.XPATH),
     "new_sc_name_input": ("attach-storage-storageclass-name", By.ID),
     "confirm_action_btn": ('[data-test-id="confirm-action"]', By.CSS_SELECTOR),
-    "edit_annotations_menu_item": (
-        "//button[@role='menuitem' and normalize-space()='Edit annotations']",
-        By.XPATH,
-    ),
-    "annotation_key_input": (
-        'input[data-test="pairs-list-name"]',
-        By.CSS_SELECTOR,
-    ),
-    "annotation_value_input": (
-        'input[data-test="pairs-list-value"]',
-        By.CSS_SELECTOR,
-    ),
-    "annotation_add_row_btn": (
-        'button[data-test="add-button"]',
-        By.CSS_SELECTOR,
-    ),
-    "annotation_save_btn": (
-        "//button[normalize-space(.)='Save']",
-        By.XPATH,
-    ),
     "annotation_alert_description": (
-        "//div[contains(@class, 'c-alert__description')]",
-        By.XPATH,
+        "[class*='c-alert__description']",
+        By.CSS_SELECTOR,
     ),
 }
 
