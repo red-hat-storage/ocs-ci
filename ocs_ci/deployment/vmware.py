@@ -87,7 +87,6 @@ from ocs_ci.utility.utils import (
     set_aws_region,
     get_terraform_ignition_provider,
     get_ocp_upgrade_history,
-    add_chrony_to_ocp_deployment,
     download_with_retries,
     expose_ocp_version_safe,
     is_ocp_version_gaed,
@@ -546,12 +545,8 @@ class VSPHEREUPI(VSPHEREBASE):
             if not self.sno:
                 self.generate_manifests()
 
-            # create chrony resource
-            if (
-                Version.coerce(get_ocp_version()) >= Version.coerce("4.5")
-                and not self.sno
-            ):
-                add_chrony_to_ocp_deployment()
+                # create chrony resource
+                self.configure_chrony()
 
             # create ignitions
             self.create_ignitions()
@@ -987,10 +982,11 @@ class VSPHEREUPI(VSPHEREBASE):
 
         def generate_manifests(self):
             """
-            Generates manifest files
+            Generates manifest files. Unlike IPI, the machine/machineset
+            manifests are removed since UPI does not use the machine-API
+            operator to provision nodes.
             """
-            logger.info("creating manifest files for the cluster")
-            run_cmd(f"{self.installer} create manifests --dir {self.cluster_path}")
+            super(VSPHEREUPI.OCPDeployment, self).generate_manifests()
 
             # remove machines and machinesets
             # Some of the manifests produced are for creating machinesets
@@ -1615,6 +1611,14 @@ class VSPHEREIPI(VSPHEREBASE):
 
             # create DNS records
             create_dns_records(ips)
+
+            # generate manifests so that the chrony MachineConfig can be
+            # dropped in before 'create cluster' consumes them
+            if not self.sno:
+                self.generate_manifests()
+
+                # create chrony resource
+                self.configure_chrony()
 
         def create_config(self):
             """
