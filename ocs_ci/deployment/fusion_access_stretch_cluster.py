@@ -86,8 +86,7 @@ def validate_stretch_cluster_topology():
         f"'{constants.ZONE_LABEL}={ARBITER_ZONE}', found: {arbiter_nodes}"
     )
     assert arbiter_nodes[0] in all_workers and arbiter_nodes[0] not in all_masters, (
-        f"Arbiter node '{arbiter_nodes[0]}' must be a worker node, "
-        "not a master node"
+        f"Arbiter node '{arbiter_nodes[0]}' must be a worker node, " "not a master node"
     )
 
     for zone in (DATA_ZONE_1, DATA_ZONE_2):
