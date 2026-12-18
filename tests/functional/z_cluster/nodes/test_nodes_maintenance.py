@@ -553,6 +553,12 @@ class TestNodesMaintenance(ManageTest):
             drain_nodes_with_recovery(node_names)
         except TimeoutExpired as ex:
             drain_error = ex
+            if nodes_type == constants.WORKER_MACHINE:
+                output = (ex.stdout or b"").decode(errors="replace")
+                log.info(
+                    "Worker drain progress before timeout: %s",
+                    [line for line in output.splitlines() if line.startswith("node/")],
+                )
 
         assert drain_error is not None, "Draining both nodes unexpectedly succeeded"
         candidates = _get_pdb_denied_pods(drain_error, protected_pods)
