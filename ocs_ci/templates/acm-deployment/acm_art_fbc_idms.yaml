@@ -1,0 +1,24 @@
+apiVersion: config.openshift.io/v1
+kind: ImageDigestMirrorSet
+metadata:
+  name: acm-art-mirror
+spec:
+  imageDigestMirrors:
+    - mirrors:
+        - registry.stage.redhat.io/rhacm2
+      source: registry.redhat.io/rhacm2
+    - mirrors:
+        - registry.stage.redhat.io/multicluster-engine
+      source: registry.redhat.io/multicluster-engine
+    - mirrors:
+        - registry.stage.redhat.io/openshift4/ose-aws-cluster-api-controllers-rhel9
+      source: registry.redhat.io/openshift4/ose-aws-cluster-api-controllers-rhel9
+    - mirrors:
+        - registry.stage.redhat.io/openshift4/ose-cluster-api-rhel9
+      source: registry.redhat.io/openshift4/ose-cluster-api-rhel9
+    - mirrors:
+        - registry.stage.redhat.io/openshift4/ose-baremetal-cluster-api-controllers-rhel9
+      source: registry.redhat.io/openshift4/ose-baremetal-cluster-api-controllers-rhel9
+    - mirrors:
+        - registry.redhat.io/openshift4/ose-oauth-proxy
+      source: registry.access.redhat.com/openshift4/ose-oauth-proxy

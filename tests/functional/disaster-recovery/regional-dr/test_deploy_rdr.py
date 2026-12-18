@@ -265,10 +265,15 @@ def test_deploy_rdr():
         from ocs_ci.ocs.acm.acm import import_clusters_with_acm
         from ocs_ci.ocs.ocp import OCP
         from ocs_ci.utility import version as version_util
-        from ocs_ci.utility.utils import run_cmd, wait_for_machineconfigpool_status
+        from ocs_ci.utility.utils import (
+            is_acm_mce_art_fbc_flow,
+            run_cmd,
+            wait_for_machineconfigpool_status,
+        )
 
-        # Apply IDMS if ACM version >= 2.14
-        if version_util.compare_versions(
+        # Apply IDMS if ACM version >= 2.14, ART FBC flow (acm-art-mirror IDMS) is
+        # handled by import_clusters_with_acm()
+        if not is_acm_mce_art_fbc_flow() and version_util.compare_versions(
             f"{config.ENV_DATA.get('acm_version', '2.13')} >= 2.14"
         ):
             log.info(
