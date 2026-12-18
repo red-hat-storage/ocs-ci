@@ -1,11 +1,25 @@
+import json
 import logging
+import uuid
 
 import pytest
 
 from ocs_ci.ocs import constants
 from ocs_ci.framework import config
+from ocs_ci.helpers import helpers
+from ocs_ci.ocs.cluster import (
+    adjust_active_mds_count_storagecluster,
+    get_active_mds_count_cephfilesystem,
+    get_mds_counts,
+)
 from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
-from ocs_ci.utility import version
+from ocs_ci.ocs.resources import storage_cluster
+from ocs_ci.ocs.resources.pvc import PVC
+from ocs_ci.ocs.ui.page_objects.volume_attributes_class import (
+    VolumeAttributesClassPage,
+)
+from ocs_ci.utility import templating, version
+from ocs_ci.utility.utils import TimeoutSampler, ceph_health_check, exec_cmd
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +64,201 @@ def test_resources_cleanup(request):
 
     request.addfinalizer(resource_teardown)
     return resources
+
+
+@pytest.fixture(scope="class")
+def two_active_mds(request):
+    """Ensures two active MDS daemons and restores the original count."""
+    original = get_active_mds_count_cephfilesystem()
+
+    def active_count():
+        return get_mds_counts()[0]
+
+    def restore():
+        if original < 2:
+            # Patch the StorageCluster spec directly. The adjust helper skips
+            # the patch when CephFilesystem still reports the original count,
+            # which leaves a persisted request of 2 after a failed scale-up.
+            sc = storage_cluster.get_storage_cluster(
+                namespace=config.ENV_DATA["cluster_namespace"]
+            )
+            sc.patch(
+                resource_name=sc.get()["items"][0]["metadata"]["name"],
+                params=json.dumps(
+                    {
+                        "spec": {
+                            "managedResources": {
+                                "cephFilesystems": {"activeMetadataServers": original}
+                            }
+                        }
+                    }
+                ),
+                format_type="merge",
+            )
+            TimeoutSampler(300, 10, active_count).wait_for_func_value(original)
+        ceph_health_check()
+
+    request.addfinalizer(restore)
+    if original < 2:
+        log.info(f"Scaling active MDS count from {original} to 2")
+        adjust_active_mds_count_storagecluster(2)
+        TimeoutSampler(300, 10, active_count).wait_for_func_value(2)
+    return get_active_mds_count_cephfilesystem()
+
+
+@pytest.fixture(scope="class")
+def direct_mount_pod(request, two_active_mds):
+    """Deploys the direct-mount pod used to read ceph.dir.pin."""
+    dm_pod = helpers.create_direct_mount_pod()
+
+    def teardown():
+        dm_pod.delete()
+        dm_pod.ocp.wait_for_delete(dm_pod.name)
+
+    request.addfinalizer(teardown)
+    helpers.wait_for_resource_state(dm_pod, constants.STATUS_RUNNING, timeout=420)
+    helpers.wait_for_ceph_conf(dm_pod)
+    return dm_pod
+
+
+@pytest.fixture
+def vac_factory(request):
+    """Creates VolumeAttributesClasses (CLI or UI) and deletes them in teardown.
+
+    Deletion does not wait, because a VAC stays protected until the PVCs that
+    use it are removed by their own fixtures.
+    """
+    created = []
+
+    def factory(
+        parameters,
+        tag="pin",
+        driver=constants.CEPHFS_PROVISIONER,
+        via_ui=False,
+    ):
+        """
+        Args:
+            parameters (dict): VAC parameters
+            tag (str): Short label used in the generated name
+            driver (str): CSI driver name of the VAC
+            via_ui (bool): Create the VAC from the console instead of oc apply
+
+        Returns:
+            str: Name of the VAC
+        """
+        tag = "".join(c if c.isalnum() else "x" for c in str(tag).lower())
+        name = f"{constants.VAC_NAME_PREFIX}-{tag}-{uuid.uuid4().hex[:6]}"
+        manifest = helpers.build_vac_manifest(name, parameters, driver)
+        created.append(name)
+        if via_ui:
+            VolumeAttributesClassPage().create_vac(manifest)
+        else:
+            helpers.apply_manifest(manifest)
+        helpers.assert_vac(name, parameters, driver)
+        return name
+
+    def rank_vac(rank, via_ui=False):
+        """Creates a VAC with mds-pin-export set to rank."""
+        return factory(
+            {constants.PIN_EXPORT_KEY: str(rank)}, tag=f"r{rank}", via_ui=via_ui
+        )
+
+    def finalizer():
+        for name in created:
+            exec_cmd(
+                f"oc delete {constants.VAC_KIND.lower()} {name} --ignore-not-found --wait=false",
+                ignore_error=True,
+            )
+
+    request.addfinalizer(finalizer)
+    factory.rank_vac = rank_vac
+    return factory
+
+
+@pytest.fixture
+def vac_pvc_factory(request, project_factory, teardown_factory):
+    """Creates CephFS PVCs with an optional VAC set at creation time."""
+    state = {"project": None, "unbound": []}
+
+    def wait_bound(pvc_obj, timeout=180):
+        """Waits for a PVC created with wait_bound=False and registers it."""
+        helpers.wait_for_resource_state(
+            pvc_obj, constants.STATUS_BOUND, timeout=timeout
+        )
+        pvc_obj.reload()
+        state["unbound"].remove(pvc_obj)
+        teardown_factory(pvc_obj)
+
+    def factory(
+        vac_name=None,
+        access_mode=constants.ACCESS_MODE_RWX,
+        size="5Gi",
+        project=None,
+        source=None,
+        wait=True,
+    ):
+        """
+        Args:
+            vac_name (str): VAC to set in spec.volumeAttributesClassName
+            access_mode (str): PVC access mode
+            size (str): Requested size
+            project (OCS): Project of the PVC (default: one shared per test)
+            source (tuple): ("clone", pvc_name) or ("restore", snapshot_name)
+            wait (bool): Wait for Bound. When False the caller must use
+                factory.wait_bound() once the PVC is expected to bind.
+
+        Returns:
+            PVC: The created PVC
+        """
+        if project is None:
+            state["project"] = state["project"] or project_factory()
+            project = state["project"]
+        sc_name = helpers.default_storage_class(constants.CEPHFILESYSTEM).name
+        if source and source[0] == "clone":
+            data = templating.load_yaml(constants.CSI_CEPHFS_PVC_CLONE_YAML)
+            data["metadata"]["name"] = helpers.create_unique_resource_name(
+                source[1], "clone"
+            )
+            data["spec"]["dataSource"]["name"] = source[1]
+        elif source and source[0] == "restore":
+            data = templating.load_yaml(constants.CSI_CEPHFS_PVC_RESTORE_YAML)
+            data["metadata"]["name"] = helpers.create_unique_resource_name(
+                source[1], "restore"
+            )
+            data["spec"]["dataSource"]["name"] = source[1]
+        else:
+            data = templating.load_yaml(constants.CSI_PVC_YAML)
+            data["metadata"]["name"] = helpers.create_unique_resource_name(
+                "vac-pin", "pvc"
+            )
+        data["metadata"]["namespace"] = project.namespace
+        data["spec"]["storageClassName"] = sc_name
+        data["spec"]["accessModes"] = [access_mode]
+        data["spec"]["resources"]["requests"]["storage"] = size
+        if vac_name:
+            data["spec"]["volumeAttributesClassName"] = vac_name
+        pvc_obj = PVC(**data)
+        pvc_obj.create(do_reload=False)
+        pvc_obj.interface = constants.CEPHFILESYSTEM
+        pvc_obj.project = project
+        pvc_obj.access_mode = access_mode
+        state["unbound"].append(pvc_obj)
+        if wait:
+            wait_bound(pvc_obj)
+        return pvc_obj
+
+    def finalizer():
+        # PVCs that never bound are not handled by teardown_factory
+        for pvc_obj in state["unbound"]:
+            exec_cmd(
+                f"oc delete pvc {pvc_obj.name} -n {pvc_obj.namespace} "
+                "--ignore-not-found --wait=false",
+                ignore_error=True,
+            )
+
+    request.addfinalizer(finalizer)
+    factory.wait_bound = wait_bound
+    return factory
 
 
 def pytest_collection_modifyitems(items):

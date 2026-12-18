@@ -1007,6 +1007,7 @@ page_nav = {
     "volumesnapshots_page": ("VolumeSnapshots", By.LINK_TEXT),
     "volumesnapshotclasses_page": ("VolumeSnapshotClasses", By.LINK_TEXT),
     "volumesnapshotcontents_page": ("VolumeSnapshotContents", By.LINK_TEXT),
+    "volumeattributesclasses_page": ("VolumeAttributesClasses", By.LINK_TEXT),
     "buckets_tab": (
         "//a[normalize-space()='Object Buckets'] "
         "| //span[normalize-space()='Object Buckets']/.. "
@@ -4718,6 +4719,11 @@ storage_cluster_locators = {
     "kebab_storage_cluster": ("//button[@data-test='kebab-button']", By.XPATH),
 }
 
+volume_attributes_class = {
+    "vac_yaml_editor": (".monaco-editor", By.CSS_SELECTOR),
+    "vac_create_button": ("#save-changes", By.CSS_SELECTOR),
+}
+
 locators = {
     "5.1": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},
@@ -4804,6 +4810,7 @@ locators = {
         "fusion_access_storage_cluster": fusion_access_storage_cluster,
         "configure_performance": configure_performance,
         "storage_cluster": storage_cluster_locators,
+        "volume_attributes_class": volume_attributes_class,
     },
     "5.0": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},
@@ -4890,6 +4897,7 @@ locators = {
         "fusion_access_storage_cluster": fusion_access_storage_cluster,
         "configure_performance": configure_performance,
         "storage_cluster": storage_cluster_locators,
+        "volume_attributes_class": volume_attributes_class,
     },
     "4.22": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},
@@ -4972,6 +4980,7 @@ locators = {
         "virtualmachine": virtualmachine,
         "configure_performance": configure_performance,
         "storage_cluster": storage_cluster_locators,
+        "volume_attributes_class": volume_attributes_class,
     },
     "4.21": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},
@@ -5042,6 +5051,7 @@ locators = {
         "external_systems": external_systems,
         "data_foundation_overview": data_foundation_overview,
         "attach_storage": attach_storage,
+        "volume_attributes_class": volume_attributes_class,
     },
     "4.20": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},

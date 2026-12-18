@@ -3,6 +3,7 @@ General PVC object
 """
 
 import logging
+import os
 import time
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -172,6 +173,125 @@ class PVC(OCS):
         return self.backed_pv_obj.get()["spec"]["csi"]["volumeAttributes"][
             "subvolumeName"
         ]
+
+    def get_cephfs_subvolume_paths(self, toolbox=None):
+        """
+        Get the paths of the CephFS subvolume backing the PVC
+
+        Args:
+            toolbox (Pod): Ceph tools pod, used only when the PV has no
+                subvolumePath attribute. Looked up when not given.
+
+        Returns:
+            tuple: (base_path, data_path). ceph.dir.pin is set on base_path
+                (csi-vol-<uuid>); data_path (csi-vol-<uuid>/<uuid>) is the
+                directory mounted by the pod.
+        """
+        attrs = self.backed_pv_obj.get()["spec"]["csi"]["volumeAttributes"]
+        data_path = attrs.get("subvolumePath")
+        if not data_path:
+            toolbox = toolbox or pod.get_ceph_tools_pod()
+            fs_name = attrs.get("fsName") or helpers.get_cephfs_name()
+            group = helpers.get_cephfs_subvolumegroup()
+            data_path = toolbox.exec_ceph_cmd(
+                ceph_cmd=(
+                    f"ceph fs subvolume getpath {fs_name} "
+                    f"{self.get_cephfs_subvolume_name} {group}"
+                ),
+                format=None,
+                out_yaml_format=False,
+            ).strip()
+        return os.path.dirname(data_path), data_path
+
+    def get_cephfs_subvolume_base_path(self, toolbox=None):
+        """
+        Get the base path of the CephFS subvolume backing the PVC
+
+        Args:
+            toolbox (Pod): Ceph tools pod, see get_cephfs_subvolume_paths
+
+        Returns:
+            str: The subvolume base path, where ceph.dir.pin is set
+        """
+        return self.get_cephfs_subvolume_paths(toolbox)[0]
+
+    def set_volume_attributes_class(self, vac_name):
+        """
+        Point the PVC at a VolumeAttributesClass
+
+        Args:
+            vac_name (str): Name of the VolumeAttributesClass
+        """
+        log.info(f"Patch PVC {self.name} with VolumeAttributesClass {vac_name}")
+        self.ocp.patch(
+            resource_name=self.name,
+            params=json.dumps({"spec": {"volumeAttributesClassName": vac_name}}),
+            format_type="merge",
+        )
+
+    def wait_for_vac_applied(self, vac_name, timeout=300):
+        """
+        Wait until the VolumeAttributesClass is the current one of the PVC and
+        no modification is pending
+
+        Args:
+            vac_name (str): Name of the VolumeAttributesClass
+            timeout (int): Time in seconds to wait
+
+        Raises:
+            TimeoutExpiredError: If the VAC is not applied in time
+        """
+
+        def applied():
+            status = self.get().get("status", {})
+            return status.get(
+                "currentVolumeAttributesClassName"
+            ) == vac_name and not status.get("modifyVolumeStatus")
+
+        TimeoutSampler(timeout, 5, applied).wait_for_func_value(True)
+
+    def wait_for_modify_volume_status(self, status, target_vac, timeout=300):
+        """
+        Wait for status.modifyVolumeStatus to show the given status for a VAC
+
+        Args:
+            status (str): Expected modifyVolumeStatus status. eg: InProgress,
+                Infeasible
+            target_vac (str): Expected targetVolumeAttributesClassName
+            timeout (int): Time in seconds to wait
+
+        Raises:
+            TimeoutExpiredError: If the status is not reached in time
+        """
+
+        def reached():
+            modify = self.get().get("status", {}).get("modifyVolumeStatus", {})
+            return (
+                modify.get("status") == status
+                and modify.get("targetVolumeAttributesClassName") == target_vac
+            )
+
+        TimeoutSampler(timeout, 5, reached).wait_for_func_value(True)
+
+    def wait_for_event(self, reason, timeout=300):
+        """
+        Wait for an event with the given reason on the PVC
+
+        Args:
+            reason (str): Event reason. eg: VolumeModifySuccessful
+            timeout (int): Time in seconds to wait
+
+        Raises:
+            TimeoutExpiredError: If the event is not seen in time
+        """
+
+        def has_event():
+            events = OCP(kind=constants.EVENT, namespace=self.namespace).get(
+                field_selector=f"involvedObject.name={self.name}"
+            )
+            return any(e.get("reason") == reason for e in events.get("items", []))
+
+        TimeoutSampler(timeout, 5, has_event).wait_for_func_value(True)
 
     @property
     def get_pv_volume_handle_name(self):

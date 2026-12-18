@@ -2971,6 +2971,17 @@ OCS_PROVISIONERS = [
 RBD_PROVISIONER = "openshift-storage.rbd.csi.ceph.com"
 CEPHFS_PROVISIONER = "openshift-storage.cephfs.csi.ceph.com"
 
+# CephFS MDS pinning through VolumeAttributesClass (RHSTOR-9488)
+VAC_NAME_PREFIX = "cephfs-mds-pin"
+VAC_KIND = "VolumeAttributesClass"
+VAC_API_VERSION = "storage.k8s.io/v1"
+PIN_EXPORT_KEY = "mds-pin-export"
+PIN_DISTRIBUTED_KEY = "mds-pin-distributed"
+UPGRADE_NAMESPACE = "cephfs-vac-mds-pin-upgrade"
+UPGRADE_UNPINNED_PVC = "vac-pin-unpinned"
+UPGRADE_PINNED_PVC = "vac-pin-prepinned"
+UPGRADE_PREPINNED_RANK = 1
+
 # Bucket Policy action lists
 bucket_website_action_list = ["PutBucketWebsite", "GetBucketWebsite", "PutObject"]
 bucket_version_action_list = ["PutBucketVersioning", "GetBucketVersioning"]

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import statistics
 import tempfile
 import threading
@@ -8382,3 +8383,132 @@ def remove_cephfs_client_blocklist(client_addr):
             )
         else:
             raise
+
+
+# CephFS MDS pinning through VolumeAttributesClass (RHSTOR-9488)
+LIBCEPHFS_XATTR_SCRIPT = """
+import sys
+import cephfs
+
+fs = cephfs.LibCephFS(conffile="/etc/ceph/ceph.conf")
+fs.mount()
+try:
+    print("XATTR=%s" % fs.getxattr(sys.argv[1], sys.argv[2]).decode())
+finally:
+    fs.shutdown()
+"""
+
+
+def get_xattr(dm_pod, path, name):
+    """Returns an integer CephFS virtual xattr of a CephFS-relative path."""
+    encoded = base64.b64encode(LIBCEPHFS_XATTR_SCRIPT.encode()).decode()
+    command = f"echo {encoded} | base64 -d | python3 - {shlex.quote(path)} {shlex.quote(name)}"
+    output = dm_pod.exec_sh_cmd_on_pod(command=command)
+    return int(output.strip().split("XATTR=")[-1])
+
+
+def create_direct_mount_pod():
+    """Creates a privileged pod that inherits the Ceph tools client configuration."""
+    tools_spec = pod.get_ceph_tools_pod().get()["spec"]
+    tools_container = tools_spec["containers"][0]
+    container = {
+        "name": "direct-mount",
+        "image": tools_container["image"],
+        "command": tools_container["command"],
+        "args": tools_container.get("args", []),
+        "env": tools_container.get("env", []),
+        "volumeMounts": tools_container.get("volumeMounts", []),
+        "securityContext": {"privileged": True},
+        "tty": True,
+    }
+    pod_dict = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": f"cephfs-vac-dm-{uuid4().hex[:8]}",
+            "namespace": config.ENV_DATA["cluster_namespace"],
+            "labels": {"app": "cephfs-vac-mds-pin"},
+        },
+        "spec": {
+            "containers": [container],
+            "volumes": tools_spec.get("volumes", []),
+            "hostNetwork": True,
+            "dnsPolicy": "ClusterFirstWithHostNet",
+            "restartPolicy": "Never",
+        },
+    }
+    if tools_spec.get("serviceAccountName"):
+        pod_dict["spec"]["serviceAccountName"] = tools_spec["serviceAccountName"]
+    pod_obj = pod.Pod(**pod_dict)
+    try:
+        pod_obj.create()
+    except Exception:
+        # create() creates the pod and then reloads it; if the reload fails
+        # the caller never receives the pod, so remove the privileged pod here
+        logger.exception(
+            f"Failed to create direct-mount pod {pod_dict['metadata']['name']}, "
+            "deleting it"
+        )
+        exec_cmd(
+            f"oc delete pod {pod_dict['metadata']['name']} "
+            f"-n {pod_dict['metadata']['namespace']} --ignore-not-found --wait=false",
+            ignore_error=True,
+        )
+        raise
+    return pod_obj
+
+
+def wait_for_ceph_conf(dm_pod, timeout=120):
+    """Waits until the ceph client configuration is present in the pod."""
+
+    def conf_exists():
+        return "ceph.conf" in dm_pod.exec_sh_cmd_on_pod(command="ls /etc/ceph")
+
+    TimeoutSampler(timeout, 5, conf_exists).wait_for_func_value(True)
+
+
+def get_subvolume_names(toolbox):
+    """Returns the names of all subvolumes in the CSI subvolume group."""
+    cmd = (
+        f"ceph fs subvolume ls {get_cephfs_name()} "
+        f"--group_name {get_cephfs_subvolumegroup()}"
+    )
+    return {sv["name"] for sv in toolbox.exec_ceph_cmd(ceph_cmd=cmd)}
+
+
+def build_vac_manifest(name, parameters, driver=constants.CEPHFS_PROVISIONER):
+    """Builds a VolumeAttributesClass manifest."""
+    return {
+        "apiVersion": constants.VAC_API_VERSION,
+        "kind": constants.VAC_KIND,
+        "metadata": {"name": name},
+        "driverName": driver,
+        "parameters": parameters,
+    }
+
+
+def assert_vac(name, parameters, driver=constants.CEPHFS_PROVISIONER):
+    """
+    Assert that the VolumeAttributesClass exists with the expected content
+
+    Args:
+        name (str): Name of the VolumeAttributesClass
+        parameters (dict): Expected parameters
+        driver (str): Expected driverName
+    """
+    vac = OCP(kind=constants.VAC_KIND, api_version=constants.VAC_API_VERSION).get(
+        resource_name=name
+    )
+    assert vac["driverName"] == driver, f"VAC {name} has driver {vac['driverName']}"
+    assert vac["parameters"] == parameters, f"VAC {name} has {vac['parameters']}"
+
+
+def apply_manifest(manifest):
+    """Applies a manifest with 'oc apply'."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as fh:
+        json.dump(manifest, fh)
+        tmp_path = fh.name
+    try:
+        exec_cmd(f"oc apply -f {tmp_path}")
+    finally:
+        os.unlink(tmp_path)
