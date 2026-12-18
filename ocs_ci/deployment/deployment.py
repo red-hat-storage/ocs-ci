@@ -1980,8 +1980,6 @@ class Deployment(object):
                 "(only supported on Ceph 19.0+)"
             )
 
-        if config.EXTERNAL_MODE.get("rgw_secure"):
-            self.set_noobaa_core_for_rgw_ssl()
         self.external_post_deploy_validation()
 
         # enable secure connection mode for in-transit encryption
