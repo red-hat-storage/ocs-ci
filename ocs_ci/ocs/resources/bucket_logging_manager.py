@@ -16,6 +16,28 @@ INTERM_LOGS_PATH = "/var/logs/bucket-logs"
 LOG_CONFG_YAML_PATH = "/spec"
 
 
+def _strip_source_bucket_prefix(object_key, source_bucket):
+    """
+    Normalize a log record's object_key to the bare object key.
+
+    Newer NooBaa versions log object_key as the bare key, while older
+    versions logged the full "/<source_bucket>/<key>" request URI. Strip
+    the "/<source_bucket>/" prefix when present so log matching is
+    consistent across versions.
+
+    Args:
+        object_key(str): The object_key value from a log record
+        source_bucket(str): The source bucket name of the log record
+
+    Returns:
+        str: The bare object key
+    """
+    prefix = f"/{source_bucket}/"
+    if object_key.startswith(prefix):
+        return object_key[len(prefix) :]
+    return object_key
+
+
 class BucketLoggingManager:
     """
     This class facilitates MCG bucket logs management
@@ -532,7 +554,10 @@ class BucketLoggingManager:
 
         Args:
             logs (list): A list of dicts, deserialized from the JSON logs
-            expected_ops (list): A list of tuples representing operations.
+            expected_ops (list): A list of tuples representing operations,
+                                with BARE object keys (no "/<bucket>/" prefix);
+                                only the log side is normalized, so a legacy
+                                full-URI key here will never match.
                                 I.E [('PUT', 'object1'), ('GET', 'object2')]
             check_intent (bool): Whether to check for intent logs
 
@@ -551,12 +576,25 @@ class BucketLoggingManager:
             for op, obj in expected_ops:
                 expected_ops_set.add(f"{op}-{obj}-102")
 
-        # Parse the logs into a set of strings with the same format
-        logs_set = {
-            f"{log['op']}-{log['object_key']}-{log['http_status']}" for log in logs
-        }
+        # Parse the logs into a set of strings with the same format.
+        # Normalize object_key to the bare key for cross-version matching.
+        logs_set = set()
+        for log in logs:
+            normalized_key = _strip_source_bucket_prefix(
+                log["object_key"], log["source_bucket"]
+            )
+            logs_set.add(f"{log['op']}-{normalized_key}-{log['http_status']}")
 
-        return expected_ops_set.issubset(logs_set)
+        missing_ops = expected_ops_set - logs_set
+        if missing_ops:
+            # Makes a key-format mismatch distinguishable from logs that are
+            # genuinely missing (otherwise it surfaces as an opaque timeout)
+            logger.info(
+                f"{len(missing_ops)} expected log ops not found. "
+                f"Missing (up to 10): {sorted(missing_ops)[:10]}. "
+                f"Sample of received logs (up to 10): {sorted(logs_set)[:10]}"
+            )
+        return not missing_ops
 
     def _parse_log_file_str(self, log_file_str):
         """
