@@ -3230,10 +3230,10 @@ VGR_DR_STATE_LABEL = "scale.spectrum.ibm.com/dr-state"
 VGR_DR_PRIMARY_LABEL = "scale.spectrum.ibm.com/dr-primary"
 VGR_DR_PRIMARY_RELOCATED = "relocated"
 VGR_VALID_DR_STATES = (
-    "Unmounting",
-    "Unmounted",
+    "unmounting",
+    "unmounted",
     "recovering",
-    "Active",
+    "active",
     "passive",
 )
 

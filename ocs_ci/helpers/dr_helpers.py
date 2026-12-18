@@ -352,6 +352,7 @@ def relocate(
     workload_instances_shared=None,
     vm_auto_cleanup=False,
     skip_odf_cli_validation=False,
+    wait_for_relocate=True,
 ):
     """
     Initiates Relocate action to the specified cluster
@@ -369,6 +370,19 @@ def relocate(
         workload_instances_shared (list): List of workloads tied to a single DRPC using Shared Protection type
         vm_auto_cleanup (bool): If true, cleanup will not be initiated after relocate action, False otherwise.
         skip_odf_cli_validation (bool): If True, skip ODF CLI validation
+        wait_for_relocate (bool): True by default - patches the DRPC, then waits
+            for it to reach the Relocated/Relocating phase and runs the post
+            relocate cleanup/validation before returning. Pass False when
+            several DRPCs share the same underlying replication (e.g. one
+            VolumeGroupReplication backing multiple applications on IBM
+            Storage Scale), where the storage only relocates once every DRPC
+            referencing it has been patched - waiting for one DRPC's phase
+            before patching the next would deadlock. The caller is then
+            responsible for waiting on the returned DRPC object and running
+            any cleanup itself once every DRPC has been patched.
+
+    Returns:
+        DRPC: The patched DRPC object, only when wait_for_relocate is False
 
     """
     restore_index = config.cur_index
@@ -396,6 +410,10 @@ def relocate(
     assert drpc_obj.patch(
         params=relocate_params, format_type="merge"
     ), f"Failed to patch {constants.DRPC}: {drpc_obj.resource_name}"
+
+    if not wait_for_relocate:
+        config.switch_ctx(restore_index)
+        return drpc_obj
 
     logger.info(
         f"Wait for {constants.DRPC}: {drpc_obj.resource_name} to reach {constants.STATUS_RELOCATED} phase"
@@ -1661,6 +1679,16 @@ def get_backend_volumes_for_pvcs(namespace):
                 constants.CUSTOM_CEPHFS_STORAGECLASS,
             ]:
                 backend_volume = pvc_obj.get_cephfs_subvolume_name
+            else:
+                # Not a Ceph-backed storage class (e.g. Fusion Access SAN
+                # storage classes) - there is no RBD image/CephFS subvolume
+                # to track for this PVC.
+                logger.info(
+                    f"PVC {pvc_obj.name} uses storage class "
+                    f"{pvc_obj.backed_sc}, which is not Ceph-backed; "
+                    "skipping backend volume tracking"
+                )
+                continue
 
             backend_volumes.append(backend_volume)
 
@@ -1767,6 +1795,17 @@ def wait_for_backend_volume_deletion(backend_volumes, timeout=600):
     Raises:
         TimeoutExpiredError: In case backend volumes are not deleted
     """
+    if not backend_volumes or config.DEPLOYMENT.get("fusion_access"):
+        # Nothing to check, or no Ceph toolbox pod to query on Fusion Access
+        # clusters. config.RUN["cephcluster"] is not reliably populated for
+        # every cluster context in a multicluster run, so fusion_access -
+        # set directly from the ocsci-conf deployment flag - is used instead.
+        logger.info(
+            "No backend volumes to verify or no CephCluster present, "
+            "skipping backend volume deletion verification"
+        )
+        return
+
     sample = TimeoutSampler(
         timeout=timeout,
         sleep=10,
@@ -3134,6 +3173,7 @@ def do_discovered_apps_cleanup(
     vrg_name,
     skip_resource_deletion_verification=False,
     ignore_resource_not_found=False,
+    wait_for_completion=True,
     progression_timeout=300,
 ):
     """
@@ -3153,6 +3193,16 @@ def do_discovered_apps_cleanup(
                                         DR protected via ACM UI is deleted, refer DFBUGS-3706
         progression_timeout (int): Seconds to wait for DRPC progression
             WaitOnUserToCleanUp / Completed (default: 300)
+
+        wait_for_completion (bool): True by default - waits for the deleted resources (and, unless
+                                    skip_resource_deletion_verification, the VRG) to reach the expected state before
+                                    returning. Pass False when several Discovered Apps share the same underlying
+                                    replication (e.g. one VolumeGroupReplication backing multiple applications on IBM
+                                    Storage Scale), where the shared replication resource can only demote once every
+                                    application's resources have been deleted from old_primary - waiting here before
+                                    the rest have even had their deletion triggered would deadlock. The caller is then
+                                    responsible for calling wait_for_discovered_apps_cleanup_completion() for every
+                                    application once every deletion has been triggered.
 
     """
     restore_index = config.cur_index
@@ -3182,6 +3232,9 @@ def do_discovered_apps_cleanup(
         run_cmd(
             f"oc delete -k {workload_path} -n {workload_namespace} --wait=false --force "
         )
+    if not wait_for_completion:
+        config.switch_ctx(restore_index)
+        return
     if not skip_resource_deletion_verification:
         wait_for_all_resources_deletion(
             namespace=workload_namespace, discovered_apps=True, vrg_name=vrg_name
@@ -3192,6 +3245,41 @@ def do_discovered_apps_cleanup(
             timeout=progression_timeout,
         )
     config.switch_ctx(restore_index)
+
+
+def wait_for_discovered_apps_cleanup_completion(
+    drpc_name,
+    workload_namespace,
+    vrg_name,
+    old_primary,
+    skip_resource_deletion_verification=False,
+):
+    """
+    Wait for a Discovered App's cleanup, started with
+    do_discovered_apps_cleanup(..., wait_for_completion=False), to complete.
+
+    Args:
+        drpc_name (str): Name of DRPC
+        workload_namespace (str): Workload namespace
+        vrg_name (str): Name of VRG
+        old_primary (str): Name of old primary where the resources were deleted
+        skip_resource_deletion_verification (bool): See do_discovered_apps_cleanup
+
+    """
+    restore_index = config.cur_index
+    try:
+        if not skip_resource_deletion_verification:
+            config.switch_to_cluster_by_name(old_primary)
+            wait_for_all_resources_deletion(
+                namespace=workload_namespace, discovered_apps=True, vrg_name=vrg_name
+            )
+            config.switch_acm_ctx()
+            drpc_obj = DRPC(
+                namespace=constants.DR_OPS_NAMESPACE, resource_name=drpc_name
+            )
+            drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+    finally:
+        config.switch_ctx(restore_index)
 
 
 def do_discovered_apps_cleanup_multi_ns(
