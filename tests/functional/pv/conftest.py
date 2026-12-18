@@ -15,7 +15,9 @@ from ocs_ci.ocs.cluster import (
 from ocs_ci.ocs.exceptions import CommandFailed, TimeoutExpiredError
 from ocs_ci.ocs.resources import storage_cluster
 from ocs_ci.ocs.resources.pvc import PVC
-from ocs_ci.ocs.ui.page_objects.vac_page import VolumeAttributesClassUI
+from ocs_ci.ocs.ui.page_objects.volume_attributes_class import (
+    VolumeAttributesClassPage,
+)
 from ocs_ci.utility import templating, version
 from ocs_ci.utility.utils import TimeoutSampler, ceph_health_check, exec_cmd
 
@@ -149,7 +151,7 @@ def vac_factory(request):
         manifest = helpers.build_vac_manifest(name, parameters, driver)
         created.append(name)
         if via_ui:
-            VolumeAttributesClassUI().create_vac(manifest)
+            VolumeAttributesClassPage().create_vac(manifest)
         else:
             helpers.apply_manifest(manifest)
         helpers.assert_vac(name, parameters, driver)

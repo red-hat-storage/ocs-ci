@@ -1007,6 +1007,7 @@ page_nav = {
     "volumesnapshots_page": ("VolumeSnapshots", By.LINK_TEXT),
     "volumesnapshotclasses_page": ("VolumeSnapshotClasses", By.LINK_TEXT),
     "volumesnapshotcontents_page": ("VolumeSnapshotContents", By.LINK_TEXT),
+    "volumeattributesclasses_page": ("VolumeAttributesClasses", By.LINK_TEXT),
     "buckets_tab": (
         "//a[normalize-space()='Object Buckets'] "
         "| //span[normalize-space()='Object Buckets']/.. "

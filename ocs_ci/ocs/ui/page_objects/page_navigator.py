@@ -309,6 +309,27 @@ class PageNavigator(BaseUI):
             locator=self.page_nav["volumesnapshotclasses_page"], enable_screenshot=False
         )
 
+    def navigate_volumeattributesclasses_page(self):
+        """
+        Navigate to Volume Attributes Classes Page
+
+        Returns:
+            VolumeAttributesClassPage: Volume Attributes Classes page object
+
+        """
+        logger.info("Navigate to Volume Attributes Classes Page")
+        self.choose_expanded_mode(mode=True, locator=self.page_nav["Storage"])
+        self.do_click(
+            locator=self.page_nav["volumeattributesclasses_page"],
+            enable_screenshot=False,
+        )
+
+        from ocs_ci.ocs.ui.page_objects.volume_attributes_class import (
+            VolumeAttributesClassPage,
+        )
+
+        return VolumeAttributesClassPage()
+
     def navigate_volumesnapshotcontents_page(self):
         """
         Navigate to Volume Snapshot Contents Page

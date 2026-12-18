@@ -3,40 +3,39 @@ import re
 
 import yaml
 
-from ocs_ci.ocs.ocp import get_ocp_url
-from ocs_ci.ocs.ui.base_ui import BaseUI, SeleniumDriver
+from ocs_ci.ocs.ui.base_ui import SeleniumDriver
+from ocs_ci.ocs.ui.page_objects.data_foundation_tabs_common import CreateResourceForm
 
 logger = logging.getLogger(__name__)
 
-VAC_CREATE_PATH = "/k8s/cluster/storage.k8s.io~v1~VolumeAttributesClass/~new"
 SET_EDITOR_TEXT_JS = "window.monaco.editor.getModels()[0].setValue(arguments[0]);"
 
 
-class VolumeAttributesClassUI(BaseUI):
+class VolumeAttributesClassPage(CreateResourceForm):
     """
-    Page object to create a VolumeAttributesClass from the OCP console
-    YAML editor.
+    Page object of the VolumeAttributesClasses page under the Storage menu of
+    the OCP console.
     """
 
     def create_vac(self, manifest):
         """
-        Create a VolumeAttributesClass through the console "Create" YAML page.
+        Create a VolumeAttributesClass through the console YAML editor.
 
         Args:
             manifest (dict): VolumeAttributesClass manifest to submit
 
         Returns:
-            VolumeAttributesClassUI: The page object, to allow chaining
+            VolumeAttributesClassPage: The page object, to allow chaining
         """
         name = manifest["metadata"]["name"]
         logger.info(f"Create VolumeAttributesClass {name} via the console YAML editor")
-        driver = SeleniumDriver()
-        driver.get(f"{get_ocp_url().strip()}{VAC_CREATE_PATH}")
-        self.page_has_loaded()
+        self.navigate_volumeattributesclasses_page()
+        logger.info("Clicking 'Create' to open the VolumeAttributesClass YAML editor")
+        self.proceed_resource_creation()
         self.wait_for_element_to_be_present(self.vac_loc["vac_yaml_editor"], timeout=60)
         logger.info("VolumeAttributesClass create page is loaded")
         logger.info(f"Setting the YAML editor content for VAC {name}")
-        driver.execute_script(SET_EDITOR_TEXT_JS, yaml.safe_dump(manifest))
+        SeleniumDriver().execute_script(SET_EDITOR_TEXT_JS, yaml.safe_dump(manifest))
         logger.info(f"YAML editor content set for VAC {name}")
         self.take_screenshot("vac_yaml_filled")
         logger.info("Clicking 'Create' to submit the VolumeAttributesClass")
