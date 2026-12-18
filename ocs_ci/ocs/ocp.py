@@ -1970,13 +1970,14 @@ def upgrade_ocp(image_path, image):
     upgrade OCP version
 
     Args:
-        image (str): image to be installed
+        image (str): image to be installed, either a tag or a sha256 checksum
         image_path (str): path to image
 
     """
+    separator = "@" if image.startswith("sha256") else ":"
     ocp = OCP()
     ocp.exec_oc_cmd(
-        f"adm upgrade --to-image={image_path}:{image} "
+        f"adm upgrade --to-image={image_path}{separator}{image} "
         f"--allow-explicit-upgrade --force "
     )
     log.info(f"Upgrading OCP to version: {image} ")
