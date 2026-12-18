@@ -7,6 +7,7 @@ Code in this module Supports monitoring test cases dealing with OCS metrics.
 
 from datetime import datetime
 import logging
+from collections import namedtuple
 
 from ocs_ci.ocs import constants
 
@@ -365,4 +366,82 @@ provider_metrics = (
     "ocs_storage_client_last_heartbeat",
     "ocs_storage_provider_operator_version",
     "ocs_storage_client_operator_version",
+)
+
+
+CrStatusPhase = namedtuple(
+    "CrStatusPhase", ["kind", "metric", "alert", "severity", "healthy_value"]
+)
+
+CR_STATUS_PHASES = (
+    CrStatusPhase(
+        "CephBlockPool",
+        "ocs_cephblockpool_status_phase",
+        "OCSCephBlockPoolPhaseFailure",
+        "warning",
+        3,
+    ),
+    CrStatusPhase(
+        "CephBlockPoolRadosNamespace",
+        "ocs_cephblockpoolradosnamespace_status_phase",
+        "OCSCephBlockPoolRadosNamespacePhaseFailure",
+        "warning",
+        3,
+    ),
+    CrStatusPhase(
+        "CephFilesystem",
+        "ocs_cephfilesystem_status_phase",
+        "OCSCephFilesystemPhaseFailure",
+        "warning",
+        3,
+    ),
+    CrStatusPhase(
+        "CephFilesystemSubVolumeGroup",
+        "ocs_cephfilesystemsubvolumegroup_status_phase",
+        "OCSCephFilesystemSubVolumeGroupPhaseFailure",
+        "warning",
+        3,
+    ),
+    CrStatusPhase(
+        constants.CEPH_CLUSTER,
+        "ocs_cephcluster_status_phase",
+        "OCSCephClusterPhaseFailure",
+        "critical",
+        3,
+    ),
+    CrStatusPhase(
+        constants.CEPHNFS,
+        "ocs_cephnfs_status_phase",
+        "OCSCephNFSPhaseFailure",
+        "warning",
+        1,
+    ),
+    CrStatusPhase(
+        constants.CEPHNVMEOFGATEWAY,
+        "ocs_cephnvmeofgateway_status_phase",
+        "OCSCephNVMeOFGatewayPhaseFailure",
+        "warning",
+        1,
+    ),
+    CrStatusPhase(
+        constants.CEPHRBDMIRROR,
+        "ocs_cephrbdmirror_status_phase",
+        "OCSCephRBDMirrorPhaseFailure",
+        "warning",
+        1,
+    ),
+    CrStatusPhase(
+        constants.CEPHOBJECTSTOREUSER,
+        "ocs_cephobjectstoreuser_status_phase",
+        "OCSCephObjectStoreUserPhaseFailure",
+        "warning",
+        1,
+    ),
+    CrStatusPhase(
+        constants.NOOBAA_KIND,
+        "ocs_noobaa_status_phase",
+        "OCSNooBaaPhaseFailure",
+        "critical",
+        5,
+    ),
 )

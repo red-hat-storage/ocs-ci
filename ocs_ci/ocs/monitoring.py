@@ -467,3 +467,32 @@ def validate_no_prometheus_rule_failures(threading_lock=None):
 
     logger.info(f"prometheus rule failures check: {test_results}")
     return all(test_results.values())
+
+
+def get_cr_status_phase_metrics(prometheus, namespace=None):
+    """
+    Retrieve CR status phase metrics from Prometheus.
+
+    Args:
+        prometheus (PrometheusAPI): Prometheus API instance
+        namespace (str): Optional namespace to filter metrics (default: None)
+
+    Returns:
+        dict: Dictionary mapping metric names to query results.
+            Values are either:
+            - A list of series (query succeeded, metric may or may not exist)
+            - None (query failed due to exception)
+
+    """
+    result = {}
+    for cr in metrics.CR_STATUS_PHASES:
+        try:
+            query = cr.metric
+            if namespace:
+                query = f'{query}{{namespace="{namespace}"}}'
+            series = prometheus.query(query)
+            result[cr.metric] = series
+        except Exception as e:
+            logger.warning(f"Failed to query {cr.metric}: {e}")
+            result[cr.metric] = None
+    return result
