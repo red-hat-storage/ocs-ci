@@ -276,6 +276,7 @@ def failover(
     discovered_apps=False,
     old_primary=None,
     skip_odf_cli_validation=False,
+    wait_for_failover=True,
 ):
     """
     Initiates Failover action to the specified cluster
@@ -290,6 +291,19 @@ def failover(
         old_primary (str): Name of cluster where workload were running
         skip_odf_cli_validation (bool): If True, skip ODF CLI validation
             (e.g. when the primary cluster is down and unreachable)
+        wait_for_failover (bool): True by default - patches the DRPC, then
+            waits for it to reach the FailedOver phase and runs the ODF CLI
+            validation before returning. Pass False when several DRPCs share
+            the same underlying replication (e.g. one VolumeGroupReplication
+            backing multiple applications on IBM Storage Scale), where
+            waiting for one DRPC's phase before patching the next could
+            deadlock if the primary site is down - see
+            :func:`ocs_ci.helpers.fusionaccess_dr_helpers.failover_apps`. The
+            caller is then responsible for waiting on the returned DRPC
+            object once every application has been patched.
+
+    Returns:
+        DRPC: The patched DRPC object, only when wait_for_failover is False
 
     """
     restore_index = config.cur_index
@@ -317,6 +331,10 @@ def failover(
     assert drpc_obj.patch(
         params=failover_params, format_type="merge"
     ), f"Failed to patch {constants.DRPC}: {drpc_obj.resource_name}"
+
+    if not wait_for_failover:
+        config.switch_ctx(restore_index)
+        return drpc_obj
 
     logger.info(
         f"Wait for {constants.DRPC}: {drpc_obj.resource_name} to reach {constants.STATUS_FAILEDOVER} phase"
