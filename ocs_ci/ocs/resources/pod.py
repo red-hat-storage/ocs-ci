@@ -1136,6 +1136,28 @@ def get_noobaa_core_pod():
     return get_noobaa_core_pods()[0]
 
 
+def get_noobaa_bg_workers_pods(namespace=None):
+    """
+    Fetch all NooBaa background-worker pods in the cluster namespace.
+
+    The dedicated noobaa-bg-workers statefulset hosts the background workers
+    that used to run inside the noobaa-core pod.
+
+    Args:
+        namespace (str): Namespace to search. Defaults to the configured
+            cluster namespace.
+
+    Returns:
+        list: List of NooBaa bg-workers Pod objects
+
+    """
+    namespace = namespace or config.ENV_DATA["cluster_namespace"]
+    bg_workers_pods = get_pods_having_label(
+        label=constants.NOOBAA_BG_WORKERS_POD_LABEL, namespace=namespace
+    )
+    return [Pod(**bg_worker_pod) for bg_worker_pod in bg_workers_pods]
+
+
 def get_active_core_pod(core_pods=None, namespace=None):
     """
     Identify the active (leader) NooBaa core pod from the leader-election lease.
