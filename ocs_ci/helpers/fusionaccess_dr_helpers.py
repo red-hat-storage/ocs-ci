@@ -683,6 +683,191 @@ def cleanup_released_pvs(apps):
         )  # IgnoreDeprecation
 
 
+def failover_apps(apps):
+    """
+    Fail over every protected application to the secondary site at once.
+
+    Every application protected in a Fusion Access Metro-DR cycle shares the
+    same underlying IBM Storage Scale filesystem/global VGR, which only
+    promotes the secondary site to Primary once every DRPC referencing it has
+    requested Failover - waiting for one application's DRPC to reach the
+    FailedOver phase before patching the next would deadlock forever if the
+    primary site is down (see :func:`ocs_ci.helpers.dr_helpers.failover`'s
+    ``wait_for_failover``). Every DRPC is therefore patched to Failover first,
+    and only then are they waited on - the same pattern used by
+    :func:`relocate_dr_apps` for Relocate.
+
+    Once every DRPC reaches the FailedOver phase, this verifies the global
+    VGR(s) on the recovery site were created and promoted to Primary (both
+    spec and status, set by CNSA automatically) with the filesystem mounted,
+    and that every application's resources are running there.
+
+    Args:
+        apps (list): List of FusionAccessDRApp instances
+
+    Returns:
+        str: Name of the cluster the applications failed over to
+
+    """
+    old_primary = get_app_primary_cluster(apps[0])
+    recovery_cluster = get_app_secondary_cluster(apps[0])
+    logger.info(
+        f"Failing over {len(apps)} applications from {old_primary} to "
+        f"{recovery_cluster}"
+    )
+
+    drpc_objs = {}
+    for app in apps:
+        logger.info(f"Initiating failover of application {app} to {recovery_cluster}")
+        failover_kwargs = dict(
+            failover_cluster=recovery_cluster,
+            namespace=app.namespace,
+            workload_type=app.workload_type,
+            workload_placement_name=app.placement_name,
+            skip_odf_cli_validation=True,
+            wait_for_failover=False,
+        )
+        if app.is_discovered_app:
+            failover_kwargs.update(
+                discovered_apps=True,
+                old_primary=old_primary,
+            )
+        drpc_objs[app] = dr_helpers.failover(**failover_kwargs)
+
+    logger.info(
+        f"Waiting for every DRPC to reach the {constants.STATUS_FAILEDOVER} phase"
+    )
+    for app, drpc_obj in drpc_objs.items():
+        drpc_obj.wait_for_phase(constants.STATUS_FAILEDOVER, timeout=360, sleep=10)
+
+    logger.info(
+        f"Verifying the global VGR(s) on {recovery_cluster} were promoted to Primary"
+    )
+    config.switch_to_cluster_by_name(recovery_cluster)
+    vgrs = get_global_vgrs()
+    assert vgrs, f"No global VGR found on {recovery_cluster} after the failover"
+    for vgr in vgrs:
+        vgr_name = vgr["metadata"]["name"]
+        fs_name = vgr["spec"]["volumeGroupReplicationClassName"]
+        retry(AssertionError, tries=40, delay=15, backoff=1)(
+            verify_vgr_replication_state
+        )(vgr_name, constants.VGR_STATE_PRIMARY)
+        retry(AssertionError, tries=40, delay=15, backoff=1)(verify_vgr_labels)(
+            vgr_name, dr_state="active", dr_primary=None
+        )
+        mounted = is_filesystem_mounted(fs_name)
+        logger.assertion(
+            f"Filesystem {fs_name} on {recovery_cluster} after failover: "
+            f"mounted={mounted}"
+        )
+        assert mounted, (
+            f"Filesystem {fs_name} on {recovery_cluster} is not mounted after "
+            f"the failover"
+        )
+
+    logger.info(
+        f"Verifying all application resources are running on {recovery_cluster}"
+    )
+    for app in apps:
+        verify_app_resources_created(app)
+
+    logger.info(
+        f"Verifying every DRPC reports the {constants.STATUS_CLEANING_UP} progression"
+    )
+    # Progression cannot reach Completed yet - that requires old_primary's
+    # resources to be cleaned up, which requires it to be reachable again
+    # (see cleanup_old_primary_after_failover()) - but it should still have
+    # moved past the FailedOver phase into this pending cleanup state,
+    # confirming Ramen is proceeding as expected rather than stuck elsewhere.
+    for app, drpc_obj in drpc_objs.items():
+        drpc_obj.wait_for_progression_status(
+            status=constants.STATUS_CLEANING_UP, timeout=300, sleep=10
+        )
+
+    return recovery_cluster
+
+
+def cleanup_old_primary_after_failover(apps, old_primary):
+    """
+    Demote the old primary site after a failover and clean up its resources.
+
+    Must be called only once old_primary is reachable again (e.g. once its
+    nodes are back up after a Failover test that had powered it down).
+
+    Every application protected in a Fusion Access Metro-DR cycle shares the
+    same underlying IBM Storage Scale filesystem/global VGR, which only
+    demotes once every Discovered App's resources have been deleted from
+    old_primary - the deletion is therefore triggered for every Discovered
+    App first, without waiting for it to complete, before any of them are
+    waited on - the same pattern used by :func:`relocate_dr_apps`.
+
+    RamenDR/CNSA then demote the global VGR(s) on old_primary to Secondary;
+    their status.state is patched manually (the csi-addons-controller-manager
+    is scaled to 0 in this environment - see :func:`update_vgr_status_state`)
+    and the filesystem is confirmed to unmount. Finally, every application's
+    resources are confirmed removed from old_primary and the Released PVs
+    left behind by a known CNSA bug are cleaned up.
+
+    Args:
+        apps (list): List of FusionAccessDRApp instances
+        old_primary (str): Name of the cluster that was primary before the
+            failover
+
+    """
+    discovered_apps = [app for app in apps if app.is_discovered_app]
+
+    logger.info(f"Triggering the Discovered Apps cleanup on {old_primary}")
+    for app in discovered_apps:
+        # wait_for_completion=False: every Discovered App here shares the
+        # same underlying global VGR/filesystem, which only demotes once
+        # every application's resources have been deleted from old_primary -
+        # waiting on one before the rest have even been triggered would
+        # deadlock. See relocate_dr_apps() for the same pattern.
+        dr_helpers.do_discovered_apps_cleanup(
+            drpc_name=app.placement_name,
+            old_primary=old_primary,
+            workload_namespace=app.workload.workload_namespace,
+            workload_dir=app.workload.workload_dir,
+            vrg_name=app.workload.discovered_apps_placement_name,
+            wait_for_completion=False,
+        )
+
+    logger.info(
+        f"Verifying RamenDR demotes the global VGR(s) on {old_primary} to "
+        f"Secondary and that the filesystem unmounts"
+    )
+    config.switch_to_cluster_by_name(old_primary)
+    for vgr in get_global_vgrs():
+        vgr_name = vgr["metadata"]["name"]
+        fs_name = vgr["spec"]["volumeGroupReplicationClassName"]
+        retry(AssertionError, tries=40, delay=15, backoff=1)(
+            assert_vgr_spec_replication_state
+        )(vgr_name, constants.VGR_STATE_SECONDARY)
+        retry(AssertionError, tries=40, delay=15, backoff=1)(verify_vgr_labels)(
+            vgr_name, dr_state="unmounted", dr_primary=None
+        )
+        logger.info(
+            f"Manually set status.state of VGR {vgr_name} on {old_primary} "
+            f"to Secondary"
+        )
+        update_vgr_status_state(vgr_name, state=constants.VGR_STATE_SECONDARY)
+        verify_vgr_replication_state(vgr_name, constants.VGR_STATE_SECONDARY)
+        mounted = is_filesystem_mounted(fs_name)
+        logger.assertion(
+            f"Filesystem {fs_name} on {old_primary} after failover: "
+            f"mounted={mounted}"
+        )
+        assert not mounted, (
+            f"Filesystem {fs_name} on {old_primary} is still mounted after "
+            f"it was demoted to Secondary"
+        )
+
+    logger.info(f"Verifying that the applications have been deleted from {old_primary}")
+    for app in apps:
+        verify_app_resources_deleted(app)
+    cleanup_released_pvs(apps)
+
+
 def initiate_relocate_app(app):
     """
     Patch the DRPC of a single application to Relocate, without waiting for
@@ -712,6 +897,14 @@ def initiate_relocate_app(app):
         workload_type=app.workload_type,
         workload_placement_name=app.placement_name,
         wait_for_relocate=False,
+        # The ODF CLI's "dr validate application" targets Ceph/ODF based DR,
+        # which has nothing to check on a Fusion Access Metro-DR cluster
+        # (IBM Storage Scale). wait_for_relocate=False already makes
+        # dr_helpers.relocate() return before it would reach that call, and
+        # the Fusion Access ENV_DATA conf also sets skip_odf_cli_validation
+        # globally, but passing it explicitly here keeps this correct even if
+        # either of those changes, instead of relying on it implicitly.
+        skip_odf_cli_validation=True,
     )
     if app.is_discovered_app:
         relocate_kwargs.update(
@@ -818,7 +1011,7 @@ def relocate_dr_apps(apps, cycle):
     for vgr in get_global_vgrs():
         vgr_name = vgr["metadata"]["name"]
         retry(AssertionError, tries=10, delay=5, backoff=1)(
-            _assert_vgr_spec_replication_state
+            assert_vgr_spec_replication_state
         )(vgr_name, constants.VGR_STATE_SECONDARY)
         retry(AssertionError, tries=40, delay=15, backoff=1)(verify_vgr_labels)(
             vgr_name, dr_state="unmounted", dr_primary=None
@@ -853,18 +1046,23 @@ def relocate_dr_apps(apps, cycle):
         verify_app_resources_created(app)
     verify_vrg_data_conditions(apps, stage=f"relocation {cycle}")
 
-    verify_relocate_completed(apps, cycle)
+    verify_drpc_progression_completed(apps, stage=f"relocation {cycle}")
     verify_vgr_roles(new_primary, old_primary, stage=f"relocation {cycle}")
     return new_primary
 
 
-def verify_relocate_completed(apps, cycle):
+def verify_drpc_progression_completed(apps, stage):
     """
-    Verify the DRPC of every application reports a completed relocation.
+    Verify the DRPC of every application reports the Completed progression.
+
+    Used both after a Relocate and after a Failover's old-primary cleanup -
+    either way Ramen only reaches Completed once it is done moving/cleaning up
+    an application, so the check and its wording stay generic rather than
+    implying one or the other.
 
     Args:
         apps (list): List of FusionAccessDRApp instances
-        cycle (int): Relocation cycle number, used in log messages
+        stage (str): Test stage the check runs at, used in log messages
 
     Raises:
         AssertionError: If a DRPC does not reach the Completed progression
@@ -875,7 +1073,7 @@ def verify_relocate_completed(apps, cycle):
             drpc_obj = get_app_drpc(app)
             logger.info(
                 f"Waiting for DRPC {drpc_obj.resource_name} of application {app} to "
-                f"complete relocation cycle {cycle}"
+                f"reach the Completed progression after {stage}"
             )
             drpc_obj.wait_for_progression_status(
                 status=constants.STATUS_COMPLETED, timeout=900
@@ -1325,7 +1523,7 @@ def get_vgr_replication_state(
     return state
 
 
-def _assert_vgr_spec_replication_state(vgr_name, state):
+def assert_vgr_spec_replication_state(vgr_name, state):
     """
     Assert a VGR's ``spec.replicationState`` matches ``state``, for use with
     :func:`ocs_ci.utility.retry.retry` while CNSA/Ramen propagate the role
