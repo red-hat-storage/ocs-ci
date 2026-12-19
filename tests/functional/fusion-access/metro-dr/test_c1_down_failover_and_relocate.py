@@ -131,6 +131,12 @@ class TestFusionAccessC1DownFailoverAndRelocate:
         config.switch_to_cluster_by_name(source_site)
         source_site_nodes = node.get_node_objs()
 
+        # Rediscovering the LUNs needs both the nodes and the SAN disk(s)
+        # back - registered first (and so run last, see the other two
+        # finalizers below) so it never runs before either of those have had
+        # a chance to finish, even when the test fails partway through.
+        request.addfinalizer(discover_iscsi_luns)
+
         source_site_recovered = False
 
         def recover_source_site():
@@ -145,10 +151,14 @@ class TestFusionAccessC1DownFailoverAndRelocate:
             logger.info(f"Ensuring nodes on {source_site} are started")
             nodes_multicluster[source_site_index].start_nodes(nodes=source_site_nodes)
             config.switch_to_cluster_by_name(source_site)
-            try:
-                node.wait_for_nodes_status(timeout=600)
-            finally:
-                discover_iscsi_luns()
+            # Passing the already known node names skips
+            # wait_for_nodes_status()'s own node discovery, which only
+            # gives it a hardcoded 60s to list any node at all - too short
+            # right after a full cluster power-on, when the API server
+            # itself can take a while to come back up.
+            node.wait_for_nodes_status(
+                node_names=[n.name for n in source_site_nodes], timeout=360
+            )
             source_site_recovered = True
 
         request.addfinalizer(recover_source_site)
@@ -193,9 +203,7 @@ class TestFusionAccessC1DownFailoverAndRelocate:
         )
         data_baseline.add_data(apps, file_path="/dd_file_after_failover.txt")
 
-        logger.test_step(
-            f"Power back up the primary cluster ({source_site}) and rediscover its SAN LUNs"
-        )
+        logger.test_step(f"Power back up the primary cluster ({source_site})")
         recover_source_site()
 
         logger.test_step(
@@ -216,6 +224,9 @@ class TestFusionAccessC1DownFailoverAndRelocate:
 
         logger.test_step(f"Bring the SAN disk(s) of {source_site} back up")
         san_outage.bring_up()
+
+        logger.test_step(f"Rediscover the SAN LUNs of {source_site}")
+        discover_iscsi_luns()
 
         logger.test_step(
             f"Relocate all applications back to the primary cluster ({source_site})"

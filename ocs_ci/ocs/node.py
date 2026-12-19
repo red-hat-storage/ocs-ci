@@ -348,20 +348,13 @@ def wait_for_nodes_status(
             reached the desired state
 
     """
-    nodes_not_in_state = copy.deepcopy(node_names)
     try:
         if not node_names:
-            # Discovering the node names itself has to fit inside the
-            # caller's timeout too - a hardcoded short window here made
-            # wait_for_nodes_status(timeout=600) give up after only a
-            # fraction of that if the API server took longer than that
-            # hardcoded window to answer even one request (e.g. right after
-            # a full cluster power-on).
-            for sample in TimeoutSampler(timeout, 3, get_node_objs):
+            for sample in TimeoutSampler(60, 3, get_node_objs):
                 if sample:
                     node_names = [node.name for node in sample]
-                    nodes_not_in_state = copy.deepcopy(node_names)
                     break
+        nodes_not_in_state = copy.deepcopy(node_names)
         log.info(f"Waiting for nodes {node_names} to reach status {status}")
         for sample in TimeoutSampler(timeout, sleep, get_node_objs, nodes_not_in_state):
             for node in sample:
