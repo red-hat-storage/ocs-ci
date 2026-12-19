@@ -9,8 +9,9 @@ Access DR application wrappers and checks come from
 
 import logging
 
-from ocs_ci.ocs.exceptions import UnexpectedBehaviour
+from ocs_ci.ocs.exceptions import FlashSystemConnectionError, UnexpectedBehaviour
 from ocs_ci.utility.flashsystem import FlashSystem, get_localdisk_wwns
+from ocs_ci.utility.retry import retry
 
 logger = logging.getLogger(__name__)
 
@@ -90,14 +91,32 @@ class SanDiskOutage:
         brought back up in this same call.
 
         Raises:
-            UnexpectedBehaviour: If one or more disks could not be restored.
-                Raised only after every disk has been attempted.
+            UnexpectedBehaviour: If the array connection could not be
+                established after retrying, or if one or more disks could not
+                be restored. In the connection case, ``self.removed`` is left
+                untouched so a later call (such as the finalizer retrying
+                again) can still attempt the restore.
 
         """
         if not self.removed:
             return
+        # bring_up() is usually the last chance to undo bring_down() - e.g.
+        # when called from the finalizer - so a transient SSH hiccup here
+        # must not be allowed to abandon every recorded disk outright; retry
+        # the connection itself before giving up.
+        try:
+            retry(FlashSystemConnectionError, tries=3, delay=10, backoff=2)(
+                self.array.connect
+            )()
+        except FlashSystemConnectionError as ex:
+            raise UnexpectedBehaviour(
+                f"Could not connect to the FlashSystem array to bring the "
+                f"following SAN disk(s) back up: {list(self.removed)}; they "
+                f"remain detached: {ex}"
+            ) from ex
+
         failures = {}
-        with self.array:
+        try:
             for wwn, mappings in list(self.removed.items()):
                 try:
                     present = {m["host_name"] for m in self.array.get_mappings(wwn)}
@@ -117,6 +136,8 @@ class SanDiskOutage:
                     failures[wwn] = ex
                     continue
                 del self.removed[wwn]
+        finally:
+            self.array.disconnect()
         if failures:
             raise UnexpectedBehaviour(
                 f"Failed to bring the following SAN disk(s) back up: "
