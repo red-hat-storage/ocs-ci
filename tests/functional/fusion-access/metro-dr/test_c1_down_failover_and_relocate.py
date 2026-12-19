@@ -131,12 +131,23 @@ class TestFusionAccessC1DownFailoverAndRelocate:
         config.switch_to_cluster_by_name(source_site)
         source_site_nodes = node.get_node_objs()
 
+        def rediscover_source_site_luns():
+            # A failure earlier in teardown (e.g. recover_source_site below
+            # raising out of start_nodes) can leave the current cluster
+            # context on recovery_site, since failover_apps() switches to it
+            # and nothing switches back except recover_source_site's own
+            # success path - so this is bound to source_site explicitly
+            # rather than relying on whatever context happens to be active.
+            with config.RunWithConfigContext(source_site_index):
+                discover_iscsi_luns()
+
         # Rediscovering the LUNs needs both the nodes and the SAN disk(s)
         # back - registered first (and so run last, see the other two
         # finalizers below) so it never runs before either of those have had
         # a chance to finish, even when the test fails partway through.
-        request.addfinalizer(discover_iscsi_luns)
+        request.addfinalizer(rediscover_source_site_luns)
 
+        source_site_powered_on = False
         source_site_recovered = False
 
         def recover_source_site():
@@ -145,11 +156,20 @@ class TestFusionAccessC1DownFailoverAndRelocate:
             # before then - but not both: if it already succeeded inline,
             # the finalizer must not start the nodes again, since vSphere
             # rejects powering on a VM that is already on.
-            nonlocal source_site_recovered
+            nonlocal source_site_powered_on, source_site_recovered
             if source_site_recovered:
                 return
-            logger.info(f"Ensuring nodes on {source_site} are started")
-            nodes_multicluster[source_site_index].start_nodes(nodes=source_site_nodes)
+            if not source_site_powered_on:
+                logger.info(f"Ensuring nodes on {source_site} are started")
+                nodes_multicluster[source_site_index].start_nodes(
+                    nodes=source_site_nodes
+                )
+                # Set as soon as the power-on itself succeeds, decoupled from
+                # the Ready-wait below - otherwise a Ready-wait failure would
+                # leave source_site_recovered False and a retry would call
+                # start_nodes() again on VMs that are already on, instead of
+                # just retrying the wait.
+                source_site_powered_on = True
             config.switch_to_cluster_by_name(source_site)
             # Passing the already known node names skips
             # wait_for_nodes_status()'s own node discovery, which only
