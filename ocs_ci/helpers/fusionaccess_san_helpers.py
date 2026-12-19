@@ -124,13 +124,13 @@ class SanDiskOutage:
                     if missing:
                         logger.info(f"Bringing SAN disk {wwn} back up")
                         self.array.attach_lun(wwn, mappings=missing)
-                    else:
-                        # Every host already has a mapping, but attach_lun()'s
-                        # own verify_attached() never ran for this disk in
-                        # that case - without it, a mapping left behind by a
-                        # prior failed attempt (wrong SCSI id, or volume not
-                        # online) would be reported as restored unchecked.
-                        self.array.verify_attached(wwn, mappings)
+                    # attach_lun() only verifies the (possibly partial)
+                    # `missing` subset it was given, not hosts that already
+                    # had a mapping - so without this, one of those could
+                    # have a stale mapping (wrong SCSI id, volume not online)
+                    # left over from a failed attempt and still be reported
+                    # as restored unchecked.
+                    self.array.verify_attached(wwn, mappings)
                 except Exception as ex:
                     logger.error(f"Failed to bring SAN disk {wwn} back up: {ex}")
                     failures[wwn] = ex
