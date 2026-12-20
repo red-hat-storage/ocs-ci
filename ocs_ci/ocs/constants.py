@@ -1879,6 +1879,12 @@ DRPOLICY_STATUS = "Validated"
 DRPOLICY_SUCCESS_REASONS = frozenset({"Succeeded", "Validated"})
 RDR_REPLICATION_POLICY = "async"
 RAMEN_DR_CLUSTER_OPERATOR_APP_LABEL = "app=ramen-dr-cluster"
+RAMEN_HUB_OPERATOR_APP_LABEL = "app=ramen-hub"
+# Downstream registry host used by redhat-operators catalog images
+REGISTRY_REDHAT_IO = "registry.redhat.io"
+# Suffix the downstream (redhat-operators) catalog appends to ODF/ODR CSV names.
+# The Fusion Data Foundation catalog ships the same CSVs without it.
+RHODF_CSV_SUFFIX = "-rhodf"
 RDR_OSD_MODE_GREENFIELD = "greenfield"
 RDR_OSD_MODE_BROWNFIELD = "brownfield"
 RDR_VOLSYNC_CEPHFILESYSTEM_SC = "ocs-storagecluster-cephfs-vrg"

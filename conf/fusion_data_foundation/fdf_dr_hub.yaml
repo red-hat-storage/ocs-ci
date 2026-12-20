@@ -1,0 +1,25 @@
+---
+# Fusion Data Foundation Regional-DR / Metro-DR hub configuration.
+#
+# Pass this alongside the multicluster conf when the managed clusters run FDF
+# (including HCP/ODF client clusters), e.g.:
+#
+#   run-ci ... --ocsci-conf conf/fusion_data_foundation/fdf_dr_hub.yaml
+#
+# Setting setup_fdf_catsrc_for_hub makes the deployment:
+#   1. create the FDF CatalogSource (isf-data-foundation-catalog) plus the
+#      ITMS/IDMS mirror config on the ACM hub, and subscribe
+#      odf-multicluster-orchestrator from it instead of redhat-operators.
+#      This matters because the hub's MCO CSV is what pins the
+#      token-exchange-agent image that gets pushed to every spoke; taking it
+#      from the downstream catalog yields a registry.redhat.io/odf4 digest that
+#      FDF spokes have no mirror for, and the tokenexchange addon never becomes
+#      Available (MirrorPeer then never reaches Ready).
+#   2. patch the hub 'ramen-hub-operator-config' ConfigMap so the
+#      odr-cluster-operator Subscription that Ramen pushes to the spokes points
+#      at isf-data-foundation-catalog and drops the '-rhodf' CSV suffix. FDF
+#      spokes - and all HCP client clusters - have no redhat-operators
+#      CatalogSource at all, so without this the subscription sits in
+#      ResolutionFailed forever.
+ENV_DATA:
+  setup_fdf_catsrc_for_hub: true
