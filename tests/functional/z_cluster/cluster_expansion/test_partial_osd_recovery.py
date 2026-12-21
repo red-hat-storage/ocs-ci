@@ -22,8 +22,6 @@ from ocs_ci.framework.testlib import ManageTest, skipif_ocs_version, tier4b
 from ocs_ci.helpers.partial_osd_recovery_helpers import (
     deploy_osd_prepare_interrupter,
     get_osd_dump_map,
-    get_osd_node_pvc_pv_map,
-    get_pvc_pv_uids,
     is_single_flexible_replica1_device_set,
     resume_paused_osd_prepare,
     verify_osd_prepare_retry_logs,
@@ -35,10 +33,12 @@ from ocs_ci.helpers.sanity_helpers import Sanity
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.device_classes import verify_available_pvs_for_deviceclass
 from ocs_ci.ocs.exceptions import UnexpectedBehaviour
+from ocs_ci.ocs.node import get_node_boot_id
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources import pod, storage_cluster
 from ocs_ci.ocs.resources.job import get_all_jobs
 from ocs_ci.ocs.resources.pv import get_pv_in_status
+from ocs_ci.ocs.resources.pvc import get_osd_node_pvc_pv_map, get_pvc_pv_uids
 from ocs_ci.utility.utils import TimeoutSampler
 
 log = logging.getLogger(__name__)
@@ -68,7 +68,8 @@ class TestPartialOSDRecovery(ManageTest):
 
         self.sanity_helpers = Sanity()
         sc_name = config.ENV_DATA["storage_cluster_name"]
-        sc_spec = storage_cluster.get_storage_cluster().get(sc_name)["spec"]
+        storage_cluster_obj = storage_cluster.get_storage_cluster()
+        sc_spec = storage_cluster_obj.get(sc_name)["spec"]
         if not is_single_flexible_replica1_device_set(sc_spec):
             pytest.skip("Requires one flexible LSO device set with replica 1")
         if self._has_unfinished_prepare_job():
@@ -87,7 +88,7 @@ class TestPartialOSDRecovery(ManageTest):
         self.pv_name = spare_pvs[0]["metadata"]["name"]
         self.spare_pv_uid = spare_pvs[0]["metadata"]["uid"]
         self.node = spare_pvs[0]["metadata"]["labels"][constants.HOSTNAME_LABEL]
-        self.boot_id = self._get_node_boot_id()
+        self.boot_id = get_node_boot_id(self.node)
 
         # Record baseline OSDs and PV-PVC bindings
         self.original_osds = get_osd_dump_map()
@@ -120,15 +121,6 @@ class TestPartialOSDRecovery(ManageTest):
             and not job.get("status", {}).get("succeeded")
             for job in get_all_jobs()
         )
-
-    def _get_node_boot_id(self):
-        """
-        Get the current bootID of the target worker node.
-
-        Returns:
-            str: Node bootID
-        """
-        return OCP(kind=constants.NODE).get(self.node)["status"]["nodeInfo"]["bootID"]
 
     def _verify_prepare_pod_env(self, prepare_pod):
         """
@@ -268,7 +260,7 @@ class TestPartialOSDRecovery(ManageTest):
                 )
             )
 
-    def _verify_steady_state(self, recovered_osds):
+    def _verify_workloads_and_cluster_stability_after_recovery(self, recovered_osds):
         """
         Trigger reconciliation, verify the OSD UUIDs stay unchanged, verify the
         cluster health and the application workloads data integrity.
@@ -292,7 +284,7 @@ class TestPartialOSDRecovery(ManageTest):
             time.sleep(10)
 
         self.sanity_helpers.health_check()
-        assert self._get_node_boot_id() == self.boot_id, "Target node rebooted"
+        assert get_node_boot_id(self.node) == self.boot_id, "Target node rebooted"
         assert self.original_bindings.items() <= get_osd_node_pvc_pv_map().items()
 
     def test_partial_osd_recovery_after_prepare_interruption(
@@ -323,7 +315,7 @@ class TestPartialOSDRecovery(ManageTest):
         self._verify_paused_prepare_state(prepare_pod)
 
         self._verify_wipe_flag_and_log_operator_activity(prepare_pod)
-        assert self._get_node_boot_id() == self.boot_id, "Target node rebooted"
+        assert get_node_boot_id(self.node) == self.boot_id, "Target node rebooted"
 
         # Step 4: Resume the paused prepare to allow automatic cleanup and OSD preparation
         log.info("Step 4: Resuming the paused OSD prepare")
@@ -348,4 +340,4 @@ class TestPartialOSDRecovery(ManageTest):
 
         # Step 6: Verify steady-state cluster health and application workload data integrity
         log.info("Step 6: Verifying steady-state health and workload data integrity")
-        self._verify_steady_state(recovered_osds)
+        self._verify_workloads_and_cluster_stability_after_recovery(recovered_osds)

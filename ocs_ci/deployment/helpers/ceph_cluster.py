@@ -513,6 +513,30 @@ def get_wipe_devices_from_other_clusters_flag():
     )
 
 
+def wait_for_ceph_cluster_wipe_devices_flag(value, timeout=180):
+    """
+    Wait for the ``wipeDevicesFromOtherClusters`` flag of the CephCluster CR to
+    match the expected value.
+
+    Args:
+        value (bool or None): The expected value. ``None`` means the flag is not set.
+        timeout (int): Time in seconds to wait for the flag
+
+    Raises:
+        TimeoutExpiredError: If the flag didn't reach the expected value within
+            the timeout
+
+    """
+    ceph_cluster_ocp = OCP(
+        kind=constants.CEPH_CLUSTER, namespace=config.ENV_DATA["cluster_namespace"]
+    )
+    for ceph_cluster_data in TimeoutSampler(timeout, 10, ceph_cluster_ocp.get):
+        cleanup_policy = ceph_cluster_data["items"][0]["spec"].get("cleanupPolicy", {})
+        if bool(cleanup_policy.get(constants.WIPE_DEVICES_FLAG)) == bool(value):
+            logger.info(f"CephCluster {constants.WIPE_DEVICES_FLAG} is {value}")
+            return
+
+
 def set_wipe_devices_from_other_clusters_flag(value, timeout=180):
     """
     Set the ``wipeDevicesFromOtherClusters`` flag on the StorageCluster CR and
@@ -537,20 +561,15 @@ def set_wipe_devices_from_other_clusters_flag(value, timeout=180):
         }
     }
     logger.info(f"Setting StorageCluster {constants.WIPE_DEVICES_FLAG} to {value}")
-    assert get_storage_cluster().patch(
+    storage_cluster_obj = get_storage_cluster()
+    patched = storage_cluster_obj.patch(
         resource_name=constants.DEFAULT_STORAGE_CLUSTER,
         params=json.dumps(patch),
         format_type="merge",
-    ), f"Failed to set {constants.WIPE_DEVICES_FLAG} on the StorageCluster"
-
-    ceph_cluster = OCP(
-        kind=constants.CEPH_CLUSTER, namespace=config.ENV_DATA["cluster_namespace"]
     )
-    for ceph_cluster_data in TimeoutSampler(timeout, 10, ceph_cluster.get):
-        cleanup_policy = ceph_cluster_data["items"][0]["spec"].get("cleanupPolicy", {})
-        if bool(cleanup_policy.get(constants.WIPE_DEVICES_FLAG)) == bool(value):
-            logger.info(f"CephCluster {constants.WIPE_DEVICES_FLAG} is {value}")
-            return
+    assert patched, f"Failed to set {constants.WIPE_DEVICES_FLAG} on the StorageCluster"
+
+    wait_for_ceph_cluster_wipe_devices_flag(value, timeout)
 
 
 def verify_no_wipe_devices_from_other_clusters():

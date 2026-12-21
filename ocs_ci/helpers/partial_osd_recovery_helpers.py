@@ -12,10 +12,10 @@ import re
 from ocs_ci.framework import config
 from ocs_ci.helpers import helpers
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.cluster import CephCluster, exec_ceph_osd_tree_with_retry
+from ocs_ci.ocs.cluster import CephCluster, verify_osd_under_node_in_osd_tree
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources import pod, storage_cluster
-from ocs_ci.ocs.resources.pvc import get_deviceset_pvcs
+from ocs_ci.ocs.resources.pvc import get_osd_node_pvc_pv_map
 from ocs_ci.utility import templating
 from ocs_ci.utility.utils import TimeoutSampler
 
@@ -36,9 +36,8 @@ def deploy_osd_prepare_interrupter(node_name, namespace=None):
         Pod: The deployed interrupter Pod resource object
     """
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
-    ceph_cluster = OCP(kind=constants.CEPH_CLUSTER, namespace=namespace).get()["items"][
-        0
-    ]
+    ceph_cluster_ocp = OCP(kind=constants.CEPH_CLUSTER, namespace=namespace)
+    ceph_cluster_data = ceph_cluster_ocp.get()["items"][0]
     with open(constants.OSD_PREPARE_INTERRUPTER_SCRIPT) as script_file:
         script = script_file.read()
     pod_name = helpers.create_unique_resource_name("osd-interrupter", "pod")
@@ -47,15 +46,19 @@ def deploy_osd_prepare_interrupter(node_name, namespace=None):
         pod_name=pod_name,
         namespace=namespace,
         node_name=node_name,
-        image=ceph_cluster["spec"]["cephVersion"]["image"],
-        script=script,
+        image=ceph_cluster_data["spec"]["cephVersion"]["image"],
     )
+    pod_data["spec"]["containers"][0]["command"] = ["sh", "-c", script]
 
     log.info(f"Deploying OSD prepare interrupter pod {pod_name} on node {node_name}")
     resource = helpers.create_resource(**pod_data)
-    resource.ocp.wait(pod_name, condition="Ready", timeout=120)
-    interrupter_pod = pod.get_pod_obj(pod_name, namespace)
-    wait_for_interrupter_state(pod_name, "armed", namespace=namespace)
+    try:
+        resource.ocp.wait(pod_name, condition="Ready", timeout=120)
+        interrupter_pod = pod.get_pod_obj(pod_name, namespace)
+        wait_for_interrupter_state(pod_name, "armed", namespace=namespace)
+    except Exception:
+        resource.delete()
+        raise
     return interrupter_pod
 
 
@@ -129,58 +132,9 @@ def get_osd_dump_map():
     Returns:
         dict[int, str]: Dict mapping OSD ID (int) to OSD UUID (str)
     """
-    osd_dump = pod.get_ceph_tools_pod().exec_ceph_cmd("ceph osd dump")
+    ceph_tools_pod = pod.get_ceph_tools_pod()
+    osd_dump = ceph_tools_pod.exec_ceph_cmd("ceph osd dump")
     return {osd["osd"]: osd["uuid"] for osd in osd_dump["osds"]}
-
-
-def get_pvc_pv_uids(pvc_obj):
-    """
-    Get the UIDs of a PVC and of its backing PV.
-
-    Args:
-        pvc_obj (PVC): The PVC object
-
-    Returns:
-        tuple: The PVC UID and the PV UID
-    """
-    return (
-        pvc_obj.get()["metadata"]["uid"],
-        pvc_obj.backed_pv_obj.get()["metadata"]["uid"],
-    )
-
-
-def get_osd_node_pvc_pv_map():
-    """
-    Map the OSD IDs to the node name of their OSD pod and the UIDs of their PVC and PV.
-
-    Returns:
-        dict[int, tuple[str, str, str]]: Mapping of OSD ID to (node_name, pvc_uid, pv_uid)
-    """
-    uids_per_pvc = {pvc.name: get_pvc_pv_uids(pvc) for pvc in get_deviceset_pvcs()}
-    osd_map = {}
-    for osd_pod in pod.get_osd_pods():
-        osd_id = int(pod.get_osd_pod_id(osd_pod))
-        node_name = pod.get_pod_node(osd_pod).name
-        pvc_name = osd_pod.data["metadata"]["labels"][constants.CEPH_ROOK_IO_PVC_LABEL]
-        osd_map[osd_id] = (node_name, *uids_per_pvc[pvc_name])
-    return osd_map
-
-
-def verify_osd_under_node_in_osd_tree(osd_id, node_name):
-    """
-    Verify that the OSD is located under the node in the ceph osd tree.
-
-    Args:
-        osd_id (int): The OSD ID
-        node_name (str): The expected node name
-
-    Raises:
-        AssertionError: If the OSD is not found under the node in the ceph osd tree
-    """
-    tree = exec_ceph_osd_tree_with_retry()["nodes"]
-    assert any(
-        n["name"] == node_name and osd_id in n.get("children", []) for n in tree
-    ), f"New OSD {osd_id} not found under node {node_name} in ceph osd tree"
 
 
 def verify_osd_prepare_retry_logs(logs, encrypted=False):
@@ -193,31 +147,43 @@ def verify_osd_prepare_retry_logs(logs, encrypted=False):
         logs (str): Complete logs from the OSD prepare pod
         encrypted (bool): Whether the OSD device is encrypted
     """
-    decision = re.search(
+    unreadable_label_match = re.search(
         r'device "([^"]+)" has a ceph signature but no readable bluestore label', logs
     )
-    assert decision, "No unreadable label decision found in target prepare logs"
-    wipes = list(
+    assert (
+        unreadable_label_match
+    ), "No unreadable label decision found in target prepare logs"
+    unreadable_label_device = unreadable_label_match[1]
+
+    wipe_matches = list(
         re.finditer(
             r'wiping \S+ device "([^"]+)" so that the OSD can be prepared again', logs
         )
     )
     assert (
-        len(wipes) == 1 and wipes[0][1] == decision[1]
-    ), f"Expected exactly 1 wipe decision for device {decision[1]}, found: {wipes}"
+        len(wipe_matches) == 1 and wipe_matches[0][1] == unreadable_label_device
+    ), f"Expected exactly 1 wipe decision for device {unreadable_label_device}, found: {wipe_matches}"
+    wipe_match = wipe_matches[0]
+
+    logs_before_unreadable_label = logs[: unreadable_label_match.start()]
+    logs_between_unreadable_label_and_wipe = logs[
+        unreadable_label_match.end() : wipe_match.start()
+    ]
+    logs_after_wipe = logs[wipe_match.end() :]
+
     assert (
-        decision.end() < wipes[0].start()
+        unreadable_label_match.end() < wipe_match.start()
     ), "Wipe log appeared before unreadable label decision"
     assert (
-        "raw prepare" in logs[wipes[0].end() :]
+        "raw prepare" in logs_after_wipe
     ), "No raw prepare found after wipe in prepare logs"
     if encrypted:
         assert re.search(
-            r"cryptsetup .*open", logs[: decision.start()], re.I
+            r"cryptsetup .*open", logs_before_unreadable_label, re.I
         ), "No cryptsetup open command found before decision in encrypted prepare logs"
         assert re.search(
             r"cryptsetup .*close|dmsetup remove",
-            logs[decision.end() : wipes[0].start()],
+            logs_between_unreadable_label_and_wipe,
             re.I,
         ), "No cryptsetup close/dmsetup remove command found between decision and wipe"
     log.info("Verified automatic wipe and prepare retry path in prepare pod logs")
@@ -294,7 +260,8 @@ def verify_osd_recovery(
         timeout=180,
         sleep=10,
     )
-    new_osd_binding = get_osd_node_pvc_pv_map()[new_osd_id]
+    osd_node_pvc_pv_map = get_osd_node_pvc_pv_map()
+    new_osd_binding = osd_node_pvc_pv_map[new_osd_id]
     assert new_osd_binding == (target_node, claim_uid, spare_pv_uid), (
         f"New OSD {new_osd_id} is bound to (node, PVC UID, PV UID) {new_osd_binding}, "
         f"expected {(target_node, claim_uid, spare_pv_uid)}"

@@ -36,7 +36,7 @@ done
 # Pause the provisioner and ceph-volume, then terminate the OSD mkfs and ceph-volume
 pkill -STOP -f "$PROVISION"
 kill -STOP "$VOLUME_PID"
-pkill -KILL -f "$MKFS"
+pkill -KILL -f "$MKFS" || true
 kill -KILL "$VOLUME_PID"
 report paused
 
