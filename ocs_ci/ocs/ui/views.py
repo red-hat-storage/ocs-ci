@@ -3945,8 +3945,24 @@ virtualmachine = {
         "//input[@id='vm-name']",
         By.XPATH,
     ),
+    "vm_location_edit_button": (
+        "//button[@data-test-id='vm-creation-location-edit-btn']",
+        By.XPATH,
+    ),
+    "vm_location_project_dropdown": (
+        "//button[@data-test='namespace-dropdown-menu-toggle']",
+        By.XPATH,
+    ),
+    "vm_location_project_search_input": (
+        "//input[@data-test='dropdown-text-filter']",
+        By.XPATH,
+    ),
+    "vm_location_project_option_tmpl": (
+        "//button[normalize-space()='{namespace}']",
+        By.XPATH,
+    ),
     "creation_wizard_next": (
-        "//button[normalize-space(.)='Next']",
+        "//button[normalize-space()='Next']",
         By.XPATH,
     ),
     "guest_os_other_linux": (
@@ -3978,15 +3994,15 @@ virtualmachine = {
         By.XPATH,
     ),
     "boot_volume_centos_stream_options": (
-        "//td[starts-with(normalize-space(.), 'centos-stream')]",
+        "//td[starts-with(normalize-space(), 'centos-stream')]",
         By.XPATH,
     ),
     "boot_volume_row_by_name_tmpl": (
-        "//td[normalize-space(.)='{volume_name}']",
+        "//td[normalize-space()='{volume_name}']",
         By.XPATH,
     ),
     "customization_storage_tab": (
-        "//*[@role='tab' and normalize-space(.)='Storage']",
+        "//button[@data-test-id='vm-configuration-storage']",
         By.XPATH,
     ),
     "rootdisk_kebab_button": (
@@ -3994,16 +4010,15 @@ virtualmachine = {
         By.XPATH,
     ),
     "rootdisk_kebab_edit": (
-        "//li//button[normalize-space(.)='Edit']",
+        "//button[normalize-space()='Edit']",
         By.XPATH,
     ),
     "edit_disk_storageclass_dropdown": (
-        "//*[@data-test-id='storage-class-select']//button",
+        "//*[@role='dialog']//button[.//span[contains(@class,'co-m-resource-storageclass')]]",
         By.XPATH,
     ),
     "edit_disk_storageclass_vm_option": (
-        "//button[@role='option'][contains(@id,'-vm') and "
-        "substring(@id, string-length(@id)-2) = '-vm']",
+        "//button[substring(@id, string-length(@id)-2)='-vm']",
         By.XPATH,
     ),
     "sc_resource_name_span": (
@@ -4011,11 +4026,11 @@ virtualmachine = {
         By.XPATH,
     ),
     "edit_disk_save_button": (
-        "//*[@role='dialog']//button[normalize-space(.)='Save']",
+        "//*[@role='dialog']//button[@data-test='save-button']",
         By.XPATH,
     ),
     "create_vm_submit_button": (
-        "//button[normalize-space(.)='Create VirtualMachine']",
+        "//button[normalize-space()='Create VirtualMachine']",
         By.XPATH,
     ),
     "vm_status_running": (
@@ -4116,7 +4131,7 @@ virtualmachine = {
     ),
     # --- Add Volume (boot source) locators ---
     "boot_source_add_volume_button": (
-        "//button[normalize-space(.)='Add volume']",
+        "//button[normalize-space()='Add volume']",
         By.XPATH,
     ),
     "add_volume_source_type_dropdown": (
@@ -4128,7 +4143,7 @@ virtualmachine = {
         By.XPATH,
     ),
     "add_volume_project_dropdown": (
-        "//*[@id='pvc-project-select']//button[contains(@class,'c-menu-toggle')]",
+        "//*[@id='pvc-project-select']//button",
         By.XPATH,
     ),
     "add_volume_project_search_input": (
@@ -4136,16 +4151,15 @@ virtualmachine = {
         By.XPATH,
     ),
     "add_volume_project_option_tmpl": (
-        "//li[@data-test-id='select-option-{project}']//button[@role='option']",
+        "//li[@data-test-id='select-option-{project}']//button",
         By.XPATH,
     ),
     "add_volume_name_dropdown": (
-        "//*[@id='pvc-name-select']//button[contains(@class,'c-menu-toggle')]",
+        "//*[@id='pvc-name-select']//button",
         By.XPATH,
     ),
     "add_volume_first_centos_stream_option": (
-        "//li[@data-test-id[starts-with(.,'select-option-centos-stream')]]"
-        "//button[@role='option']",
+        "//li[starts-with(@data-test-id,'select-option-centos-stream')]//button",
         By.XPATH,
     ),
     "add_volume_destination_name_input": (
@@ -4157,16 +4171,15 @@ virtualmachine = {
         By.XPATH,
     ),
     "add_volume_storageclass_vm_option": (
-        "//li[@data-test-id[substring(.,string-length(.)-2)='-vm']]//button[@role='option']",
+        "//li[substring(@data-test-id,string-length(@data-test-id)-2)='-vm']//button",
         By.XPATH,
     ),
     "add_volume_preference_dropdown": (
-        "//button[.//span[normalize-space(.)='Select preference']]",
+        "//button[.//span[normalize-space()='Select preference']]",
         By.XPATH,
     ),
     "add_volume_preference_centos_stream_options": (
-        "//li[@data-test-id[contains(.,'VirtualMachineClusterPreference-centos.stream')]]"
-        "//button[@role='option']",
+        "//li[contains(@data-test-id,'VirtualMachineClusterPreference-centos.stream')]//button",
         By.XPATH,
     ),
     "add_volume_save_button": (
@@ -4174,7 +4187,7 @@ virtualmachine = {
         By.XPATH,
     ),
     "boot_volume_clone_in_progress": (
-        "//span[normalize-space(text())='Clone in progress']",
+        "//span[normalize-space()='Clone in progress']",
         By.XPATH,
     ),
     # --- LUN group teardown locators ---
