@@ -24,6 +24,7 @@ class Connection(object):
         password=None,
         stdout=False,
         jump_host=None,
+        timeout=None,
     ):
         """
         Initialize all required variables
@@ -36,6 +37,7 @@ class Connection(object):
             stdout (bool): output stdout to console
             jump_host (dict): configuration of jump host, if required or None
                 the dict could contain following keys: host, user, private_key, password
+            timeout (float): SSH connect timeout in seconds
 
         """
         self.host = host
@@ -43,6 +45,7 @@ class Connection(object):
         self.private_key = private_key
         self.password = password
         self.stdout = stdout
+        self.timeout = timeout
         self.jump_channel = None
         if jump_host:
             self.jump_channel = self._jump_channel(jump_host)
@@ -69,6 +72,7 @@ class Connection(object):
                     username=self.user,
                     key_filename=self.private_key,
                     sock=self.jump_channel,
+                    timeout=self.timeout,
                 )
             elif self.password:
                 client.connect(
@@ -76,6 +80,7 @@ class Connection(object):
                     username=self.user,
                     password=self.password,
                     sock=self.jump_channel,
+                    timeout=self.timeout,
                 )
         except AuthenticationException as authException:
             logger.error(f"Authentication failed: {authException}")
