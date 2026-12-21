@@ -4,7 +4,8 @@ name: "PR Checks"
 # Speed / noise goals (see tox.ini [testenv] for install details):
 # - uv pip for tox installs (fast); tox itself via `uv pip --system`
 # - Path-gate `uv sync --locked` (only when pyproject.toml / uv.lock change)
-# - Path-gate docs on 3.12 (docs/, ocs_ci/, conf/README.md, requirements-docs.txt)
+# - Path-gate docs on 3.12 (docs/, ocs_ci/, requirements-docs.txt, +
+#   symlink targets under docs/readmefiles/ resolved dynamically)
 # - Quieter logs: uv -q, tox -q, no pip freeze, collectonly summary only
 # - No coverage collection in unit tox (unused by this workflow)
 on: pull_request
@@ -73,20 +74,40 @@ jobs:
         id: docs_changes
         if: matrix.python-version == '3.12'
         run: |
-          # Gate tox -e docs:
-          # - docs/: Sphinx sources
-          # - ocs_ci/: apidoc/autodoc from package docstrings (docs/conf.py)
-          # - conf/README.md: included via docs/readmefiles/conf.README.md symlink
-          # - requirements-docs.txt: docs deps
-          # (Other conf/*.yaml files are not Sphinx inputs — only mentioned in docs.)
-          if git diff --name-only \
-            "${{ github.event.pull_request.base.sha }}" \
-            "${{ github.event.pull_request.head.sha }}" \
-            | grep -E '^(docs/|ocs_ci/|conf/README\.md$|requirements-docs\.txt$)' >/dev/null; then
-            echo "run_docs=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run_docs=false" >> "$GITHUB_OUTPUT"
+          # Gate tox -e docs on Sphinx inputs:
+          # - docs/, ocs_ci/ (apidoc), requirements-docs.txt
+          # - plus any repo paths that docs/readmefiles/* symlinks point at
+          #   (today: conf/README.md; new symlinks are picked up automatically)
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          changed="$(git diff --name-only "${base}" "${head}")"
+
+          run_docs=false
+          if echo "${changed}" | grep -E '^(docs/|ocs_ci/|requirements-docs\.txt$)' >/dev/null; then
+            run_docs=true
           fi
+
+          if [ "${run_docs}" = false ] && [ -d docs/readmefiles ]; then
+            while IFS= read -r link; do
+              [ -z "${link}" ] && continue
+              # Resolve to a path relative to the repo root (Ubuntu realpath).
+              rel="$(realpath --relative-to=. "${link}")"
+              case "${rel}" in
+                docs/*) continue ;;  # already covered by docs/
+              esac
+              while IFS= read -r path; do
+                [ -z "${path}" ] && continue
+                if [ "${path}" = "${rel}" ] || [[ "${path}" == "${rel}/"* ]]; then
+                  run_docs=true
+                  break 2
+                fi
+              done <<< "${changed}"
+            done < <(find docs/readmefiles -type l)
+          fi
+
+          echo "run_docs=${run_docs}" >> "$GITHUB_OUTPUT"
+          echo "Docs path-gate: run_docs=${run_docs}"
 
       - name: Test with tox
         env:
