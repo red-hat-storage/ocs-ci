@@ -4,7 +4,7 @@ name: "PR Checks"
 # Speed / noise goals (see tox.ini [testenv] for install details):
 # - uv pip for tox installs (fast); tox itself via `uv pip --system`
 # - Path-gate `uv sync --locked` (only when pyproject.toml / uv.lock change)
-# - Path-gate docs on 3.12 (docs/, ocs_ci/, requirements-docs.txt); background tox -q
+# - Path-gate docs on 3.12 (docs/, ocs_ci/, conf/README.md, requirements-docs.txt)
 # - Quieter logs: uv -q, tox -q, no pip freeze, collectonly summary only
 # - No coverage collection in unit tox (unused by this workflow)
 on: pull_request
@@ -73,12 +73,16 @@ jobs:
         id: docs_changes
         if: matrix.python-version == '3.12'
         run: |
-          # Gate tox -e docs: Sphinx sources, docs deps, or ocs_ci/ (apidoc
-          # + autodoc pull API pages from package docstrings — see docs/conf.py).
+          # Gate tox -e docs:
+          # - docs/: Sphinx sources
+          # - ocs_ci/: apidoc/autodoc from package docstrings (docs/conf.py)
+          # - conf/README.md: included via docs/readmefiles/conf.README.md symlink
+          # - requirements-docs.txt: docs deps
+          # (Other conf/*.yaml files are not Sphinx inputs — only mentioned in docs.)
           if git diff --name-only \
             "${{ github.event.pull_request.base.sha }}" \
             "${{ github.event.pull_request.head.sha }}" \
-            | grep -E '^(docs/|ocs_ci/|requirements-docs\.txt$)' >/dev/null; then
+            | grep -E '^(docs/|ocs_ci/|conf/README\.md$|requirements-docs\.txt$)' >/dev/null; then
             echo "run_docs=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_docs=false" >> "$GITHUB_OUTPUT"
