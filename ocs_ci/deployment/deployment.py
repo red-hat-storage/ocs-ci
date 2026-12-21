@@ -4086,7 +4086,7 @@ class MultiClusterDROperatorsDeploy(object):
     def configure_mirror_peer(self):
         # Current CTX: ACM
         # Create mirror peer
-        if config.MULTICLUSTER["multicluster_mode"] == "metro-dr":
+        if config.MULTICLUSTER["multicluster_mode"] == constants.MDR_MODE:
             mirror_peer = constants.MIRROR_PEER_MDR
         else:
             mirror_peer = constants.MIRROR_PEER_RDR
@@ -4124,7 +4124,7 @@ class MultiClusterDROperatorsDeploy(object):
         storagecluster_name = None
         provider_client_setup = config.is_provider_exist()
         if (
-            config.MULTICLUSTER["multicluster_mode"] == "metro-dr"
+            config.MULTICLUSTER["multicluster_mode"] == constants.MDR_MODE
             and provider_client_setup
         ):
             storagecluster_name = constants.DEFAULT_CLUSTERNAME
@@ -4205,7 +4205,7 @@ class MultiClusterDROperatorsDeploy(object):
                 expected_phase = "Ready"
             else:
                 expected_phase = "ExchangedSecret"
-        elif config.MULTICLUSTER["multicluster_mode"] == "metro-dr":
+        elif config.MULTICLUSTER["multicluster_mode"] == constants.MDR_MODE:
             if version.get_semantic_ocp_version_from_config() >= version.VERSION_4_22:
                 expected_phase = "Ready"
             else:
@@ -4471,7 +4471,7 @@ class MultiClusterDROperatorsDeploy(object):
             ] = constants.RDR_DR_POLICY_IBM_CLOUD_MANAGED
             dr_policy_hub_data["spec"]["schedulingInterval"] = "10m"
 
-        if config.MULTICLUSTER["multicluster_mode"] == "metro-dr":
+        if config.MULTICLUSTER["multicluster_mode"] == constants.MDR_MODE:
             if dr_policy_hub_data["metadata"]["name"] == policy_name_from_yaml:
                 dr_policy_hub_data["metadata"]["name"] = constants.MDR_DR_POLICY
             dr_policy_hub_data["spec"]["schedulingInterval"] = "0m"

@@ -2234,8 +2234,8 @@ def is_dr_scenario():
 
     """
     return ocsci_config.MULTICLUSTER.get("multicluster_mode") in (
-        "metro-dr",
-        "regional-dr",
+        constants.MDR_MODE,
+        constants.RDR_MODE,
     )
 
 

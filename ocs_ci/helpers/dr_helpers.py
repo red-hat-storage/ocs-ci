@@ -1140,7 +1140,7 @@ def wait_for_replication_resources_creation(
     )
 
     # TODO: Improve the parameter for condition
-    if config.MULTICLUSTER["multicluster_mode"] != "metro-dr":
+    if config.MULTICLUSTER["multicluster_mode"] != constants.MDR_MODE:
         # TODO: Improve the parameter for condition
         if "cephfs" in namespace:
             wait_for_resource_count(
@@ -1289,7 +1289,10 @@ def wait_for_replication_resources_deletion(
             should_exist=False,
         )
 
-    if config.MULTICLUSTER["multicluster_mode"] != "metro-dr" and not skip_vrg_check:
+    if (
+        config.MULTICLUSTER["multicluster_mode"] != constants.MDR_MODE
+        and not skip_vrg_check
+    ):
         wait_for_resource_count(
             kind=resource_kind,
             namespace=namespace,
@@ -1452,7 +1455,7 @@ def wait_for_all_resources_deletion(
                 resource_name=pvc_obj.name, timeout=timeout, sleep=5
             )
 
-    if config.MULTICLUSTER["multicluster_mode"] != "metro-dr":
+    if config.MULTICLUSTER["multicluster_mode"] != constants.MDR_MODE:
         if workload_cleanup or "cephfs" not in namespace:
             logger.info("Waiting for all PVs to be deleted")
             wait_for_resource_count(
