@@ -334,6 +334,7 @@ class ExternalCluster(object):
                 user=self.user,
                 private_key=self.ssh_key,
                 password=self.password,
+                timeout=15,
             )
             _, out, _ = rgw_conn.exec_cmd(cmd)
             daemons = json.loads(out)
@@ -377,6 +378,7 @@ class ExternalCluster(object):
                     user=self.user,
                     private_key=self.ssh_key,
                     password=self.password,
+                    timeout=15,
                 )
                 _, out, _ = rgw_conn.exec_cmd(cmd)
                 port = out.split(":")[-1]
