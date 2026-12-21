@@ -88,6 +88,11 @@ class TestDryRunFailover:
             # starts. Ramen reports them as empty while a dryRun is active.
             last_action=None,
             last_app_deployment_cluster=None,
+            # True once a real failover/relocate has landed this workload on its
+            # current cluster. For CG-CephFS that cluster then holds two snapshot
+            # sets (restored + newly replicated), so wait_for_all_resources_creation
+            # must expect 2x the PVC count. Deployed workloads hold only one set.
+            performed_dr_action=False,
         )
 
     def _check_sync_times(self, workload_info, scheduling_interval):
@@ -139,7 +144,8 @@ class TestDryRunFailover:
             f"{workload_info[4]['drpc_resource_name']}] to {cluster_b}"
         )
         failover_infos = [workload_info[i] for i in [1, 4]]
-        # Ensure main thread is in ACM context before parallel failover to avoid race conditions
+        # Safe to parallelise only because dr_helpers.failover does hub-only work here
+        # (skip_odf_cli_validation=True); ocs-ci's cluster context is global, not thread-local
         config.switch_acm_ctx()
         futures = []
         with ThreadPoolExecutor() as executor:
@@ -195,6 +201,7 @@ class TestDryRunFailover:
 
         for info in failover_infos:
             info["current_cluster"] = cluster_b
+            info["performed_dr_action"] = True
 
         # Verify data is protected before issuing Relocate (required precondition)
         self._check_sync_times([workload_info[i] for i in [2, 5]], scheduling_interval)
@@ -239,11 +246,24 @@ class TestDryRunFailover:
 
         for info in relocate_infos:
             info["current_cluster"] = cluster_b
+            info["performed_dr_action"] = True
 
         logger.info("Pre-dryRun DR states setup completed successfully")
 
     def _abort_dryrun_if_active(self, workload_info):
-        """Best-effort abort of any active dryRun on all DRPCs."""
+        """
+        Best-effort abort of any dryRun still set on the DRPCs, so the
+        workload fixtures can tear down against a clean DR state.
+
+        Triggers on spec.dryRun rather than on progression TestingFailover: a
+        test that fails between the dryRun patch and that progression leaves
+        the flag set without ever reaching it, and such a DRPC still has to be
+        rolled back.
+
+        Args:
+            workload_info (list): Workload info dicts
+
+        """
         config.switch_acm_ctx()
         for info in workload_info:
             try:
@@ -253,57 +273,54 @@ class TestDryRunFailover:
                 is_discovered = info.get("is_discovered", False)
                 # Use .get() so a pre-trigger failure in the finalizer doesn't KeyError.
                 failover_cluster = info.get("failover_cluster")
-                if (
-                    drpc_obj.get_progression_status()
-                    == constants.STATUS_TESTING_FAILOVER
-                ):
-                    logger.info(
-                        f"Aborting active dryRun on DRPC {info['drpc_resource_name']}"
-                    )
-                    drpc_obj.patch(
-                        params=drpc_obj.get_abort_dryrun_patch(
-                            last_action=info.get("last_action"),
-                            last_app_deployment_cluster=info.get(
-                                "last_app_deployment_cluster"
-                            ),
+                if not drpc_obj.log_drpc_spec_fields(context="at finalizer entry")[
+                    "dryRun"
+                ]:
+                    continue
+
+                logger.info(
+                    f"Aborting active dryRun on DRPC {info['drpc_resource_name']}"
+                )
+                drpc_obj.patch(
+                    params=drpc_obj.get_abort_dryrun_patch(
+                        last_action=info.get("last_action"),
+                        last_app_deployment_cluster=info.get(
+                            "last_app_deployment_cluster"
                         ),
-                        format_type="merge",
+                    ),
+                    format_type="merge",
+                )
+                drpc_obj.log_drpc_spec_fields(context="after finalizer dryRun abort")
+
+                # Abort deletes the dryRun copy from the failover cluster.
+                # DiscoveredApps park at WaitOnUserToCleanUp until that is done
+                # by hand; AppSet is handled by Ramen and goes to Completed.
+                if is_discovered:
+                    logger.info(
+                        f"Doing discovered apps cleanup for {info['drpc_resource_name']} "
+                        f"on {failover_cluster}"
                     )
-                    drpc_obj.log_drpc_spec_fields(
-                        context="after finalizer dryRun abort"
+                    dr_helpers.do_discovered_apps_cleanup(
+                        drpc_name=info["placement_name"],
+                        old_primary=failover_cluster,
+                        workload_namespace=info["workload_namespace"],
+                        workload_dir=info["workload"].workload_dir,
+                        vrg_name=vrg_name,
                     )
 
-                    # For discovered apps, DRPC waits at STATUS_WAITFORUSERTOCLEANUP
-                    # until user cleanup completes; AppSet goes directly to Completed
-                    if is_discovered:
-                        drpc_obj.wait_for_progression_status(
-                            constants.STATUS_WAITFORUSERTOCLEANUP, timeout=300
-                        )
-                        logger.info(
-                            f"Doing discovered apps cleanup for {info['drpc_resource_name']} "
-                            f"on {failover_cluster}"
-                        )
-                        dr_helpers.do_discovered_apps_cleanup(
-                            drpc_name=info["placement_name"],
-                            old_primary=failover_cluster,
-                            workload_namespace=info["workload_namespace"],
-                            workload_dir=info["workload"].workload_dir,
-                            vrg_name=vrg_name,
-                        )
-
-                    drpc_obj.wait_for_progression_status(
-                        constants.STATUS_COMPLETED, timeout=900
+                drpc_obj.wait_for_progression_status(
+                    constants.STATUS_COMPLETED, timeout=900
+                )
+                if failover_cluster:
+                    config.switch_to_cluster_by_name(failover_cluster)
+                    dr_helpers.wait_for_resource_state(
+                        kind=constants.VOLUME_REPLICATION_GROUP,
+                        state="secondary",
+                        namespace=vrg_namespace,
+                        resource_name=vrg_name,
+                        timeout=300,
                     )
-                    if failover_cluster:
-                        config.switch_to_cluster_by_name(failover_cluster)
-                        dr_helpers.wait_for_resource_state(
-                            kind=constants.VOLUME_REPLICATION_GROUP,
-                            state="secondary",
-                            namespace=vrg_namespace,
-                            resource_name=vrg_name,
-                            timeout=300,
-                        )
-                        config.switch_acm_ctx()
+                    config.switch_acm_ctx()
             except Exception:
                 logger.warning(
                     f"Could not abort dryRun on DRPC {info['drpc_resource_name']} during finalizer run",
@@ -325,7 +342,8 @@ class TestDryRunFailover:
         Nodes are restarted here rather than left to node_restart_teardown:
         finalizers added with request.addfinalizer run before fixture
         teardown, so without this the DRPC would be patched while its cluster
-        is still down.
+        is still down. If the cluster does not come back, returns immediately
+        rather than running work that cannot succeed without it.
 
         Args:
             workload_info (list): Workload info dicts
@@ -336,36 +354,71 @@ class TestDryRunFailover:
 
         """
         if shutdown_state:
+            cluster = shutdown_state["cluster"]
             try:
-                cluster = shutdown_state["cluster"]
                 logger.info(f"Finalizer: starting nodes of {cluster}")
+                # Switch first: start_nodes waits for NODE_READY internally and
+                # resolves node names against the current cluster context.
+                config.switch_to_cluster_by_name(cluster)
                 nodes_multicluster[shutdown_state["index"]].start_nodes(
                     shutdown_state["nodes"]
                 )
-                config.switch_to_cluster_by_name(cluster)
                 wait_for_nodes_status([node.name for node in shutdown_state["nodes"]])
-                wait_for_pods_to_be_running(timeout=720)
             except Exception:
-                logger.warning(
-                    f"Could not recover nodes of "
-                    f"{shutdown_state.get('cluster')} during finalizer run",
+                # Everything below needs this cluster reachable: a promoted
+                # DiscoveredApps DRPC parks until its workload is deleted
+                # there, and oc delete against a dead API hangs rather than
+                # failing fast. Give up now instead of spending the teardown
+                # budget on calls that cannot succeed.
+                logger.error(
+                    f"Finalizer: {cluster} did not come back online — skipping "
+                    f"dryRun promote and cleanup for all workloads",
                     exc_info=True,
+                )
+                return
+            if not wait_for_pods_to_be_running(timeout=720):
+                # Nodes are Ready so the API is usable; the DRPC work below can
+                # still run even if storage pods are lagging.
+                logger.warning(
+                    f"Finalizer: not all pods on {cluster} reached Running — "
+                    f"continuing with dryRun promote anyway"
                 )
 
         config.switch_acm_ctx()
         for info in workload_info:
             try:
                 drpc_obj: DRPC = info["drpc_obj"]
-                if (
-                    drpc_obj.get_progression_status()
-                    != constants.STATUS_TESTING_FAILOVER
-                ):
+                if not drpc_obj.log_drpc_spec_fields(context="at finalizer entry")[
+                    "dryRun"
+                ]:
                     continue
+
                 logger.info(
                     f"Promoting active dryRun on DRPC {info['drpc_resource_name']}"
                 )
                 drpc_obj.patch(params='{"spec":{"dryRun":false}}', format_type="merge")
                 drpc_obj.log_drpc_spec_fields(context="after finalizer dryRun promote")
+
+                # Promote commits a real failover, so the workload has to go
+                # from the cluster it came from. DiscoveredApps park at
+                # WaitOnUserToCleanUp until that is done by hand; without this
+                # the wait for Completed below could never be satisfied.
+                # current_cluster is only updated once a stage finishes, so it
+                # still names the old primary when a stage failed part way.
+                if info["is_discovered"]:
+                    old_primary = info.get("current_cluster")
+                    logger.info(
+                        f"Doing discovered apps cleanup for {info['drpc_resource_name']} "
+                        f"on {old_primary}"
+                    )
+                    dr_helpers.do_discovered_apps_cleanup(
+                        drpc_name=info["placement_name"],
+                        old_primary=old_primary,
+                        workload_namespace=info["workload_namespace"],
+                        workload_dir=info["workload"].workload_dir,
+                        vrg_name=info["vrg_name"],
+                    )
+
                 drpc_obj.wait_for_progression_status(
                     constants.STATUS_COMPLETED, timeout=900
                 )
@@ -430,6 +483,14 @@ class TestDryRunFailover:
                 )
         except sampler.timeout_exc_cls:
             pass
+        # TimeoutSampler swallows exceptions raised by fetch, so a namespace
+        # that cannot be read at all would otherwise surface as a misleading
+        # "nothing is terminating" with an empty list. Surface the real cause.
+        if sampler.last_exception is not None:
+            raise AssertionError(
+                f"Could not read {kind} in namespace {namespace} on {cluster} "
+                f"within {timeout}s: {sampler.last_exception!r}"
+            ) from sampler.last_exception
         raise AssertionError(
             f"{kind} deletion did not start in namespace {namespace} on "
             f"{cluster} within {timeout}s. These are neither deleted nor "
@@ -493,6 +554,107 @@ class TestDryRunFailover:
             cluster=cleanup_cluster,
             timeout=pvc_timeout,
         )
+
+    def _verify_cephfs_replication_restored(
+        self, workload_info, pvc_interface, primary_cluster, secondary_cluster
+    ):
+        """
+        Confirm the volsync replication pair is healthy again once a dryRun
+        has ended and the workloads have had time to settle.
+
+        During a dryRun both VRGs are primary, so volsync runs a
+        ReplicationSource on the dryRun cluster and that cluster has no
+        ReplicationDestination for the real primary to replicate into — no
+        sync can complete while the dryRun is active. Afterwards the pair must
+        settle back to exactly one source and one destination, which is the
+        precondition for lastGroupSyncTime advancing. Call this after the
+        post-action wait, so replication has had the same settling time the
+        sync check gets, and just before the sync check, so a pair that never
+        re-formed is named here instead of surfacing as a sync-time timeout.
+
+        Mirrors the checks the normal CephFS failover test makes after a DR
+        action (see test_failover_and_relocate.py).
+
+        Returns immediately for RBD, which replicates through
+        VolumeReplication and has no ReplicationSource/Destination resources.
+
+        Args:
+            workload_info (list): Workload info dicts
+            pvc_interface (str): CEPHBLOCKPOOL or CEPHFILESYSTEM
+            primary_cluster (str): Cluster expected to be sending
+            secondary_cluster (str): Cluster expected to be receiving
+
+        Raises:
+            TimeoutExpiredError: If either side does not reach the expected
+                replication resource counts
+
+        """
+        if pvc_interface != constants.CEPHFILESYSTEM:
+            return
+
+        logger.info("=" * 80)
+        logger.info(
+            f"Verifying CephFS replication topology restored for "
+            f"{len(workload_info)} workloads"
+        )
+        logger.info("=" * 80)
+        for info in workload_info:
+            namespace = info["workload_namespace"]
+            count = info["workload_pvc_count"]
+            primary = primary_cluster
+            secondary = secondary_cluster
+
+            logger.info(
+                f"[{info['drpc_resource_name']}] Expecting {count} "
+                f"{constants.REPLICATION_SOURCE} on {primary} and {count} "
+                f"{constants.REPLICATIONDESTINATION} on {secondary}"
+            )
+
+            # Primary: sync resumed — one ReplicationSource per PVC and no
+            # ReplicationDestination left over from any earlier role.
+            config.switch_to_cluster_by_name(primary)
+            cg_enabled = dr_helpers.is_cg_cephfs_enabled()
+            dr_helpers.wait_for_resource_count(
+                kind=constants.REPLICATION_SOURCE,
+                namespace=namespace,
+                expected_count=count,
+                timeout=900,
+            )
+            if cg_enabled:
+                dr_helpers.wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_SOURCE,
+                    namespace=namespace,
+                    should_exist=True,
+                    timeout=900,
+                )
+            dr_helpers.wait_for_replication_destinations_deletion(
+                namespace, timeout=900
+            )
+
+            # Secondary: receiving again — one ReplicationDestination per PVC
+            # and the ReplicationSource the dryRun created is gone.
+            config.switch_to_cluster_by_name(secondary)
+            cg_enabled = dr_helpers.is_cg_cephfs_enabled()
+            dr_helpers.wait_for_replication_destinations_creation(
+                count, namespace, timeout=900
+            )
+            if cg_enabled:
+                dr_helpers.wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=namespace,
+                    should_exist=True,
+                    timeout=900,
+                )
+            dr_helpers.wait_for_resource_count(
+                kind=constants.REPLICATION_SOURCE,
+                namespace=namespace,
+                expected_count=0,
+                timeout=900,
+            )
+            logger.info(
+                f"[{info['drpc_resource_name']}] CephFS replication topology "
+                f"restored: source on {primary}, destination on {secondary}"
+            )
 
     def _trigger_dryrun(self, workload_info, cluster_a, cluster_b):
         """
@@ -627,9 +789,15 @@ class TestDryRunFailover:
                 info["workload_pvc_count"],
                 info["workload_pod_count"],
                 info["workload_namespace"],
+                # The real primary is already running, so nothing here should
+                # take long. Without this the helper default of 3600s applies
+                # and a mismatch costs a full hour before it is reported.
+                timeout=900,
                 discovered_apps=is_discovered,
                 vrg_name=vrg_name if is_discovered else "",
-                performed_dr_action=True,
+                # The real primary is untouched by the dryRun, so its resource
+                # counts reflect its own DR history, not the dryRun.
+                performed_dr_action=info["performed_dr_action"],
             )
             # Explicit VRG primary assertion — both VRGs must be primary simultaneously.
             logger.info(
@@ -658,6 +826,8 @@ class TestDryRunFailover:
                 timeout=900,
                 discovered_apps=is_discovered,
                 vrg_name=vrg_name if is_discovered else "",
+                # The dryRun copy is restored from the replicated snapshots, so
+                # this cluster looks like a post-failover primary.
                 performed_dr_action=True,
             )
             logger.info(
@@ -731,59 +901,34 @@ class TestDryRunFailover:
 
         return workload_info, cluster_a, cluster_b, scheduling_interval, wait_time
 
-    def _verify_cleanup_after_dryrun_abort_or_promote(
-        self, workload_info, is_promote=False
-    ):
+    def _wait_for_cleanup_progression(self, workload_info):
         """
-        Verify the full cleanup sequence on the old primary after a dryRun is
-        either aborted or promoted.
+        Wait for every DRPC to report that cleanup has started.
+
+        Hub-only: reads DRPC progression, so it works while a managed cluster
+        is still down. AppSet DRPCs must reach Cleaning Up; DiscoveredApps
+        DRPCs must reach WaitOnUserToCleanUp and then hold there for 60 s,
+        proving Ramen does not auto-advance without user-driven cleanup.
+
+        Done for all DRPCs up front rather than per workload. They are all
+        patched together, so Ramen processes them in parallel: Cleaning Up is
+        a passing state for AppSet, and a sequential per-workload loop would
+        let later DRPCs move past it unobserved.
+
+        Leaves the context on the hub.
 
         Args:
-            workload_info: List of workload info dicts
-            is_promote (bool): True for promote (cleanup current_cluster),
-                              False for abort (cleanup failover_cluster)
+            workload_info (list): Workload info dicts
 
-        Cleanup target:
-          - Abort: failover_cluster (delete the dryRun test copy)
-          - Promote: current_cluster (delete the old production primary)
+        Raises:
+            AssertionError: If a DRPC does not reach its expected progression,
+                or a DiscoveredApps DRPC advances during the 60 s hold
 
-        Two passes over workload_info:
-
-        Pass 1 — Step 1 for all DRPCs before proceeding:
-          All DRPCs are patched simultaneously before this function is called, so Ramen
-          processes them in parallel. The intermediate progression state (Cleaning Up /
-          WaitOnUserToCleanUp) is transient — by the time a sequential loop finishes
-          Steps 2–5 for workload N, workload N+1 may have already advanced past it.
-          Checking Step 1 for all DRPCs upfront guarantees no intermediate state is missed.
-
-          Hub: wait for Cleaning Up (AppSet) or WaitOnUserToCleanUp (DiscoveredApps).
-          DiscoveredApps additionally: poll for 60 s to confirm the hold — Ramen must
-          not auto-advance to Completed without user-driven workload cleanup.
-
-        Pass 2 — Steps 2–5 per workload:
-          2. cleanup_cluster: wait_for_all_resources_deletion — pods deleted first, then
-             Ramen transitions VRG to secondary (which triggers dryRun snapshot cleanup
-             and releases PVCs), then PVCs and PVs are confirmed gone. VRG secondary is
-             asserted internally before PVC deletion, matching Ramen's actual sequence.
-          3. cleanup_cluster: VRG annotation "false" confirmed (120s).
-          4. Hub: wait for Completed (120s — expected immediately after cleanup finishes).
-          5. Hub: assert DRPC annotation test-failover-dryrun is absent — Ramen deletes
-             it (not sets to false) on the DRPC upon successful cleanup.
         """
-        # Pass 1: verify intermediate progression state for all DRPCs before
-        # any long per-workload waits can cause later DRPCs to miss their transient state.
-        action = "promote" if is_promote else "abort"
-        logger.info("=" * 80)
-        logger.info(
-            f"DRYRUN: Verifying cleanup after dryRun {action} for {len(workload_info)} workloads"
-        )
-        logger.info("=" * 80)
-
-        # Log all workloads being processed
         discovered_count = sum(1 for info in workload_info if info["is_discovered"])
         appset_count = len(workload_info) - discovered_count
         logger.info(
-            f"Pass 1: Checking progression status for {appset_count} AppSet workloads "
+            f"Checking cleanup progression for {appset_count} AppSet workloads "
             f"and {discovered_count} DiscoveredApps workloads"
         )
         for idx, info in enumerate(workload_info, 1):
@@ -796,10 +941,8 @@ class TestDryRunFailover:
         for info in workload_info:
             drpc_obj: DRPC = info["drpc_obj"]
             name = info["drpc_resource_name"]
-            is_discovered = info["is_discovered"]
 
-            # Step 1: Hub — intermediate progression state confirms cleanup has started.
-            if is_discovered:
+            if info["is_discovered"]:
                 logger.info(
                     f"Waiting for DRPC {name} in namespace {info['drpc_namespace']} "
                     f"to reach progression status: {constants.STATUS_WAITFORUSERTOCLEANUP}"
@@ -849,6 +992,60 @@ class TestDryRunFailover:
                     f"DRPC {name} in namespace {info['drpc_namespace']} "
                     f"reached {constants.STATUS_CLEANING_UP}"
                 )
+
+    def _verify_cleanup_after_dryrun_abort_or_promote(
+        self, workload_info, is_promote=False, skip_progression_check=False
+    ):
+        """
+        Verify the full cleanup sequence on the old primary after a dryRun is
+        either aborted or promoted.
+
+        Args:
+            workload_info: List of workload info dicts
+            is_promote (bool): True for promote (cleanup current_cluster),
+                              False for abort (cleanup failover_cluster)
+            skip_progression_check (bool): True when the caller already ran
+                _wait_for_cleanup_progression. Used where the cleanup cluster
+                is recovering from a shutdown and progression has to be read
+                earlier, before the long pod and Ceph waits.
+
+        Cleanup target:
+          - Abort: failover_cluster (delete the dryRun test copy)
+          - Promote: current_cluster (delete the old production primary)
+
+        Two passes over workload_info:
+
+        Pass 1 — _wait_for_cleanup_progression for all DRPCs before proceeding.
+
+        Pass 2 — Steps 2–5 per workload:
+          2. cleanup_cluster: wait_for_all_resources_deletion — pods deleted first, then
+             Ramen transitions VRG to secondary (which triggers dryRun snapshot cleanup
+             and releases PVCs), then PVCs and PVs are confirmed gone. VRG secondary is
+             asserted internally before PVC deletion, matching Ramen's actual sequence.
+          3. cleanup_cluster: VRG annotation "false" confirmed (120s).
+          4. Hub: wait for Completed (120s — expected immediately after cleanup finishes).
+          5. Hub: assert DRPC annotation test-failover-dryrun is absent — Ramen deletes
+             it (not sets to false) on the DRPC upon successful cleanup.
+        """
+        action = "promote" if is_promote else "abort"
+        logger.info("=" * 80)
+        logger.info(
+            f"DRYRUN: Verifying cleanup after dryRun {action} for {len(workload_info)} workloads"
+        )
+        logger.info("=" * 80)
+
+        # Pass 1: confirm cleanup started on every DRPC before any long
+        # per-workload wait can let a later DRPC pass its transient state
+        # unobserved. Skipped when the caller already did this.
+        if skip_progression_check:
+            logger.info(
+                "Pass 1: skipped — cleanup progression was already confirmed "
+                "by the caller"
+            )
+            config.switch_acm_ctx()
+        else:
+            logger.info("Pass 1: Checking progression status")
+            self._wait_for_cleanup_progression(workload_info)
 
         # Delete DiscoveredApps workload manifests on cleanup cluster using existing helper
         discovered_apps_to_cleanup = [
@@ -1094,11 +1291,23 @@ class TestDryRunFailover:
                 timeout=1200 if is_discovered else 900,
                 discovered_apps=is_discovered,
                 vrg_name=info["placement_name"] if is_discovered else "",
-                performed_dr_action=True,
+                performed_dr_action=info["performed_dr_action"],
             )
 
         logger.info(f"Waiting for {wait_time} minutes to run IOs after stage 1 abort")
         sleep(wait_time * 60)
+        # Abort does not move the workload: cluster_a keeps sending and
+        # cluster_b goes back to receiving.
+        self._verify_cephfs_replication_restored(
+            stage1_infos,
+            pvc_interface,
+            primary_cluster=cluster_a,
+            secondary_cluster=cluster_b,
+        )
+        if pvc_interface == constants.CEPHBLOCKPOOL:
+            dr_helpers.wait_for_mirroring_status_ok(
+                replaying_images=sum(i["workload_pvc_count"] for i in workload_info)
+            )
         self._check_sync_times(stage1_infos, scheduling_interval)
 
         # ── Stage 2: dryRun [1, 2, 4, 5] (FailedOver + Relocated on cluster_b) → cluster_a ──
@@ -1146,13 +1355,25 @@ class TestDryRunFailover:
                 timeout=1200 if is_discovered else 900,
                 discovered_apps=is_discovered,
                 vrg_name=info["placement_name"] if is_discovered else "",
-                performed_dr_action=True,
+                performed_dr_action=info["performed_dr_action"],
             )
 
         logger.info(
             f"Waiting for {wait_time} minutes to run IOs and verify final sync times"
         )
         sleep(wait_time * 60)
+        # Abort does not move the workload: cluster_b keeps sending and
+        # cluster_a goes back to receiving.
+        self._verify_cephfs_replication_restored(
+            stage2_infos,
+            pvc_interface,
+            primary_cluster=cluster_b,
+            secondary_cluster=cluster_a,
+        )
+        if pvc_interface == constants.CEPHBLOCKPOOL:
+            dr_helpers.wait_for_mirroring_status_ok(
+                replaying_images=sum(i["workload_pvc_count"] for i in workload_info)
+            )
         self._check_sync_times(workload_info, scheduling_interval)
 
     @pytest.mark.parametrize(argnames=["pvc_interface"], argvalues=params)
@@ -1205,6 +1426,11 @@ class TestDryRunFailover:
             )
         )
 
+        # Promote keeps the action and failoverCluster the dryRun was started
+        # with and only clears the dryRun flag, which commits the test copy as
+        # a real failover. Used by both stages.
+        promote_params = '{"spec":{"dryRun":false}}'
+
         # ── Stage 1: dryRun [0, 3] (Deployed on cluster_a) → cluster_b, promote without shutdown ──
 
         stage1_infos = [workload_info[i] for i in [0, 3]]
@@ -1223,15 +1449,15 @@ class TestDryRunFailover:
         )
         logger.info("=" * 80)
         config.switch_acm_ctx()
-        promote_params = '{"spec":{"dryRun":false}}'
         for info in stage1_infos:
+            drpc_obj: DRPC = info["drpc_obj"]
             logger.info(
                 f"Patching DRPC {info['drpc_resource_name']} for stage 1 promote"
             )
-            assert info["drpc_obj"].patch(
+            assert drpc_obj.patch(
                 params=promote_params, format_type="merge"
             ), f"Failed to patch DRPC {info['drpc_resource_name']} for stage 1 promote"
-            info["drpc_obj"].log_drpc_spec_fields(context="after stage 1 promote")
+            drpc_obj.log_drpc_spec_fields(context="after stage 1 promote")
 
         self._verify_cleanup_after_dryrun_abort_or_promote(
             stage1_infos, is_promote=True
@@ -1252,10 +1478,23 @@ class TestDryRunFailover:
 
         for info in stage1_infos:
             info["current_cluster"] = cluster_b
+            # Promote commits the dryRun as a real failover.
+            info["performed_dr_action"] = True
 
         # Verify data protection resumed for [0, 3] after promote
         logger.info(f"Waiting for {wait_time} minutes to run IOs after stage 1 promote")
         sleep(wait_time * 60)
+        # Promote moved the workload: cluster_b now sends, cluster_a receives.
+        self._verify_cephfs_replication_restored(
+            stage1_infos,
+            pvc_interface,
+            primary_cluster=cluster_b,
+            secondary_cluster=cluster_a,
+        )
+        if pvc_interface == constants.CEPHBLOCKPOOL:
+            dr_helpers.wait_for_mirroring_status_ok(
+                replaying_images=sum(i["workload_pvc_count"] for i in workload_info)
+            )
         self._check_sync_times(stage1_infos, scheduling_interval)
 
         # ── Stage 2: dryRun all 6 → cluster_a, shut down cluster_b, promote ──
@@ -1296,26 +1535,39 @@ class TestDryRunFailover:
             ), f"Failed to patch DRPC {info['drpc_resource_name']} for stage 2 promote"
             drpc_obj.log_drpc_spec_fields(context="after stage 2 promote")
 
-        # Recover cluster_b — must be up before verifying cleanup since
-        # workload deletion and VRG state are checked on cluster_b (old primary)
-        logger.info(
-            f"Waiting for {wait_time} minutes before starting nodes of {cluster_b}"
-        )
-        sleep(wait_time * 60)
-        nodes_multicluster[cluster_b_index].start_nodes(cluster_b_nodes)
+        # Recover cluster_b straight away. The promote is already issued and
+        # Ramen drives it from the hub, so there is nothing to wait for here —
+        # but cluster_b must be up before cleanup can be verified on it, since
+        # workload deletion and VRG state are read from the old primary.
+        # Switch before starting the nodes, not after: start_nodes waits for
+        # NODE_READY internally and resolves the node names against whatever
+        # cluster the context points at — still the hub here, because the
+        # promote patches above ran in ACM context.
         config.switch_to_cluster_by_name(cluster_b)
+        logger.info(f"Stage 2: starting nodes of {cluster_b} after promote")
+        nodes_multicluster[cluster_b_index].start_nodes(cluster_b_nodes)
         wait_for_nodes_status([node.name for node in cluster_b_nodes])
         # Nodes are back: clear the record so a later failure does not make the
         # finalizer try to start a cluster that is already running.
         shutdown_state.clear()
-        sleep(180)
+
+        # Read cleanup progression now, before the pod and Ceph waits below.
+        # Cleaning Up is a passing state for AppSet: once cluster_b is
+        # reachable Ramen can finish cleanup and move to Completed, and those
+        # waits are long enough for that to happen unobserved. This is a hub
+        # read, so it does not depend on cluster_b being settled.
+        self._wait_for_cleanup_progression(workload_info)
+
+        config.switch_to_cluster_by_name(cluster_b)
+        # Nodes Ready only means the kubelets are back; give the storage pods
+        # on the recovered cluster longer than the 200s default to resettle.
         assert wait_for_pods_to_be_running(
-            timeout=720
-        ), "Not all pods reached Running state after cluster_b recovery"
+            timeout=420
+        ), f"Not all pods reached Running state after {cluster_b} recovery"
         ceph_health_check()
 
         self._verify_cleanup_after_dryrun_abort_or_promote(
-            workload_info, is_promote=True
+            workload_info, is_promote=True, skip_progression_check=True
         )
 
         config.switch_to_cluster_by_name(cluster_a)
@@ -1331,8 +1583,24 @@ class TestDryRunFailover:
                 performed_dr_action=True,
             )
 
+        for info in workload_info:
+            info["current_cluster"] = cluster_a
+            # Promote commits the dryRun as a real failover.
+            info["performed_dr_action"] = True
+
         logger.info(
             f"Waiting for {wait_time} minutes to run IOs and verify final sync times"
         )
         sleep(wait_time * 60)
+        # Promote moved the workloads: cluster_a now sends, cluster_b receives.
+        self._verify_cephfs_replication_restored(
+            workload_info,
+            pvc_interface,
+            primary_cluster=cluster_a,
+            secondary_cluster=cluster_b,
+        )
+        if pvc_interface == constants.CEPHBLOCKPOOL:
+            dr_helpers.wait_for_mirroring_status_ok(
+                replaying_images=sum(i["workload_pvc_count"] for i in workload_info)
+            )
         self._check_sync_times(workload_info, scheduling_interval)

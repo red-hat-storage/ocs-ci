@@ -4168,10 +4168,10 @@ DRPC_TEST_FAILOVER_DRYRUN_ANNOTATION = (
 
 # Ramen annotations used to track DR state on the DRPC
 # last-action: "Failover", "Relocate", or "" (empty/absent = Deployed)
-DRPC_LAST_ACTION_ANNOTATION = "ramendr.openshift.io/last-action"
+DRPC_LAST_ACTION_ANNOTATION = "drplacementcontrol.ramendr.openshift.io/last-action"
 # last-app-deployment-cluster: cluster the workload was last deployed on
 DRPC_LAST_APP_DEPLOYMENT_CLUSTER_ANNOTATION = (
-    "ramendr.openshift.io/last-app-deployment-cluster"
+    "drplacementcontrol.ramendr.openshift.io/last-app-deployment-cluster"
 )
 
 # Labels applied by Ramen to every VolumeSnapshot created during a dryRun
