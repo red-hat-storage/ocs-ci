@@ -4,7 +4,7 @@ name: "PR Checks"
 # Speed / noise goals (see tox.ini [testenv] for install details):
 # - uv pip for tox installs (fast); tox itself via `uv pip --system`
 # - Path-gate `uv sync --locked` (only when pyproject.toml / uv.lock change)
-# - Path-gate docs on 3.12; run in background alongside main `tox -q`
+# - Path-gate docs on 3.12 (docs/, ocs_ci/, requirements-docs.txt); background tox -q
 # - Quieter logs: uv -q, tox -q, no pip freeze, collectonly summary only
 # - No coverage collection in unit tox (unused by this workflow)
 on: pull_request
