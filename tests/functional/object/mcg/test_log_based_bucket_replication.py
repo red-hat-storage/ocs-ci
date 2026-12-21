@@ -1,7 +1,10 @@
 import logging
+import re
+import time
 
 import pytest
 
+from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import mcg, red_squad
 from ocs_ci.framework.testlib import (
     MCGTest,
@@ -10,6 +13,7 @@ from ocs_ci.framework.testlib import (
     runs_on_provider,
     skipif_aws_creds_are_missing,
     skipif_disconnected_cluster,
+    skipif_ocs_version,
     skipif_vsphere_ipi,
     tier1,
     tier2,
@@ -24,7 +28,13 @@ from ocs_ci.ocs.bucket_utils import (
 )
 from ocs_ci.ocs.resources.mcg_replication_policy import AwsLogBasedReplicationPolicy
 from ocs_ci.ocs.resources.mockup_bucket_logger import MockupBucketLogger
-from ocs_ci.ocs.resources.pod import get_noobaa_pods, get_pod_node
+from ocs_ci.ocs.resources.pod import (
+    get_noobaa_bg_workers_pods,
+    get_noobaa_core_pods,
+    get_noobaa_pods,
+    get_pod_logs,
+    get_pod_node,
+)
 from ocs_ci.ocs.scale_noobaa_lib import noobaa_running_node_restart
 
 logger = logging.getLogger(__name__)
@@ -58,12 +68,17 @@ class TestLogBasedBucketReplication(MCGTest):
         change_the_noobaa_log_level_class(level="all")
 
     @pytest.fixture(scope="class", autouse=True)
-    def reduce_replication_delay_setup(self, add_env_vars_to_noobaa_core_class):
+    def reduce_replication_delay_setup(self, add_env_vars_to_noobaa_config_class):
         """
         A fixture to reduce the replication delay to one minute.
 
+        From ODF 5.1 the replication scanners run in the noobaa-bg-workers pod,
+        not noobaa-core. Setting the delay on the shared noobaa-config ConfigMap
+        reaches every NooBaa pod, so it applies wherever the scanners run.
+
         Args:
-            new_delay_in_milliseconds (function): A function to add env vars to the noobaa-core pod
+            add_env_vars_to_noobaa_config_class (function): A function to add env vars to the
+                noobaa-config configmap
 
         """
         new_delay_in_milliseconds = 60 * 1000
@@ -71,7 +86,7 @@ class TestLogBasedBucketReplication(MCGTest):
             (constants.BUCKET_REPLICATOR_DELAY_PARAM, new_delay_in_milliseconds),
             (constants.BUCKET_LOG_REPLICATOR_DELAY_PARAM, new_delay_in_milliseconds),
         ]
-        add_env_vars_to_noobaa_core_class(new_env_var_tuples)
+        add_env_vars_to_noobaa_config_class(new_env_var_tuples)
 
     @pytest.fixture()
     def log_based_replication_setup(
@@ -154,6 +169,89 @@ class TestLogBasedBucketReplication(MCGTest):
             mockup_logger,
             self.DEFAULT_TIMEOUT,
         )
+
+    @tier2
+    @skipif_ocs_version("<5.1")
+    @polarion_id("OCS-8510")
+    def test_deletion_sync_runs_in_bg_workers(
+        self, mcg_obj_session, log_based_replication_setup
+    ):
+        """
+        Prove the replication workers run in the noobaa-bg-workers pod (ODF 5.1+).
+
+        From ODF 5.1 the replication scanners were split out of noobaa-core into
+        the dedicated noobaa-bg-workers statefulset. This runs the standard
+        deletion-sync flow unchanged (replicate on upload, sync on delete) and
+        then confirms that the replication workers logged their activity in the
+        bg-workers pod and NOT in any noobaa-core pod - i.e. the worker runs in
+        its new location under the real workload.
+
+        1. Run the deletion-sync flow (upload+replicate, delete+deletion-sync).
+        2. Assert replication_scanner and log_replication_scanner log lines
+           appear in the noobaa-bg-workers pod.
+        3. Assert zero replication-worker log lines in any noobaa-core pod.
+        """
+        namespace = config.ENV_DATA["cluster_namespace"]
+        mockup_logger, source_bucket, target_bucket = log_based_replication_setup
+
+        # Bound the later log scan to just this test's workload.
+        test_start = time.time()
+
+        upload_test_objects_to_source_and_wait_for_replication(
+            mcg_obj_session,
+            source_bucket,
+            target_bucket,
+            mockup_logger,
+            self.DEFAULT_TIMEOUT,
+        )
+        delete_objects_from_source_and_wait_for_deletion_sync(
+            mcg_obj_session,
+            source_bucket,
+            target_bucket,
+            mockup_logger,
+            self.DEFAULT_TIMEOUT,
+        )
+
+        # +60s cushion so the scan covers the whole replicate+sync window.
+        since = f"{int(time.time() - test_start) + 60}s"
+        repl_regex = re.compile(constants.NOOBAA_REPLICATION_LOG_REGEX)
+
+        # Step 2: replication workers must have run in the bg-workers pod.
+        bg_pods = get_noobaa_bg_workers_pods(namespace=namespace)
+        assert len(bg_pods) == 1, (
+            f"Expected exactly one noobaa-bg-workers pod, found {len(bg_pods)}: "
+            f"{[p.name for p in bg_pods]}"
+        )
+        bg_log = get_pod_logs(
+            pod_name=bg_pods[0].name,
+            container=constants.NOOBAA_BG_WORKERS_CONTAINER,
+            namespace=namespace,
+            since=since,
+        )
+        workers_in_bg = set(repl_regex.findall(bg_log))
+        logger.info("Replication workers seen in bg-workers: %s", sorted(workers_in_bg))
+        expected_workers = set(constants.NOOBAA_REPLICATION_RUNTIME_WORKERS)
+        assert expected_workers.issubset(workers_in_bg), (
+            "Replication worker(s) did not run in the noobaa-bg-workers pod: "
+            f"missing {sorted(expected_workers - workers_in_bg)}. Seen: "
+            f"{sorted(workers_in_bg)}"
+        )
+
+        # Step 3: replication workers must NOT run in any noobaa-core pod.
+        for core_pod in get_noobaa_core_pods(namespace=namespace):
+            core_log = get_pod_logs(
+                pod_name=core_pod.name,
+                container=constants.NOOBAA_CORE_CONTAINER,
+                namespace=namespace,
+                since=since,
+            )
+            core_lines = [ln for ln in core_log.splitlines() if repl_regex.search(ln)]
+            assert not core_lines, (
+                f"Found {len(core_lines)} replication-worker log line(s) in core "
+                f"pod {core_pod.name} - replication must run only in bg-workers. "
+                f"Sample: {core_lines[:3]}"
+            )
+            logger.info("  [OK] %s: 0 replication-worker lines", core_pod.name)
 
     @tier2
     @polarion_id("OCS-6327")

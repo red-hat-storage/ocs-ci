@@ -165,12 +165,16 @@ class TestBucketNotifications(MCGTest):
             )
 
     @pytest.fixture()
-    def reduce_expiration_interval(self, add_env_vars_to_noobaa_core_class):
+    def reduce_expiration_interval(self, add_env_vars_to_noobaa_config_class):
         """
         Reduce the interval in which the lifecycle background worker is running
+
+        From ODF 5.1 the lifecycle worker runs in the noobaa-bg-workers pod,
+        not noobaa-core. Setting the interval on the shared noobaa-config
+        ConfigMap reaches every NooBaa pod, so it applies wherever it runs.
         """
         new_interval_in_milliseconds = 60 * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config_class(
             [(constants.LIFECYCLE_INTERVAL_PARAM, new_interval_in_milliseconds)]
         )
 

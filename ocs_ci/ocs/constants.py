@@ -1154,6 +1154,19 @@ NOOBAA_ANY_WORKER_LOG_REGEX = (
     r"|CONSOLE:: Tiering(TTF|Spillback)Worker"
     r"|core\.server\.system_services\.stats_aggregator"
 )
+# Runtime log module names for the bucket-replication background workers. From
+# ODF 5.1 these run in the noobaa-bg-workers pod, not noobaa-core:
+#   replication_scanner      - object (push) replication
+#   log_replication_scanner  - log-based replication / deletion sync
+NOOBAA_REPLICATION_RUNTIME_WORKERS = (
+    "replication_scanner",
+    "log_replication_scanner",
+)
+NOOBAA_REPLICATION_LOG_REGEX = (
+    r"core\.server\.bg_services\.("
+    + "|".join(NOOBAA_REPLICATION_RUNTIME_WORKERS)
+    + r")::"
+)
 NOOBAA_S3_SERVING_CERT = "noobaa-s3-serving-cert"
 
 # Noobaa metrics secret

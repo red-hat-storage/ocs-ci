@@ -14,6 +14,7 @@ from ocs_ci.framework.testlib import (
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.pod import (
+    get_noobaa_bg_workers_pods,
     get_pod_logs,
 )
 from ocs_ci.utility.utils import get_secondary_nb_db_pod
@@ -86,14 +87,20 @@ class TestSecondaryDbOptimization(MCGTest):
     @tier2
     @polarion_id("OCS-7410")
     @config.run_with_provider_context_if_available
-    def test_secondary_db_ro_queries(self, add_env_vars_to_noobaa_core):
+    def test_secondary_db_ro_queries(self, add_env_vars_to_noobaa_config):
         """
         Test that the secondary DB is now receiving the expected read-only operations instead
         of the primary DB.
 
-        1. Increase the frequency relevant noobaa-core background operations
+        From ODF 5.1 these background workers (DB Cleaner, Object Reclaimer,
+        Scrubber) run in the noobaa-bg-workers pod, not noobaa-core. The config
+        is set on the shared noobaa-config ConfigMap (which reaches the
+        bg-workers pod) and the query logs are read from that pod.
+
+        1. Increase the frequency of the relevant background operations
         2. Wait a bit for the expected queries to be executed
-        3. Verify that in the noobaa-core logs that the expected queries were sent to the secondary DB
+        3. Verify that the noobaa-bg-workers logs show the expected queries were
+           sent to the secondary DB
         4. Verify that the secondary DB pod is receiving the expected queries
         """
         WAIT_TIME = 90  # seconds
@@ -104,8 +111,8 @@ class TestSecondaryDbOptimization(MCGTest):
             "Scrubber": ["datachunks", "deleted"],
         }
 
-        # 1. Increase the frequency relevant noobaa-core background operations
-        add_env_vars_to_noobaa_core(
+        # 1. Increase the frequency of the relevant background operations
+        add_env_vars_to_noobaa_config(
             [
                 (constants.SCRUBBER_INTERVAL, 1 * 60 * 1000),
                 (constants.OBJECT_RECLAIMER_INTERVAL, 1 * 60 * 1000),
@@ -123,9 +130,13 @@ class TestSecondaryDbOptimization(MCGTest):
         )
         sleep(WAIT_TIME)
 
-        # 3. Verify that in the noobaa-core logs that the expected queries were sent to the secondary DB
-        nb_core_ro_queries = get_pod_logs(
-            pod_name=constants.NOOBAA_CORE_POD,
+        # 3. Verify that the noobaa-bg-workers logs show the expected queries
+        #    were sent to the secondary DB
+        bg_workers_pod = get_noobaa_bg_workers_pods(
+            namespace=config.ENV_DATA["cluster_namespace"]
+        )[0]
+        nb_bg_ro_queries = get_pod_logs(
+            pod_name=bg_workers_pod.name,
             namespace=config.ENV_DATA["cluster_namespace"],
             since="5m",
             grep=f"pg_client.*host.*{constants.CNPG_READ_ONLY_HOST}.*SELECT",
@@ -134,9 +145,11 @@ class TestSecondaryDbOptimization(MCGTest):
         ).split("\n")
         for expected_query, keywords in EXPECTED_QUERIES_TO_KEYWORDS.items():
             assert any(
-                all(kword in query for kword in keywords)
-                for query in nb_core_ro_queries
-            ), f"noobaa-core logs do not contain the expected query for: {expected_query}"
+                all(kword in query for kword in keywords) for query in nb_bg_ro_queries
+            ), (
+                "noobaa-bg-workers logs do not contain the expected query for: "
+                f"{expected_query}"
+            )
 
         # 4. Verify that the secondary DB pod is receiving the expected queries
         db_pod = get_secondary_nb_db_pod()
