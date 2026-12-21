@@ -73,11 +73,12 @@ jobs:
         id: docs_changes
         if: matrix.python-version == '3.12'
         run: |
-          # Gate tox -e docs: only when Sphinx sources or docs deps change.
+          # Gate tox -e docs: Sphinx sources, docs deps, or ocs_ci/ (apidoc
+          # + autodoc pull API pages from package docstrings — see docs/conf.py).
           if git diff --name-only \
             "${{ github.event.pull_request.base.sha }}" \
             "${{ github.event.pull_request.head.sha }}" \
-            | grep -E '^(docs/|requirements-docs\.txt$)' >/dev/null; then
+            | grep -E '^(docs/|ocs_ci/|requirements-docs\.txt$)' >/dev/null; then
             echo "run_docs=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_docs=false" >> "$GITHUB_OUTPUT"
