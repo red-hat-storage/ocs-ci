@@ -7732,11 +7732,12 @@ def is_acm_mce_art_fbc_flow():
     (quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc), which is used
     starting with OCP 5.1.
 
-    In a multicluster run with ACM cluster(s) (active or passive) the OCP version of
-    the ACM cluster is used, so the same decision (and the same IDMS) applies to the
-    hub and to the managed clusters, regardless of the cluster context the method is
-    called from. If there is no ACM cluster in the run (for example MCE only), the
-    OCP version of the current cluster is used.
+    In a multicluster run with ACM cluster(s) the OCP version of the active ACM
+    cluster is the single authority, so the same decision (and the same IDMS) applies
+    to all hubs and to the managed clusters, regardless of the cluster context the
+    method is called from and of the order of the clusters in the configuration.
+    If there is no ACM cluster in the run (for example MCE only), the OCP version of
+    the current cluster is used.
 
     Returns:
         bool: True if OCP version is 5.1 or higher, False otherwise
@@ -7744,12 +7745,11 @@ def is_acm_mce_art_fbc_flow():
     """
     ocp_version = version_module.get_semantic_ocp_version_from_config()
     if config.multicluster:
-        for cluster in config.clusters:
-            if cluster.MULTICLUSTER.get("acm_cluster"):
-                ocp_version = version_module.get_semantic_version(
-                    cluster.DEPLOYMENT["installer_version"], True
-                )
-                break
+        acm_index = config.get_active_acm_index()
+        if acm_index is not None:
+            ocp_version = version_module.get_semantic_version(
+                config.clusters[acm_index].DEPLOYMENT["installer_version"], True
+            )
     return ocp_version >= version_module.VERSION_5_1
 
 

@@ -1613,7 +1613,11 @@ def import_recovery_clusters_with_acm():
     cluster_name_recoevry = clusters_env.get(f"cluster_name_{recovery_index}")
     clusters = ((cluster_name_recoevry, kubeconfig_recovery),)
     verify_running_acm()
-    apply_acm_art_fbc_idms_to_acm_and_imported_clusters([cluster_name_recoevry])
+    # Only the recovery cluster is needed, the ACM hubs were already handled by the
+    # initial import and must not block the recovery after the old primary is detached
+    apply_acm_art_fbc_idms_to_acm_and_imported_clusters(
+        [cluster_name_recoevry], include_acm_hubs=False
+    )
 
     import_clusters_via_cli(clusters)
 
