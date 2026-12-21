@@ -525,6 +525,12 @@ class FDFUpgrade(BaseUpgrade):
         if expected_version and expected_version.startswith("v"):
             expected_version = expected_version[1:]
 
+        # FusionServiceInstance.status.currentVersion never includes the
+        # build/z-stream suffix (e.g. reports "4.18.35" for image tag
+        # "v4.18.35-1"), so drop it here to avoid a permanent mismatch.
+        if expected_version:
+            expected_version = expected_version.split("-")[0]
+
         logger.info(f"Expected upgrade version: {expected_version}")
 
         last_state = {}
