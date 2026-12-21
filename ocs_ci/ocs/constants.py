@@ -1154,6 +1154,38 @@ NOOBAA_ANY_WORKER_LOG_REGEX = (
     r"|CONSOLE:: Tiering(TTF|Spillback)Worker"
     r"|core\.server\.system_services\.stats_aggregator"
 )
+NOOBAA_RECLAIMER_RUNTIME_WORKERS = (
+    "objects_reclaimer",
+    "buckets_reclaimer",
+    "lifecycle_reclaimer",
+    "agent_blocks_reclaimer",
+    "db_cleaner",
+)
+NOOBAA_RECLAIMER_LOG_REGEX = (
+    r"core\.server\.bg_services\.("
+    + "|".join(NOOBAA_RECLAIMER_RUNTIME_WORKERS)
+    + r")::"
+)
+NOOBAA_RECLAIM_BACKLOG_SQL = (
+    "SELECT count(*) FROM objectmds "
+    "WHERE data ? 'deleted' AND NOT (data ? 'reclaimed') "
+    "AND data->>'bucket' = "
+    "(SELECT _id FROM buckets WHERE data->>'name' = '{bucket}' LIMIT 1);"
+)
+RGW_BUCKETS_DATA_POOL_SUFFIX = "rgw.buckets.data"
+# Runtime log module names for the bucket-replication background workers. From
+# ODF 5.1 these run in the noobaa-bg-workers pod, not noobaa-core:
+#   replication_scanner      - object (push) replication
+#   log_replication_scanner  - log-based replication / deletion sync
+NOOBAA_REPLICATION_RUNTIME_WORKERS = (
+    "replication_scanner",
+    "log_replication_scanner",
+)
+NOOBAA_REPLICATION_LOG_REGEX = (
+    r"core\.server\.bg_services\.("
+    + "|".join(NOOBAA_REPLICATION_RUNTIME_WORKERS)
+    + r")::"
+)
 NOOBAA_S3_SERVING_CERT = "noobaa-s3-serving-cert"
 
 # Noobaa metrics secret
