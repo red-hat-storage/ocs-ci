@@ -63,20 +63,31 @@ def cnv_hyperconverged_installed_on_fusionaccess_dr_clusters():
 def pytest_collection_modifyitems(items):
     """
     A pytest hook to filter out the Fusion Access Metro-DR tests when the
-    cluster under test is not a Metro-DR cluster.
+    cluster under test is not a Fusion Access Metro-DR cluster.
+
+    Both conditions have to hold. Fusion Access Metro-DR reuses
+    multicluster_mode "metro-dr", so the run mode alone does not separate these
+    tests from the ODF ones, and the storage backend is the only thing that
+    does. Checking the mode on its own left them collected on an ODF Metro-DR
+    cluster, where ``fusion_access_required`` on the test class then reported
+    each one as a skip. Deselecting them here keeps an ODF run's report free of
+    skips for tests that were never meant to run on it. The marker stays as the
+    backstop for anything added outside this directory.
 
     Args:
         items: list of collected tests
 
     """
-    if config.MULTICLUSTER.get("multicluster_mode") == constants.MDR_MODE:
+    if config.MULTICLUSTER.get("multicluster_mode") == constants.MDR_MODE and (
+        config.DEPLOYMENT.get("fusion_access")
+    ):
         return
 
     for item in items.copy():
         if "fusion-access/metro-dr" in str(item.fspath):
             logger.debug(
                 f"Test {item} is removed from the collected items. "
-                f"Test runs only on Metro-DR clusters"
+                f"Test runs only on Fusion Access Metro-DR clusters"
             )
             items.remove(item)
 
