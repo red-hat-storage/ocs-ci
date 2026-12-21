@@ -9,6 +9,8 @@ from ocs_ci.ocs import constants, defaults
 from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.resources.pvc import get_all_pvcs, PVC
 from ocs_ci.ocs.resources.pod import get_pod_obj, get_pod_logs
+from ocs_ci.ocs.resources.csv import get_operator_deployment
+from ocs_ci.ocs.resources.deployment import Deployment
 from ocs_ci.helpers import helpers
 import ocs_ci.utility.prometheus
 from ocs_ci.ocs.exceptions import (
@@ -17,6 +19,11 @@ from ocs_ci.ocs.exceptions import (
     CommandFailed,
 )
 from ocs_ci.utility.retry import retry
+from ocs_ci.utility.prometheus import (
+    PrometheusAPI,
+    wait_for_alert_firing,
+    wait_for_alert_cleared,
+)
 from ocs_ci.ocs import metrics
 from ocs_ci.framework import config
 
@@ -467,3 +474,57 @@ def validate_no_prometheus_rule_failures(threading_lock=None):
 
     logger.info(f"prometheus rule failures check: {test_results}")
     return all(test_results.values())
+
+
+def validate_cr_phase_failure_alert(cr_kind, cr_name, namespace=None):
+    """Validate CR phase failure alert and recovery with metric verification."""
+
+    namespace = namespace or config.ENV_DATA.get(
+        "cluster_namespace", "openshift-storage"
+    )
+    cr_config = next((c for c in metrics.CR_STATUS_PHASES if c.kind == cr_kind), None)
+    if not cr_config:
+        raise ValueError(f"No metric config found for {cr_kind}")
+
+    operator = get_operator_deployment(cr_kind, namespace)
+    deployment = Deployment(name=operator["metadata"]["name"], namespace=namespace)
+    replicas = operator["spec"].get("replicas", 1)
+    cr_obj = OCP(kind=cr_kind, namespace=namespace)
+    prometheus_api = PrometheusAPI()
+
+    cr = cr_obj.get(resource_name=cr_name)
+    original_phase = cr.get("status", {}).get("phase")
+
+    try:
+        deployment.scale(0)
+        deployment.wait_for_available_replicas(timeout=300)
+
+        cr["status"]["phase"] = cr_config.failure_phase
+        cr_obj.apply(cr)
+
+        deployment.scale(replicas)
+        deployment.wait_for_available_replicas(timeout=300)
+
+        series = get_cr_status_phase_metrics(prometheus_api, namespace).get(
+            cr_config.metric
+        )
+
+        if not series:
+            raise AssertionError(f"No metric data for {cr_config.metric}")
+
+        metric_phase = int(float(series[0]["value"][1]))
+        assert (
+            metric_phase == cr_config.failure_phase
+        ), f"Expected phase {cr_config.failure_phase}, got {metric_phase}"
+
+        wait_for_alert_firing(prometheus_api, cr_config.alert, timeout=600)
+
+    finally:
+        deployment.scale(replicas)
+        deployment.wait_for_available_replicas(timeout=300)
+
+        cr = cr_obj.get(resource_name=cr_name)
+        cr["status"]["phase"] = original_phase
+        cr_obj.apply(cr)
+
+    wait_for_alert_cleared(prometheus_api, cr_config.alert, timeout=300)
