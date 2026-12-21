@@ -83,12 +83,13 @@ jobs:
           # Same runner: build docs in the background while tox runs units/lints.
           # Separate tox env (.tox/docs) so it does not share the main tox lock.
           if [ "${{ matrix.python-version }}" = "3.12" ] && [ "${RUN_DOCS}" = "true" ]; then
-            tox -e docs &
+            tox -qe docs &
             docs_pid=$!
             echo "Docs build started in background (pid=${docs_pid})"
           fi
 
-          tox
+          # -q: less tox chatter (install/freeze noise); failures still print fully.
+          tox -q
           tox_rc=$?
 
           docs_rc=0
