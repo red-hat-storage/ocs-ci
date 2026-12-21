@@ -1,5 +1,12 @@
 name: "PR Checks"
 # Triggers the workflow on pull request events
+#
+# Speed / noise goals (see tox.ini [testenv] for install details):
+# - uv pip for tox installs (fast); tox itself via `uv pip --system`
+# - Path-gate `uv sync --locked` (only when pyproject.toml / uv.lock change)
+# - Path-gate docs on 3.12; run in background alongside main `tox -q`
+# - Quieter logs: uv -q, tox -q, no pip freeze, collectonly summary only
+# - No coverage collection in unit tox (unused by this workflow)
 on: pull_request
 
 jobs:
@@ -11,6 +18,7 @@ jobs:
           - "3.11"
           - "3.12"
     steps:
+      # fetch-depth: 0 so path-gates can diff base..head for changed files.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -21,6 +29,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # Pin a real release tag (v10 alone is not a valid setup-uv ref).
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.2
         with:
