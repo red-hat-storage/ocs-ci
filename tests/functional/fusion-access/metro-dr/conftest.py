@@ -60,7 +60,26 @@ def cnv_hyperconverged_installed_on_fusionaccess_dr_clusters():
         )
 
 
-def pytest_collection_modifyitems(items):
+def is_fusion_access_run():
+    """
+    Check whether any cluster in this run declares the Fusion Access backend.
+
+    Every cluster in the run is inspected rather than the current context,
+    because ``fusion_access`` may be set per cluster. Collection happens before
+    any context switch, and in a multicluster run the current context at that
+    point is whichever cluster the framework started on - the ACM hub, in a
+    Metro-DR run, which carries no SAN storage and so would not have the flag.
+    Reading the flag from the current context alone would therefore answer for
+    the wrong cluster.
+
+    Returns:
+        bool: True if at least one cluster config sets DEPLOYMENT.fusion_access
+
+    """
+    return any(cluster.DEPLOYMENT.get("fusion_access") for cluster in config.clusters)
+
+
+def pytest_collection_modifyitems(session, items):
     """
     A pytest hook to filter out the Fusion Access Metro-DR tests when the
     cluster under test is not a Fusion Access Metro-DR cluster.
@@ -74,15 +93,22 @@ def pytest_collection_modifyitems(items):
     skips for tests that were never meant to run on it. The marker stays as the
     backstop for anything added outside this directory.
 
+    Removed items are reported through ``pytest_deselected`` so they are
+    counted as deselected rather than silently vanishing from the collected
+    total.
+
     Args:
+        session: the pytest session, used to reach the deselected hook
         items: list of collected tests
 
     """
-    if config.MULTICLUSTER.get("multicluster_mode") == constants.MDR_MODE and (
-        config.DEPLOYMENT.get("fusion_access")
+    if (
+        config.MULTICLUSTER.get("multicluster_mode") == constants.MDR_MODE
+        and is_fusion_access_run()
     ):
         return
 
+    deselected = []
     for item in items.copy():
         if "fusion-access/metro-dr" in str(item.fspath):
             logger.debug(
@@ -90,6 +116,10 @@ def pytest_collection_modifyitems(items):
                 f"Test runs only on Fusion Access Metro-DR clusters"
             )
             items.remove(item)
+            deselected.append(item)
+
+    if deselected:
+        session.config.hook.pytest_deselected(items=deselected)
 
 
 @pytest.fixture()
