@@ -11,7 +11,7 @@ jobs:
           - "3.11"
           - "3.12"
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -21,15 +21,84 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+
       - name: Install ovirt-engine-sdk-python dependencies
+        # Needed to build ovirt-engine-sdk-python sdist (no PyPI wheel).
+        # Skip apt-get update on the happy path: GHA images already ship
+        # indexes, and update is what occasionally stalls for minutes.
         run: |
-          sudo apt update
-          sudo apt install -y libcurl4-openssl-dev
+          export DEBIAN_FRONTEND=noninteractive
+          if ! sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev; then
+            echo "Install without update failed; refreshing indexes and retrying"
+            sudo timeout 90 apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+          fi
 
       - name: Install dependencies
+        # tox itself stays tiny; project deps are installed per-env via uv pip (tox.ini).
+        run: uv pip install --system tox tox-gh-actions
+
+      - name: Check for lockfile-related changes
+        id: lock_changes
         run: |
-          python -m pip install --upgrade pip
-          pip install tox tox-gh-actions
+          # Path-gate Jenkins-style uv sync --locked for this matrix Python.
+          # (uv lock has no --locked; sync --locked fails if the lock is stale.)
+          if git diff --name-only \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}" \
+            | grep -E '^(pyproject\.toml|uv\.lock)$' >/dev/null; then
+            echo "run_uv_sync=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_uv_sync=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: uv sync --locked (matrix Python)
+        if: steps.lock_changes.outputs.run_uv_sync == 'true'
+        run: uv sync --locked --python ${{ matrix.python-version }}
+
+      - name: Check for docs-related changes
+        id: docs_changes
+        if: matrix.python-version == '3.12'
+        run: |
+          # Gate tox -e docs: only when Sphinx sources or docs deps change.
+          if git diff --name-only \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}" \
+            | grep -E '^(docs/|requirements-docs\.txt$)' >/dev/null; then
+            echo "run_docs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_docs=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Test with tox
-        run: tox
+        env:
+          RUN_DOCS: ${{ steps.docs_changes.outputs.run_docs }}
+        run: |
+          set +e
+          docs_pid=""
+          # Same runner: build docs in the background while tox runs units/lints.
+          # Separate tox env (.tox/docs) so it does not share the main tox lock.
+          if [ "${{ matrix.python-version }}" = "3.12" ] && [ "${RUN_DOCS}" = "true" ]; then
+            tox -e docs &
+            docs_pid=$!
+            echo "Docs build started in background (pid=${docs_pid})"
+          fi
+
+          tox
+          tox_rc=$?
+
+          docs_rc=0
+          if [ -n "${docs_pid}" ]; then
+            wait "${docs_pid}"
+            docs_rc=$?
+            echo "Docs build finished with exit ${docs_rc}"
+          fi
+
+          if [ "${tox_rc}" -ne 0 ] || [ "${docs_rc}" -ne 0 ]; then
+            echo "tox_rc=${tox_rc} docs_rc=${docs_rc}"
+            exit 1
+          fi
