@@ -517,7 +517,7 @@ generic_locators = {
         'button[id="confirm-action"],button[data-test="delete-action"]',
         By.CSS_SELECTOR,
     ),
-    "confirm_dilog_input": ("//input[@placeholder='{}']", By.XPATH),
+    "confirm_dilog_input": ("//*[@role='dialog']//input", By.XPATH),
     "confirm_delete_resource": (
         "//*[@role='dialog']//button[normalize-space(.)='Delete']",
         By.XPATH,
