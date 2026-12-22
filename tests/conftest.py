@@ -8300,6 +8300,10 @@ def create_workload_factory():
         return instances
 
     def _teardown():
+        # TEMPORARY — REVERT BEFORE MERGE. Leaves workloads in place so a
+        # failing dryRun run can be debugged on the live cluster.
+        log.warning("TEMP: skipping AppSet workload teardown for debugging")
+        return
         if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
             for instance in instances:
                 try:
@@ -8998,6 +9002,10 @@ def discovered_apps_dr_workload(request):
         return instances
 
     def teardown():
+        # TEMPORARY — REVERT BEFORE MERGE. Leaves workloads in place so a
+        # failing dryRun run can be debugged on the live cluster.
+        log.warning("TEMP: skipping DiscoveredApps workload teardown for debugging")
+        return
         if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
             # multi_ns workloads share a single DRPC across instances, so
             # dedupe by drpc_name to gather exactly once per DRPC.
