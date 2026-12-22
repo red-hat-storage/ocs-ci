@@ -704,7 +704,7 @@ def get_scale_core_pod(exclude_nodes=None):
     exclude_nodes = exclude_nodes or []
     for pod_data in get_pods_having_label(
         label=constants.SCALE_CORE_POD_LABEL,
-        namespace=constants.SCALE_NAMESPACE,
+        namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
         statuses=[constants.STATUS_RUNNING],
     ):
         # Read the node off the data already fetched, calling Pod.get() here
@@ -894,7 +894,7 @@ def get_scale_quorum_nodes():
     """
     daemon_obj = OCP(
         kind=constants.SCALE_DAEMON_KIND,
-        namespace=constants.SCALE_NAMESPACE,
+        namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
         resource_name=constants.SCALE_DAEMON_NAME,
     )
     annotation = (
