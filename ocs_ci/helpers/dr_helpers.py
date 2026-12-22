@@ -66,6 +66,12 @@ from ocs_ci.ocs.utils import (
     get_non_acm_cluster_and_non_provider_cluster_config,
 )
 from ocs_ci.utility import version, templating
+from ocs_ci.utility.github_app import (
+    get_argocd_repo_secret_data,
+    get_github_app_clone_token,
+    get_github_app_token,
+    is_github_app_token_valid,
+)
 from ocs_ci.utility.retry import retry
 
 from ocs_ci.utility.utils import (
@@ -4475,9 +4481,136 @@ def validate_protection_label(kind, namespace, protection_name=None):
     )
 
 
+def get_workload_repo_github_app_auth():
+    """
+    Get the GitHub App credentials (AUTH["ibm_github"]) of the active ACM cluster
+
+    Returns:
+        dict: GitHub App credentials from auth.yaml
+
+    """
+    return config.clusters[get_active_acm_index()].AUTH["ibm_github"]
+
+
+def get_workload_repo_token():
+    """
+    Get a GitHub App installation access token for the private DR workload repository
+
+    Returns:
+        str: installation access token
+
+    """
+    return get_github_app_token(
+        config.ENV_DATA["dr_workload_repo_url"], get_workload_repo_github_app_auth()
+    )
+
+
+def get_workload_repo_clone_token():
+    """
+    Get the clone_token to clone the private DR workload repository using the GitHub App
+
+    Returns:
+        str: credentials in 'x-access-token:<token>' format
+
+    """
+    return get_github_app_clone_token(
+        config.ENV_DATA["dr_workload_repo_url"], get_workload_repo_github_app_auth()
+    )
+
+
+def ensure_gitops_private_repo_secret():
+    """
+    Make sure the GitOps private repo Secret exists on all the clusters and is
+    configured with the current GitHub App credentials. A missing Secret, or one
+    that doesn't match (e.g. created with the deprecated personal access token),
+    is replaced.
+    """
+    expected = get_argocd_repo_secret_data(
+        config.ENV_DATA.get("dr_workload_repo_url"),
+        get_workload_repo_github_app_auth(),
+    )
+    for index in range(config.nclusters):
+        with config.RunWithConfigContext(index):
+            secret_obj = OCP(
+                kind=constants.SECRET,
+                namespace=constants.GITOPS_NAMESPACE,
+                resource_name=constants.GITOPS_PRIVATE_REPO_SECRET,
+            )
+            try:
+                data = secret_obj.get().get("data", {})
+            except (CommandFailed, FileNotFoundError):
+                logger.info(
+                    f"Secret {constants.GITOPS_PRIVATE_REPO_SECRET} not found "
+                    f"on cluster {index}, creating it"
+                )
+            else:
+                current = {
+                    key: base64.b64decode(value).decode() for key, value in data.items()
+                }
+                if all(current.get(key) == value for key, value in expected.items()):
+                    logger.info(
+                        f"Secret {constants.GITOPS_PRIVATE_REPO_SECRET} on cluster "
+                        f"{index} is up to date"
+                    )
+                    continue
+                logger.info(
+                    f"Secret {constants.GITOPS_PRIVATE_REPO_SECRET} on cluster "
+                    f"{index} doesn't match the GitHub App credentials, replacing it"
+                )
+                secret_obj.exec_oc_cmd(
+                    f"delete secret {constants.GITOPS_PRIVATE_REPO_SECRET} "
+                    f"-n {constants.GITOPS_NAMESPACE}",
+                    out_yaml_format=False,
+                )
+            create_gitops_private_repo_secret()
+
+
+def refresh_private_repo_sub_secrets():
+    """
+    Find the ACM subscription private repo Secrets on all the ACM clusters and
+    replace the access token in those whose token has expired
+    """
+    github_app_auth = get_workload_repo_github_app_auth()
+    new_token = None
+    for index in get_all_acm_indexes():
+        with config.RunWithConfigContext(index):
+            secrets = OCP(kind=constants.SECRET).get(
+                field_selector=f"metadata.name={constants.PRIVATE_REPO_SUB_SECRET}",
+                all_namespaces=True,
+            )["items"]
+            if not secrets:
+                logger.debug(
+                    f"No {constants.PRIVATE_REPO_SUB_SECRET} Secret found on ACM cluster {index}"
+                )
+            for secret in secrets:
+                namespace = secret["metadata"]["namespace"]
+                token = base64.b64decode(secret["data"]["accessToken"]).decode()
+                if is_github_app_token_valid(token, github_app_auth):
+                    logger.debug(
+                        f"Token in Secret {namespace}/{constants.PRIVATE_REPO_SUB_SECRET} "
+                        f"on ACM cluster {index} is alive"
+                    )
+                    continue
+                logger.info(
+                    f"Token in Secret {namespace}/{constants.PRIVATE_REPO_SUB_SECRET} "
+                    f"on ACM cluster {index} has expired, replacing it"
+                )
+                new_token = new_token or get_workload_repo_token()
+                new_token_b64 = base64.b64encode(new_token.encode()).decode()
+                user_b64 = base64.b64encode(b"x-access-token").decode()
+                OCP(kind=constants.SECRET, namespace=namespace).exec_oc_cmd(
+                    f"patch secret {constants.PRIVATE_REPO_SUB_SECRET} -n {namespace} "
+                    f'-p \'{{"data": {{"user": "{user_b64}", "accessToken": "{new_token_b64}"}}}}\'',
+                    out_yaml_format=False,
+                    secrets=[new_token, new_token_b64],
+                )
+
+
 def create_gitops_private_repo_secret():
     """
-    Create Gitops Secret that are required to pull workloads from Private Git repo
+    Create Gitops Secret that are required to pull workloads from Private Git repo.
+    ArgoCD authenticates using the GitHub App directly, so it generates and
+    renews the access tokens by itself.
     """
 
     gitops_private_repo_secret = templating.load_yaml(
@@ -4487,12 +4620,13 @@ def create_gitops_private_repo_secret():
         "name"
     ] = constants.GITOPS_PRIVATE_REPO_SECRET
 
-    gitops_private_repo_secret["stringData"]["url"] = config.ENV_DATA.get(
-        "dr_workload_repo_url"
+    gitops_private_repo_secret["stringData"].pop("password", None)
+    gitops_private_repo_secret["stringData"].update(
+        get_argocd_repo_secret_data(
+            config.ENV_DATA.get("dr_workload_repo_url"),
+            get_workload_repo_github_app_auth(),
+        )
     )
-    gitops_private_repo_secret["stringData"]["password"] = config.clusters[
-        get_active_acm_index()
-    ].AUTH["ibm_hci"]["github_token"]
     gitops_private_repo_secret_yaml = tempfile.NamedTemporaryFile(
         mode="w+", prefix="gitops_private", delete=False
     )
