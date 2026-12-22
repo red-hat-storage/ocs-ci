@@ -4518,13 +4518,29 @@ def get_workload_repo_clone_token():
     )
 
 
+def _normalize_repo_url(url):
+    """
+    Normalize a git repository URL for comparison
+
+    Args:
+        url (str): URL of the repository
+
+    Returns:
+        str: the URL without trailing slash and '.git' suffix
+
+    """
+    url = (url or "").rstrip("/")
+    return url[: -len(".git")] if url.endswith(".git") else url
+
+
 def ensure_gitops_private_repo_secret():
     """
     Make sure the GitOps private repo Secret exists on all the clusters and is
     configured with the current GitHub App credentials. A missing Secret is
     created, and one that doesn't match (e.g. created with the deprecated
     personal access token) is replaced in place, so the repository is never left
-    without credentials.
+    without credentials. A Secret that serves a different repository is left
+    untouched, as it may be used by other applications.
     """
     expected = get_argocd_repo_secret_data(
         config.ENV_DATA.get("dr_workload_repo_url"),
@@ -4538,8 +4554,9 @@ def ensure_gitops_private_repo_secret():
                 resource_name=constants.GITOPS_PRIVATE_REPO_SECRET,
             )
             replace = True
+            resource_version = None
             try:
-                data = secret_obj.get().get("data", {})
+                existing = secret_obj.get()
             except (CommandFailed, FileNotFoundError):
                 replace = False
                 logger.info(
@@ -4547,9 +4564,20 @@ def ensure_gitops_private_repo_secret():
                     f"on cluster {index}, creating it"
                 )
             else:
+                resource_version = existing["metadata"]["resourceVersion"]
                 current = {
-                    key: base64.b64decode(value).decode() for key, value in data.items()
+                    key: base64.b64decode(value).decode()
+                    for key, value in existing.get("data", {}).items()
                 }
+                if _normalize_repo_url(current.get("url")) != _normalize_repo_url(
+                    expected["url"]
+                ):
+                    logger.warning(
+                        f"Secret {constants.GITOPS_PRIVATE_REPO_SECRET} on cluster "
+                        f"{index} serves a different repository "
+                        f"({current.get('url')}), not replacing it"
+                    )
+                    continue
                 # Obsolete fields (e.g. the 'password' of the deprecated token)
                 # also make the Secret a mismatch
                 if current == expected:
@@ -4562,18 +4590,32 @@ def ensure_gitops_private_repo_secret():
                     f"Secret {constants.GITOPS_PRIVATE_REPO_SECRET} on cluster "
                     f"{index} doesn't match the GitHub App credentials, replacing it"
                 )
-            create_gitops_private_repo_secret(expected, replace=replace)
+            create_gitops_private_repo_secret(
+                expected, replace=replace, resource_version=resource_version
+            )
 
 
 def refresh_private_repo_sub_secrets():
     """
     Find the ACM subscription private repo Secrets on all the ACM clusters and
-    replace the access token in those whose token has expired
+    replace the access token in those whose token has expired. Only the Secrets
+    used by a Channel of the workload repository are handled.
     """
     github_app_auth = get_workload_repo_github_app_auth()
+    repo_url = _normalize_repo_url(config.ENV_DATA["dr_workload_repo_url"])
     new_token = None
     for index in get_all_acm_indexes():
         with config.RunWithConfigContext(index):
+            channels = OCP(kind="channels.apps.open-cluster-management.io").get(
+                all_namespaces=True, dont_raise=True
+            )
+            channel_namespaces = {
+                channel["metadata"]["namespace"]
+                for channel in (channels or {}).get("items", [])
+                if _normalize_repo_url(channel["spec"].get("pathname")) == repo_url
+                and channel["spec"].get("secretRef", {}).get("name")
+                == constants.PRIVATE_REPO_SUB_SECRET
+            }
             secrets = OCP(kind=constants.SECRET).get(
                 field_selector=f"metadata.name={constants.PRIVATE_REPO_SUB_SECRET}",
                 all_namespaces=True,
@@ -4584,6 +4626,12 @@ def refresh_private_repo_sub_secrets():
                 )
             for secret in secrets:
                 namespace = secret["metadata"]["namespace"]
+                if namespace not in channel_namespaces:
+                    logger.debug(
+                        f"Secret {namespace}/{constants.PRIVATE_REPO_SUB_SECRET} on ACM "
+                        f"cluster {index} is not used by a Channel of {repo_url}, skipping"
+                    )
+                    continue
                 token = base64.b64decode(secret["data"]["accessToken"]).decode()
                 if is_github_app_token_valid(token, github_app_auth):
                     logger.debug(
@@ -4595,18 +4643,22 @@ def refresh_private_repo_sub_secrets():
                     f"Token in Secret {namespace}/{constants.PRIVATE_REPO_SUB_SECRET} "
                     f"on ACM cluster {index} has expired, replacing it"
                 )
+                resource_version = secret["metadata"]["resourceVersion"]
                 new_token = new_token or get_workload_repo_token()
                 new_token_b64 = base64.b64encode(new_token.encode()).decode()
                 user_b64 = base64.b64encode(b"x-access-token").decode()
                 OCP(kind=constants.SECRET, namespace=namespace).exec_oc_cmd(
                     f"patch secret {constants.PRIVATE_REPO_SUB_SECRET} -n {namespace} "
-                    f'-p \'{{"data": {{"user": "{user_b64}", "accessToken": "{new_token_b64}"}}}}\'',
+                    f'-p \'{{"metadata": {{"resourceVersion": "{resource_version}"}}, '
+                    f'"data": {{"user": "{user_b64}", "accessToken": "{new_token_b64}"}}}}\'',
                     out_yaml_format=False,
                     secrets=[new_token, new_token_b64],
                 )
 
 
-def create_gitops_private_repo_secret(secret_data=None, replace=False):
+def create_gitops_private_repo_secret(
+    secret_data=None, replace=False, resource_version=None
+):
     """
     Create Gitops Secret that are required to pull workloads from Private Git repo.
     ArgoCD authenticates using the GitHub App directly, so it generates and
@@ -4618,6 +4670,8 @@ def create_gitops_private_repo_secret(secret_data=None, replace=False):
         replace (bool): If True, the existing Secret is replaced in place (all its
             fields are overwritten, the obsolete ones are removed) instead of
             creating a new one
+        resource_version (str): resourceVersion of the existing Secret that was
+            read. The replace fails if the Secret was changed in the meantime
     """
 
     gitops_private_repo_secret = templating.load_yaml(
@@ -4633,6 +4687,8 @@ def create_gitops_private_repo_secret(secret_data=None, replace=False):
             get_workload_repo_github_app_auth(),
         )
     gitops_private_repo_secret["stringData"] = dict(secret_data)
+    if resource_version:
+        gitops_private_repo_secret["metadata"]["resourceVersion"] = resource_version
     gitops_private_repo_secret_yaml = tempfile.NamedTemporaryFile(
         mode="w+", prefix="gitops_private", delete=False
     )

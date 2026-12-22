@@ -4293,14 +4293,32 @@ def clone_repo(
         log.info("Repository already cloned at %s, skipping clone", location)
         if clone_token:
             # The origin URL stored by the first clone holds a token that may have
-            # expired (e.g. GitHub App tokens are valid for 1 hour)
-            log.info("Updating the origin credentials of the cloned repository")
-            authed_url = url.replace("https://", f"https://{clone_token}@")
-            exec_cmd(
-                f"git remote set-url origin {authed_url}",
-                secrets=[clone_token],
-                cwd=location,
+            # expired (e.g. GitHub App tokens are valid for 1 hour). Refresh it
+            # only if the checkout belongs to the requested repository.
+            origin_url = (
+                exec_cmd("git remote get-url origin", cwd=location)
+                .stdout.decode()
+                .strip()
             )
+            origin_url = re.sub(r"^(https?://)[^@/]+@", r"\1", origin_url)
+
+            def _normalize(repo_url):
+                repo_url = repo_url.rstrip("/")
+                return repo_url[:-4] if repo_url.endswith(".git") else repo_url
+
+            if _normalize(origin_url) == _normalize(url):
+                log.info("Updating the origin credentials of the cloned repository")
+                authed_url = url.replace("https://", f"https://{clone_token}@")
+                exec_cmd(
+                    f"git remote set-url origin {authed_url}",
+                    secrets=[clone_token],
+                    cwd=location,
+                )
+            else:
+                log.warning(
+                    f"The repository at {location} has origin {origin_url}, "
+                    f"which is not the requested {url}, origin is not updated"
+                )
         log.info("Fetching latest changes from repository")
         exec_cmd("git fetch --all", cwd=location, timeout=timeout)
     log.info("Checking out repository to specific branch: %s", branch)
