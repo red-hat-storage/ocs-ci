@@ -141,7 +141,9 @@ class TestStorageClusterDeletionProtectionUI(ManageTest):
 
         # Step 5 — Open Actions → Delete StorageCluster
         logger.test_step("Open Actions menu and click Delete StorageCluster")
-        confirm_dialog = storage_cluster_page.initiate_storagecluster_delete()
+        confirm_dialog = storage_cluster_page.initiate_storagecluster_delete(
+            sc_name=sc_name
+        )
 
         # Step 6 — Click Delete in the confirmation dialog
         # (confirm-deletion=false → webhook must block the DELETE)

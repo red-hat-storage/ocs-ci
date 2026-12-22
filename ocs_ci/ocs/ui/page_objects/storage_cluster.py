@@ -157,10 +157,16 @@ class StorageClusterPage(
         self.page_has_loaded(retries=15, sleep_time=2)
         return self
 
-    def initiate_storagecluster_delete(self):
+    def initiate_storagecluster_delete(self, sc_name):
         """
         Open the Actions menu on the StorageCluster detail page and click
         Delete StorageCluster.
+
+        Fills in the confirmation text field with sc_name before returning
+        the dialog instance.
+
+        Args:
+            sc_name (str): The StorageCluster name to type in the confirmation field.
 
         Returns:
             ConfirmDialog: dialog instance so the caller can confirm or cancel.
@@ -181,11 +187,18 @@ class StorageClusterPage(
             enable_screenshot=True,
         )
         logger.info("Delete StorageCluster menu item clicked")
+        logger.info("Waiting for confirmation dialog to appear")
+
+        # Wait for dialog to appear and type the cluster name
+        confirm_dialog = ConfirmDialog()
+        confirm_dialog.dialog_type_resource_name(sc_name)
+        logger.info(f"Typed '{sc_name}' in confirmation field")
+
         logger.info("Waiting for delete-action button in confirmation dialog")
         wait_for_element_to_be_clickable(
             self.generic_locators["confirm_delete_resource"], timeout=30
         )
-        return ConfirmDialog()
+        return confirm_dialog
 
     def get_blockpools_compression_status_from_storagesystem(self) -> tuple:
         """
