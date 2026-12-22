@@ -6099,6 +6099,8 @@ class MDRMultiClusterDROperatorsDeploy(MultiClusterDROperatorsDeploy):
         super().__init__()
 
     def deploy(self):
+        if not config.DEPLOYMENT.get("use_custom_ingress_ssl_cert"):
+            create_ingress_cert_dr()
         # We need multicluster orchestrator on both the active/passive ACM clusters
         acm_indexes = get_all_acm_indexes()
         for i in acm_indexes:
