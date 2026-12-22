@@ -12,6 +12,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     skipif_ocs_version,
     tier1,
     tier2,
+    tier3,
 )
 from ocs_ci.framework.testlib import MCGTest
 from ocs_ci.helpers.helpers import create_resource, create_unique_resource_name
@@ -57,6 +58,11 @@ ENDPOINT_SCALE_TIMEOUT = 300
 ENDPOINT_SCALE_SLEEP = 15
 
 
+def _wait_for_quota_cache_settle():
+    """Wait for the quota admission cache to expire and refresh."""
+    sleep(QUOTA_CACHE_SETTLE)
+
+
 def _random_bytes(size):
     """
     Build an object body of a given size.
@@ -77,6 +83,12 @@ class StrictQuotaBuckets:
 
     Strict mode can only be enabled on an empty bucket, so every case needs its
     own bucket and everything is removed again on teardown.
+
+    This custom factory is necessary because:
+    - Strict quota mode requires per-test bucket creation and destruction
+    - The standard bucket_factory expects buckets to persist and be reused
+    - We need fine-grained control over CLI vs YAML creation with quota parameters
+    - Full cleanup between tests is critical for quota accounting validation
     """
 
     def __init__(self, mcg_obj):
@@ -333,13 +345,12 @@ def strict_quota_cli_supported(mcg_obj_session):
     usage = mcg_obj_session.exec_mcg_cmd(
         "obc create --help",
         namespace=config.ENV_DATA["cluster_namespace"],
-        ignore_error=True,
     )
     return STRICT_QUOTA_FLAG in f"{usage.stdout}{usage.stderr}"
 
 
 @pytest.fixture
-def single_endpoint_only(nb_ensure_endpoint_count):
+def single_endpoint_only_factory(nb_ensure_endpoint_count):
     """
     Hold the cluster at one endpoint for the duration of the test.
 
@@ -519,7 +530,7 @@ class TestMCGStrictQuota(MCGTest):
         expected = (MIB, 1) if expected_strict else (0, 0)
         verify_quota_usage(bucket, *expected)
 
-    @tier1
+    @tier3
     @polarion_id("OCS-8481")
     @pytest.mark.parametrize(
         argnames="surface",
@@ -595,9 +606,9 @@ class TestMCGStrictQuota(MCGTest):
                 "missing limit"
             )
 
-    @tier1
+    @tier2
     @polarion_id("OCS-8483")
-    @pytest.mark.usefixtures("single_endpoint_only")
+    @pytest.mark.usefixtures("single_endpoint_only_factory")
     def test_strict_quota_object_limit_enforcement(self, strict_quota_buckets):
         """
         Fill a strict bucket to its object limit, confirm a further upload is
@@ -625,7 +636,7 @@ class TestMCGStrictQuota(MCGTest):
         # An upload past the limit is refused, and so is one that adds no bytes
         # at all, because the slot is what is exhausted. The settle lets the
         # admission cache expire, so the refusal is decided on the real count.
-        sleep(QUOTA_CACHE_SETTLE)
+        _wait_for_quota_cache_settle()
         put_object_expect_quota_exceeded(obc, bucket, "over-1", _random_bytes(1024))
         put_object_expect_quota_exceeded(obc, bucket, "over-2", b"")
         verify_quota_usage(bucket, sum(sizes), limit, bucket_id)
@@ -653,7 +664,7 @@ class TestMCGStrictQuota(MCGTest):
 
         # That bucket holds a tiny fraction of its 1Gi size limit, so a refusal
         # here can only have come from the object limit.
-        sleep(QUOTA_CACHE_SETTLE)
+        _wait_for_quota_cache_settle()
         put_object_expect_quota_exceeded(
             both_obc, both_bucket, "obj-6", _random_bytes(MIB)
         )
@@ -662,7 +673,7 @@ class TestMCGStrictQuota(MCGTest):
 
     @tier1
     @polarion_id("OCS-8484")
-    @pytest.mark.usefixtures("single_endpoint_only")
+    @pytest.mark.usefixtures("single_endpoint_only_factory")
     def test_strict_quota_delete_frees_space_immediately(self, strict_quota_buckets):
         """
         Confirm a delete gives capacity back at once: free a slot and reuse it
@@ -686,7 +697,7 @@ class TestMCGStrictQuota(MCGTest):
             s3_put_object(obc, bucket, f"obj-{index}", body)
         verify_quota_usage(bucket, limit * MIB, limit, bucket_id)
         verify_quota_counter_matches_bucket(obc, bucket, bucket_id)
-        sleep(QUOTA_CACHE_SETTLE)
+        _wait_for_quota_cache_settle()
         put_object_expect_quota_exceeded(obc, bucket, "extra-1", body)
 
         # Freeing a slot makes it usable straight away, with no wait for the
@@ -722,7 +733,7 @@ class TestMCGStrictQuota(MCGTest):
 
     @tier2
     @polarion_id("OCS-8482")
-    @pytest.mark.usefixtures("single_endpoint_only")
+    @pytest.mark.usefixtures("single_endpoint_only_factory")
     def test_strict_quota_size_limit_enforcement(self, strict_quota_buckets):
         """
         Fill a strict bucket to its size limit, confirm writes are refused while
@@ -751,7 +762,7 @@ class TestMCGStrictQuota(MCGTest):
 
         # The rule is "would go over the limit", so even a single byte is
         # refused, and nothing half written may be left behind.
-        sleep(QUOTA_CACHE_SETTLE)
+        _wait_for_quota_cache_settle()
         put_object_expect_quota_exceeded(obc, bucket, "over-1", part)
         put_object_expect_quota_exceeded(obc, bucket, "over-2", b"x")
         verify_quota_usage(bucket, full, SIZE_LIMIT_PARTS, bucket_id)
