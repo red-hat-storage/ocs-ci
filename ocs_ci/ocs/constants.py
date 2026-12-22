@@ -40,11 +40,6 @@ TEMPLATE_DEPLOYMENT_DIR_NMSTATE = os.path.join(TEMPLATE_DIR, "nmstate-deployment
 TEMPLATE_DEPLOYMENT_DIR_INF = os.path.join(
     TEMPLATE_DIR, "ingress-node-firewall-deployment"
 )
-TEMPLATE_CEPH_DIR = os.path.join(TEMPLATE_DIR, "ceph")
-RBD_TIMED_DIFF_SCRIPT = os.path.join(TEMPLATE_CEPH_DIR, "rbd_timed_diff.py")
-RBD_REBUILD_SNAPSHOT_OBJECT_MAPS_SCRIPT = os.path.join(
-    TEMPLATE_CEPH_DIR, "rbd_rebuild_snapshot_object_maps.py"
-)
 TEMPLATE_CSI_DIR = os.path.join(TEMPLATE_DIR, "CSI")
 TEMPLATE_CSI_LVM_DIR = os.path.join(TEMPLATE_CSI_DIR, "lvm")
 TEMPLATE_CSI_RBD_DIR = os.path.join(TEMPLATE_CSI_DIR, "rbd")

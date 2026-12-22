@@ -246,39 +246,20 @@ def run_io_on_small_groups_of_pods(
         time.sleep(wait_between_groups)
 
 
-def exec_python_script_on_pod(pod_obj, script_path, *args, timeout=600):
+def exec_python_script_on_pod(pod_obj, script, *args, timeout=600):
     """
-    Run a python script file in a pod with ``python3 -c``. The script reads its
+    Run a python script in a pod with ``python3 -c``. The script reads its
     arguments from ``sys.argv[1]`` as a JSON list and prints a JSON value.
 
     Args:
         pod_obj (Pod): The pod to run the script in
-        script_path (str): Path of the script file on the local machine
+        script (str): The python script
         *args: JSON serializable arguments of the script
         timeout (int): Timeout in seconds of the command
 
     Returns:
         object: The JSON value printed by the script
-
-    Example:
-        A script that reads its arguments from ``sys.argv[1]`` and prints a
-        JSON value::
-
-            import json
-            import sys
-
-            pool, image = json.loads(sys.argv[1])
-            print(json.dumps({"spec": f"{pool}/{image}"}))
-
-        Run it in the Ceph tools pod and use the returned value::
-
-            result = exec_python_script_on_pod(
-                get_ceph_tools_pod(), "/path/to/script.py", "my-pool", "my-image"
-            )
-            # result == {"spec": "my-pool/my-image"}
     """
-    with open(script_path) as script_file:
-        script = script_file.read()
     command = f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(args))}"
     output = pod_obj.exec_cmd_on_pod(command, out_yaml_format=False, timeout=timeout)
     return json.loads(output)

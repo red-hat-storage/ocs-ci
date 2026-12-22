@@ -9,7 +9,7 @@ images themselves are repaired offline, after the workloads are stopped.
 
 The dedicated ODF CLI scan/repair command is not available yet, so the
 detection and repair are implemented in ``get_missing_rbd_image_features`` and
-``repair_rbd_image`` of ``ocs_ci.helpers.rbd_image_feature_helpers``. Replace
+``repair_rbd_image`` of ``ocs_ci.ocs.rbd_image``. Replace
 only those two functions when the dedicated command lands.
 
 Alert checks are not covered because they are not verified yet.
@@ -37,7 +37,8 @@ from ocs_ci.helpers.pod_helpers import (
     write_and_verify_files,
     write_file_with_fio,
 )
-from ocs_ci.helpers.rbd_image_feature_helpers import (
+from ocs_ci.ocs import constants
+from ocs_ci.ocs.rbd_image import (
     delete_pods_and_wait_for_no_rbd_watchers,
     get_missing_rbd_image_features,
     get_omap_generator_logs,
@@ -47,7 +48,6 @@ from ocs_ci.helpers.rbd_image_feature_helpers import (
     verify_automatic_parent_repair,
     verify_rbd_image_repaired,
 )
-from ocs_ci.ocs import constants
 from ocs_ci.ocs.resources.pod import check_file_existence, get_file_path
 from ocs_ci.utility.utils import ceph_health_check
 

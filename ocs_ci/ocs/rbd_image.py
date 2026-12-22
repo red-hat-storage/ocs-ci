@@ -13,13 +13,17 @@ import re
 
 from ocs_ci.framework import config
 from ocs_ci.helpers import helpers
-from ocs_ci.helpers.pod_helpers import exec_python_script_on_pod
 from ocs_ci.ocs import constants
+from ocs_ci.ocs.exceptions import UnexpectedBehaviour
 from ocs_ci.ocs.resources.pod import (
     delete_pods,
     get_ceph_tools_pod,
     get_pod_logs,
     get_rbdfsplugin_provisioner_pods,
+)
+from ocs_ci.utility.rbd_image_utils import (
+    rbd_rebuild_snapshot_object_maps,
+    rbd_timed_diff,
 )
 from ocs_ci.utility.utils import TimeoutSampler
 
@@ -158,13 +162,14 @@ def delete_pods_and_wait_for_no_rbd_watchers(pool, pods, pvcs):
         pvcs (list): PVCs mounted by the pods
 
     Raises:
-        AssertionError: If the volumes are not detached
+        UnexpectedBehaviour: If the volumes are not detached
     """
     delete_pods(pods)
     log.info("VolumeAttachments of the stopped workloads are gone")
-    assert helpers.wait_for_volume_detachment(
-        pvcs
-    ), "Volumes were not detached after the pods were deleted"
+    if not helpers.wait_for_volume_detachment(pvcs):
+        raise UnexpectedBehaviour(
+            "Volumes were not detached after the pods were deleted"
+        )
     wait_for_no_rbd_image_watchers(pool, [pvc.get_rbd_image_name for pvc in pvcs])
 
 
@@ -197,9 +202,7 @@ def time_rbd_diff(pool, image):
     Returns:
         tuple: The elapsed seconds and the list of diff extents
     """
-    result = exec_python_script_on_pod(
-        get_ceph_tools_pod(), constants.RBD_TIMED_DIFF_SCRIPT, _image_spec(pool, image)
-    )
+    result = rbd_timed_diff(get_ceph_tools_pod(), _image_spec(pool, image))
     log.info(
         f"rbd diff --whole-object of {image} took {result['elapsed']:.3f}s "
         f"and returned {len(result['extents'])} extents"
@@ -241,24 +244,25 @@ def rebuild_trash_snapshots_object_maps(pool, image, snapshot_ids):
         snapshot_ids (list): IDs of the trash snapshots
 
     Raises:
-        AssertionError: If a snapshot is missing a feature or has flags set
+        UnexpectedBehaviour: If a snapshot is missing a feature or has flags set
     """
-    results = exec_python_script_on_pod(
+    results = rbd_rebuild_snapshot_object_maps(
         get_ceph_tools_pod(),
-        constants.RBD_REBUILD_SNAPSHOT_OBJECT_MAPS_SCRIPT,
         pool,
         image,
         list(snapshot_ids),
         list(constants.REQUIRED_RBD_IMAGE_FEATURES),
     )
-    assert [result["snapshot_id"] for result in results] == list(
-        snapshot_ids
-    ), f"Unexpected object map rebuild result for {image}: {results}"
+    if [result["snapshot_id"] for result in results] != list(snapshot_ids):
+        raise UnexpectedBehaviour(
+            f"Unexpected object map rebuild result for {image}: {results}"
+        )
     for result in results:
         log.info(f"Rebuilt the object map of trash snapshot of {image}: {result}")
-        assert (
-            not result["missing_features"] and result["flags"] == 0
-        ), f"Trash snapshot of {image} was not repaired: {result}"
+        if result["missing_features"] or result["flags"] != 0:
+            raise UnexpectedBehaviour(
+                f"Trash snapshot of {image} was not repaired: {result}"
+            )
 
 
 def repair_rbd_image(odf_cli_runner, pool, image):
@@ -303,21 +307,24 @@ def verify_rbd_image_repaired(pool, image):
         image (str): RBD image name
 
     Raises:
-        AssertionError: If a required feature is missing or a flag is set
+        UnexpectedBehaviour: If a required feature is missing or a flag is set
     """
     log.info(f"Image {image} has all the required features and no flags")
     missing = get_missing_rbd_image_features(pool, image)
-    assert not missing, f"Image {image} is missing the features {missing}"
+    if missing:
+        raise UnexpectedBehaviour(f"Image {image} is missing the features {missing}")
     check_rbd_object_map(pool, image)
     flags = get_rbd_image_info(pool, image)["flags"]
-    assert not flags, f"Image {image} has flags set: {flags}"
+    if flags:
+        raise UnexpectedBehaviour(f"Image {image} has flags set: {flags}")
     for snapshot in get_rbd_image_snapshots(pool, image):
         if not is_trash_snapshot(snapshot):
             check_rbd_object_map(pool, image, snapshot["name"])
             flags = get_rbd_image_info(pool, image, snapshot["name"])["flags"]
-            assert (
-                not flags
-            ), f"Snapshot {snapshot['name']} of {image} has flags set: {flags}"
+            if flags:
+                raise UnexpectedBehaviour(
+                    f"Snapshot {snapshot['name']} of {image} has flags set: {flags}"
+                )
 
 
 def get_omap_generator_logs():
@@ -348,10 +355,12 @@ def verify_automatic_parent_repair(pool, child_image, controller_logs):
         controller_logs (str): The csi-omap-generator logs
 
     Raises:
-        AssertionError: If the repair is not logged or the parent is not healthy
+        UnexpectedBehaviour: If the repair is not logged or the parent is not
+            healthy
     """
     parent = get_rbd_image_info(pool, child_image).get("parent")
-    assert parent, f"Image {child_image} has no parent"
+    if not parent:
+        raise UnexpectedBehaviour(f"Image {child_image} has no parent")
     parent_image, parent_snapshot = parent["image"], parent["snapshot"]
     log.info(f"Intermediate parent of {child_image}: {parent_image}@{parent_snapshot}")
     # The controller logs the parent snapshot by its ID, not by its name
@@ -362,16 +371,23 @@ def verify_automatic_parent_repair(pool, child_image, controller_logs):
     )
     parent_spec = re.escape(_image_spec(pool, parent_image))
     log.info(f"The automatic repair of {parent_image} is logged")
-    assert re.search(
+    if not re.search(
         rf"enabled missing fast-diff features on image {parent_spec}\b",
         controller_logs,
-    ), f"No automatic feature repair log found for {parent_image}"
-    assert re.search(
+    ):
+        raise UnexpectedBehaviour(
+            f"No automatic feature repair log found for {parent_image}"
+        )
+    if not re.search(
         rf"rebuilt object map of {parent_spec}@{parent_snapshot_id}\b",
         controller_logs,
-    ), f"No automatic object map rebuild log found for {parent_image}"
-    assert not get_missing_rbd_image_features(
-        pool, parent_image
-    ), f"Intermediate parent {parent_image} is missing required features"
+    ):
+        raise UnexpectedBehaviour(
+            f"No automatic object map rebuild log found for {parent_image}"
+        )
+    if get_missing_rbd_image_features(pool, parent_image):
+        raise UnexpectedBehaviour(
+            f"Intermediate parent {parent_image} is missing required features"
+        )
     check_rbd_object_map(pool, parent_image)
     check_rbd_object_map(pool, parent_image, parent_snapshot)
