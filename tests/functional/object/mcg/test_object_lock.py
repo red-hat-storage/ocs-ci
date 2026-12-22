@@ -3,10 +3,12 @@ End-to-end Object Lock testing for MCG/NooBaa.
 Tests GOVERNANCE and COMPLIANCE modes with comprehensive coverage.
 """
 
+import json
 import logging
 import pytest
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from functools import partial
 
 import botocore.exceptions
 
@@ -20,6 +22,10 @@ from ocs_ci.framework.pytest_customization.marks import (
     skipif_ibm_cloud_managed,
 )
 from ocs_ci.ocs.bucket_utils import (
+    put_bucket_policy,
+    run_s3_ops_in_parallel,
+    s3_get_bucket_versioning,
+    s3_get_object_version_ids,
     s3_put_object_lock_configuration,
     s3_get_object_lock_configuration,
     s3_put_object,
@@ -37,12 +43,164 @@ from ocs_ci.ocs.resources.mcg_lifecycle_policies import (
     LifecyclePolicy,
     ExpirationRule,
 )
+from ocs_ci.ocs.resources.bucket_policy import gen_bucket_policy
+from ocs_ci.ocs.resources.objectbucket import OBC
 from ocs_ci.ocs.resources.pod import restart_pods_having_label
 from ocs_ci.ocs import constants
 from ocs_ci.framework import config
 from ocs_ci.framework.testlib import MCGTest
 
 logger = logging.getLogger(__name__)
+
+ACCESS_DENIED_CODES = ("AccessDenied", "Forbidden")
+CONCURRENCY = 5
+# Allowed drift when comparing RetainUntilDate values, in seconds
+RETENTION_DATE_TOLERANCE = 2
+SHORT_RETENTION_SECONDS = 5
+POLICY_PROP_SLEEP = 120
+USERS = ("admin", "user_a", "user_b")
+
+
+def get_retain_until(days=0, seconds=0):
+    """
+    Get a timezone aware retention date relative to now
+
+    Args:
+        days (int): Number of days from now
+        seconds (int): Number of seconds from now
+
+    Returns:
+        datetime: The retention date, in UTC
+
+    """
+    return datetime.now(timezone.utc) + timedelta(days=days, seconds=seconds)
+
+
+def put_object_with_retention(s3_obj, bucket_name, key, data, mode, retain_until):
+    """
+    Upload an object and set retention on the exact version that was created.
+    The version ID is taken from the upload response, so another principal
+    writing the same key in the meantime does not affect it
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucket_name (str): Name of the bucket
+        key (str): Object key
+        data (str): Content of the object
+        mode (str): 'GOVERNANCE' or 'COMPLIANCE'
+        retain_until (datetime): Retention expiration date
+
+    Returns:
+        str: The ID of the version that was created
+
+    """
+    version_id = s3_put_object(s3_obj, bucket_name, key, data)["VersionId"]
+    s3_put_object_retention(
+        s3_obj, bucket_name, key, mode, retain_until, version_id=version_id
+    )
+    return version_id
+
+
+def get_error_code(error):
+    """
+    Get the S3 error code of a ClientError, or the exception class name for
+    any other exception
+
+    Args:
+        error (Exception): The exception to describe
+
+    Returns:
+        str: The S3 error code or the exception class name
+
+    """
+    if isinstance(error, botocore.exceptions.ClientError):
+        return error.response["Error"]["Code"]
+    return type(error).__name__
+
+
+def get_errors(outcomes):
+    """
+    Get the exceptions out of the outcomes of run_s3_ops_in_parallel
+
+    Args:
+        outcomes (list): (result, exception) tuples
+
+    Returns:
+        list: The exceptions of the operations that failed
+
+    """
+    return [error for _, error in outcomes if error]
+
+
+def assert_no_errors(outcomes, description):
+    """
+    Assert that none of the operations run by run_s3_ops_in_parallel failed
+
+    Args:
+        outcomes (list): (result, exception) tuples
+        description (str): What the operations did, used in the messages
+
+    """
+    errors = get_errors(outcomes)
+    logger.assertion(f"Failed {description}: {errors}")
+    assert not errors, f"Concurrent {description} failed: {errors}"
+
+
+def assert_s3_error(exc_info, expected_codes, description):
+    """
+    Assert that a request failed with one of the expected S3 error codes
+
+    Args:
+        exc_info (ExceptionInfo): The pytest.raises(ClientError) context
+        expected_codes (tuple): The acceptable S3 error codes
+        description (str): What was blocked, used in the messages
+
+    """
+    code = get_error_code(exc_info.value)
+    logger.assertion(f"{description}: expected one of {expected_codes}, actual={code}")
+    assert code in expected_codes, f"{description}: unexpected error {code}"
+
+
+def assert_version_deleted(s3_obj, bucket_name, object_key, version_id):
+    """
+    Assert that a version of an object is not listed anymore
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucket_name (str): Name of the bucket
+        object_key (str): Object key
+        version_id (str): The version that is expected to be gone
+
+    """
+    remaining = s3_get_object_version_ids(s3_obj, bucket_name, object_key)
+    logger.assertion(f"Versions of {object_key}: {remaining}, deleted={version_id}")
+    assert version_id not in remaining, f"Version {version_id} was not deleted"
+
+
+def build_bucket_policy(bucket_name, grants):
+    """
+    Build a bucket policy with a statement per principal
+
+    Args:
+        bucket_name (str): Name of the bucket the policy applies to
+        grants (list): (sid, principal, actions) tuples, where actions are
+            S3 actions without the "s3:" prefix, e.g. ["PutObject"]
+
+    Returns:
+        dict: The bucket policy
+
+    """
+    statements = []
+    for sid, principal, actions in grants:
+        statements.extend(
+            gen_bucket_policy(
+                user_list=[principal],
+                actions_list=actions,
+                resources_list=[bucket_name, f"{bucket_name}/*"],
+                sid=sid,
+            )["Statement"]
+        )
+    return {"Version": "2012-10-17", "Statement": statements}
 
 
 @mcg
@@ -749,3 +907,340 @@ class TestObjectLockCompliance(MCGTest):
             "COMPLIANCE bucket cleanup complete - delete markers created, "
             "versions remain until retention expires (1-7 days)"
         )
+
+
+@mcg
+@red_squad
+@runs_on_provider
+class TestObjectLockMultiUserConcurrency(MCGTest):
+    """
+    Object Lock testing with several principals (admin-user,
+    user-a and user-b) working on the same bucket, followed by concurrency
+    (race condition) scenarios.
+    """
+
+    @pytest.fixture()
+    def principals(self, mcg_obj_session, bucket_factory):
+        """
+        Get the NooBaa admin account together with two regular accounts.
+
+        The regular accounts are the accounts of two OBCs, as these are the
+        accounts whose bucket policy principal (an ARN on ODF 4.21 and above)
+        is exposed by the OBC class.
+
+        Returns:
+            dict: S3 objects of the principals, with the keys admin, user_a
+                and user_b. Each of them can be passed to the s3_* helpers
+                of bucket_utils. user_a and user_b are OBC objects, so their
+                bucket policy principal is id_for_policy_principal
+
+        """
+        principals = {"admin": mcg_obj_session}
+        for key in ("user_a", "user_b"):
+            obc_name = bucket_factory(amount=1, interface="OC")[0].name
+            principals[key] = OBC(obc_name)
+        return principals
+
+    @pytest.fixture()
+    def object_lock_bucket(self, bucket_factory, principals):
+        """
+        Create a versioned Object Lock bucket owned by the admin account,
+        that user-a has full access to and user-b has no access to. The
+        bucket has no default retention. The bucket_factory teardown takes
+        care of removing the locks and deleting the bucket.
+
+        Returns:
+            str: The name of the bucket
+
+        """
+        admin, user_a = principals["admin"], principals["user_a"]
+        bucket_name = bucket_factory(amount=1, interface="S3", object_lock=True)[0].name
+        s3_put_bucket_versioning(admin, bucket_name, status="Enabled")
+        policy = build_bucket_policy(
+            bucket_name,
+            [("UserAFullAccess", user_a.id_for_policy_principal, ["*"])],
+        )
+        put_bucket_policy(admin, bucket_name, json.dumps(policy))
+
+        logger.info(f"Waiting {POLICY_PROP_SLEEP}s for the policy to take effect")
+        time.sleep(POLICY_PROP_SLEEP)
+        return bucket_name
+
+    @tier2
+    @skipif_external_mode
+    @skipif_ibm_cloud_managed
+    @polarion_id("OCS-XXXX")  # TODO: assign Polarion ID before merge
+    def test_object_lock_multiuser_concurrency(self, principals, object_lock_bucket):
+        """
+        Object Lock with multiple users, and under concurrent requests
+
+        Steps:
+        1. Setup: Object Lock bucket owned by admin-user with versioning
+           enabled, shared with user-a only. user-a and user-b are the
+           accounts of two OBCs
+        2. User isolation and bypass: user-a uploads report.pdf (GOVERNANCE
+           30d). user-a delete is blocked, user-b delete is denied, and
+           admin-user deletes it with the bypass header
+        3. Legal hold across users: user-a uploads invoice.pdf (GOVERNANCE
+           15d). admin-user applies a legal hold and shortens the GOVERNANCE
+           retention to a few seconds with bypass. Once it expired, user-a
+           delete is blocked by the legal hold alone. admin-user removes the
+           legal hold and user-a deletes the object
+        4. Concurrent writes to the same object (versioning race)
+        5. Concurrent deletes of the same version: without the bypass header
+           they are all denied, then with and without it racing
+        6. Concurrent retention extensions
+        7. Concurrent legal hold apply/remove
+        8. Concurrent upload and retention modification
+        """
+        bucket = object_lock_bucket
+        admin, user_a, user_b = (principals[k] for k in USERS)
+
+        logger.test_step("Verifying the Object Lock bucket setup")
+        lock_config = s3_get_object_lock_configuration(admin, bucket)
+        logger.assertion(f"Object Lock configuration: {lock_config}")
+        assert lock_config["ObjectLockConfiguration"]["ObjectLockEnabled"] == "Enabled"
+        versioning = s3_get_bucket_versioning(admin, bucket)
+        logger.assertion(f"Versioning status: {versioning.get('Status')}")
+        assert versioning["Status"] == "Enabled"
+
+        key = "report.pdf"
+
+        logger.test_step("User isolation - user-a uploads a GOVERNANCE 30d object")
+        version_id = put_object_with_retention(
+            user_a, bucket, key, "report", "GOVERNANCE", get_retain_until(days=30)
+        )
+        logger.info("Verifying user-a cannot delete its protected object")
+        verify_object_lock_protection(
+            user_a, bucket, key, version_id=version_id, expect_protected=True
+        )
+        logger.info("Verifying user-b is isolated from the object")
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
+            s3_delete_object(user_b, bucket, key, versionid=version_id)
+        assert_s3_error(exc_info, ACCESS_DENIED_CODES, "user-b delete")
+        logger.info("Verifying admin-user deletes the object with bypass")
+        s3_delete_object(
+            admin, bucket, key, versionid=version_id, bypass_governance_retention=True
+        )
+        assert_version_deleted(user_a, bucket, key, version_id)
+
+        key = "invoice.pdf"
+
+        logger.test_step("Legal hold - user-a uploads a GOVERNANCE 15d object")
+        version_id = put_object_with_retention(
+            user_a, bucket, key, "invoice", "GOVERNANCE", get_retain_until(days=15)
+        )
+        logger.info("admin-user applies a legal hold")
+        s3_put_object_legal_hold(admin, bucket, key, "ON", version_id=version_id)
+        logger.info(
+            f"admin-user shortens the retention to {SHORT_RETENTION_SECONDS}s "
+            "with bypass (NooBaa rejects a retention date in the past)"
+        )
+        s3_put_object_retention(
+            admin,
+            bucket,
+            key,
+            "GOVERNANCE",
+            get_retain_until(seconds=SHORT_RETENTION_SECONDS),
+            version_id=version_id,
+            bypass_governance_retention=True,
+        )
+        logger.info("Waiting for the retention to expire")
+        time.sleep(SHORT_RETENTION_SECONDS + 1)
+        logger.info("Verifying user-a delete is blocked by the legal hold alone")
+        verify_object_lock_protection(
+            user_a, bucket, key, version_id=version_id, expect_protected=True
+        )
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
+            s3_delete_object(
+                admin,
+                bucket,
+                key,
+                versionid=version_id,
+                bypass_governance_retention=True,
+            )
+        assert_s3_error(exc_info, ("AccessDenied",), "bypass delete of a held object")
+        logger.info("admin-user removes the legal hold, user-a deletes the object")
+        s3_put_object_legal_hold(admin, bucket, key, "OFF", version_id=version_id)
+        s3_delete_object(user_a, bucket, key, versionid=version_id)
+        assert_version_deleted(user_a, bucket, key, version_id)
+
+        key = "race-writes"
+
+        logger.test_step(f"Concurrent writes - {CONCURRENCY} threads, same key")
+        outcomes = run_s3_ops_in_parallel(
+            [
+                partial(s3_put_object, (admin, user_a)[i % 2], bucket, key, f"data-{i}")
+                for i in range(CONCURRENCY)
+            ]
+        )
+        assert_no_errors(outcomes, "writes")
+        returned_ids = {result["VersionId"] for result, _ in outcomes}
+        listed_ids = s3_get_object_version_ids(admin, bucket, key)
+        logger.assertion(
+            f"Distinct versions: returned={len(returned_ids)}, "
+            f"listed={len(listed_ids)}, expected={CONCURRENCY}"
+        )
+        assert len(returned_ids) == CONCURRENCY
+        assert set(listed_ids) == returned_ids
+
+        key = "race-deletes"
+
+        logger.test_step(f"Concurrent deletes - {CONCURRENCY} threads, same version")
+        version_id = put_object_with_retention(
+            user_a, bucket, key, "data", "GOVERNANCE", get_retain_until(days=1)
+        )
+        logger.info("Deletes without the bypass header are all denied")
+        outcomes = run_s3_ops_in_parallel(
+            [
+                partial(
+                    s3_delete_object,
+                    (admin, user_a)[i % 2],
+                    bucket,
+                    key,
+                    versionid=version_id,
+                )
+                for i in range(CONCURRENCY)
+            ]
+        )
+        error_codes = [get_error_code(error) for error in get_errors(outcomes)]
+        logger.assertion(f"Error codes of the deletes without bypass: {error_codes}")
+        assert error_codes == ["AccessDenied"] * CONCURRENCY, error_codes
+        remaining = s3_get_object_version_ids(admin, bucket, key)
+        logger.assertion(f"Versions of {key}: {remaining}, protected={version_id}")
+        assert version_id in remaining, "Protected version was deleted"
+
+        logger.info("Deletes with and without the bypass header, racing")
+        with_bypass = [i % 2 == 0 for i in range(CONCURRENCY)]
+        outcomes = run_s3_ops_in_parallel(
+            [
+                partial(
+                    s3_delete_object,
+                    admin,
+                    bucket,
+                    key,
+                    versionid=version_id,
+                    bypass_governance_retention=bypass,
+                )
+                for bypass in with_bypass
+            ]
+        )
+        bypass_outcomes = [o for o, bypass in zip(outcomes, with_bypass) if bypass]
+        plain_outcomes = [o for o, bypass in zip(outcomes, with_bypass) if not bypass]
+        bypass_codes = [get_error_code(error) for error in get_errors(bypass_outcomes)]
+        plain_codes = [get_error_code(error) for error in get_errors(plain_outcomes)]
+        logger.assertion(
+            f"Error codes with bypass: {bypass_codes}, without bypass: "
+            f"{plain_codes}, bypass deletes succeeded="
+            f"{len(bypass_outcomes) - len(bypass_codes)}"
+        )
+        assert len(bypass_codes) < len(bypass_outcomes), "No bypass delete succeeded"
+        assert all(code == "NoSuchKey" for code in bypass_codes), bypass_codes
+        assert all(
+            code in ("AccessDenied", "NoSuchKey") for code in plain_codes
+        ), plain_codes
+        assert_version_deleted(admin, bucket, key, version_id)
+
+        key = "race-retention"
+
+        logger.test_step(f"Concurrent retention extensions - {CONCURRENCY} threads")
+        version_id = s3_put_object(user_a, bucket, key, "data")["VersionId"]
+        dates = [get_retain_until(days=i + 1) for i in range(CONCURRENCY)]
+        outcomes = run_s3_ops_in_parallel(
+            [
+                partial(
+                    s3_put_object_retention,
+                    user_a,
+                    bucket,
+                    key,
+                    "GOVERNANCE",
+                    retain_until,
+                    version_id=version_id,
+                )
+                for retain_until in dates
+            ]
+        )
+        results = [get_error_code(error) if error else "ok" for _, error in outcomes]
+        logger.assertion(f"Latest date update succeeded: error={outcomes[-1][1]}")
+        assert outcomes[-1][1] is None, "Extending to the latest date failed"
+        error_codes = [get_error_code(error) for error in get_errors(outcomes)]
+        logger.assertion(f"Error codes of the lost updates: {error_codes}")
+        assert all(code == "AccessDenied" for code in error_codes)
+        final = s3_get_object_retention(user_a, bucket, key, version_id=version_id)[
+            "Retention"
+        ]["RetainUntilDate"]
+        drift = abs((final - dates[-1]).total_seconds())
+        logger.assertion(
+            f"Final retention date {final}, latest requested {dates[-1]}, "
+            f"drift={drift}s"
+        )
+        assert drift <= RETENTION_DATE_TOLERANCE, (
+            f"Final retention {final} differs from the latest requested "
+            f"{dates[-1]} by {drift}s. Results per request (1 to "
+            f"{CONCURRENCY} days): {results}"
+        )
+
+        key = "race-legal-hold"
+
+        logger.test_step(f"Concurrent legal hold toggle - {2 * CONCURRENCY} threads")
+        version_id = s3_put_object(user_a, bucket, key, "data")["VersionId"]
+        outcomes = run_s3_ops_in_parallel(
+            [
+                partial(
+                    s3_put_object_legal_hold,
+                    admin,
+                    bucket,
+                    key,
+                    status,
+                    version_id=version_id,
+                )
+                for _ in range(CONCURRENCY)
+                for status in ("ON", "OFF")
+            ]
+        )
+        assert_no_errors(outcomes, "legal hold updates")
+        statuses = [
+            s3_get_object_legal_hold(user_a, bucket, key, version_id=version_id)[
+                "LegalHold"
+            ]["Status"]
+            for _ in range(3)
+        ]
+        logger.assertion(f"Legal hold status over 3 reads: {statuses}")
+        assert statuses[0] in ("ON", "OFF")
+        assert len(set(statuses)) == 1, f"Legal hold state flipped: {statuses}"
+        logger.info("Verifying the object is not stuck")
+        s3_put_object_legal_hold(admin, bucket, key, "OFF", version_id=version_id)
+        s3_delete_object(user_a, bucket, key, versionid=version_id)
+        assert_version_deleted(admin, bucket, key, version_id)
+
+        base_key = "race-base"
+        new_keys = [f"race-new-{i}" for i in range(CONCURRENCY)]
+
+        logger.test_step("Concurrent upload and retention modification")
+        base_version = s3_put_object(user_a, bucket, base_key, "data")["VersionId"]
+        operations = [
+            partial(s3_put_object, user_a, bucket, key, "data") for key in new_keys
+        ]
+        operations.append(
+            partial(
+                s3_put_object_retention,
+                admin,
+                bucket,
+                base_key,
+                "GOVERNANCE",
+                get_retain_until(days=1),
+                version_id=base_version,
+            )
+        )
+        assert_no_errors(run_s3_ops_in_parallel(operations), "uploads and retention")
+        logger.info("Verifying the lock state of every object")
+        verify_object_lock_protection(
+            admin, bucket, base_key, version_id=base_version, expect_protected=True
+        )
+        for key in new_keys:
+            versions = s3_get_object_version_ids(admin, bucket, key)
+            logger.assertion(f"Versions of {key}: {versions}")
+            assert len(versions) == 1
+            verify_object_lock_protection(
+                admin, bucket, key, version_id=versions[0], expect_protected=False
+            )
