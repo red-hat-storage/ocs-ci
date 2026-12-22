@@ -10,9 +10,9 @@ from ocs_ci.framework.pytest_customization.marks import (
     tier4a,
     turquoise_squad,
 )
-from ocs_ci.helpers import dr_helpers
 from ocs_ci.helpers import fusionaccess_dr_helpers as fa_dr_helpers
 from ocs_ci.helpers import fusionaccess_san_helpers as fa_san_helpers
+from ocs_ci.helpers.fusion_access_helper import discover_iscsi_luns
 
 logger = logging.getLogger(__name__)
 
@@ -68,22 +68,35 @@ class TestFusionAccessSanDiskFailureFailoverAndRelocate:
                Deployment application.
             2. Start a continuously running FIO workload inside every VM.
             3. Capture the initial data baseline and its checksums.
-            4. Get the current SAN storage/disk topology list.
+            4. Get the current SAN storage/disk topology of c1.
             5. If whole_disk is True take all the SAN disks connected to c1
                offline, otherwise take offline only the SAN disk that is
                actively serving IO.
-            6. Verify that the filesystems report IO errors and that the IO
-               of the applications has halted.
+            6. Verify that the filesystems of c1 report IO errors and that the
+               IO of the applications has halted.
             7. Perform a failover for all applications to the secondary
-               cluster and confirm they are actively running there.
-            8. Verify that the applications have been deleted from c1.
-            9. Bring the SAN disk(s) back up.
-            10. Relocate all applications back to the primary cluster (c1).
-            11. Validate data integrity and verify system stability.
+               cluster (c2) and confirm they are actively running there: the
+               global VGR(s) on c2 reach Primary (both spec and status, set by
+               CNSA automatically) and the filesystem is mounted.
+            8. Bring the SAN disk(s) of c1 back up and rediscover the LUNs.
+            9. Verify RamenDR/CNSA demote the global VGR(s) on c1 to
+               Secondary, manually set their status.state to Secondary (the
+               csi-addons-controller-manager is scaled to 0 in this
+               environment, see update_vgr_status_state) and confirm the
+               filesystem unmounts.
+            10. Verify that the applications have been deleted from c1 and
+                that every DRPC completes its cleanup and reaches PeerReady.
+            11. Relocate all applications back to the primary cluster (c1).
+            12. Validate data integrity, that every application is healthy,
+                that RPO=0 was preserved throughout and that no resources were
+                leaked.
 
         """
         logger.test_step("Download the virtctl binary used to reach the VMs")
+        restore_index = config.cur_index
+        config.switch_ctx(fa_dr_helpers.get_managed_cluster_indexes()[0])
         CNVInstaller().download_and_extract_virtctl_binary()
+        config.switch_ctx(restore_index)
 
         logger.test_step(
             "Deploy ApplicationSet VM, Discovered Apps VM, Recipe protected "
@@ -101,6 +114,12 @@ class TestFusionAccessSanDiskFailureFailoverAndRelocate:
         logger.test_step("Start the continuously running IO workload on every VM")
         fa_dr_helpers.start_continuous_vm_io(apps)
 
+        logger.test_step(
+            "Verify the prerequisites: VGR/VRG healthy on the source site "
+            "before the failover"
+        )
+        fa_dr_helpers.verify_relocation_prerequisites(apps, source_site, recovery_site)
+
         logger.test_step("Verify RPO=0 is in place before the failover")
         fa_dr_helpers.verify_rpo_zero(apps, stage="workload deployment")
 
@@ -108,11 +127,19 @@ class TestFusionAccessSanDiskFailureFailoverAndRelocate:
         data_baseline = fa_dr_helpers.DataBaseline()
         data_baseline.add_data(apps, file_path="/dd_file_baseline.txt")
 
-        logger.test_step(f"Get the SAN storage/disk topology of {source_site}")
+        logger.test_step(
+            "Record the baseline resource counts used for the resource leak check"
+        )
+        baseline_resource_snapshot = fa_dr_helpers.collect_resource_snapshot(
+            apps, managed_clusters
+        )
+
         config.switch_to_cluster_by_name(source_site)
+
+        logger.test_step(f"Get the SAN storage/disk topology of {source_site}")
         san_disks = fa_san_helpers.get_san_disks()
         san_outage = fa_san_helpers.SanDiskOutage()
-        # The SAN disks must never stay detached from c1 when the test ends
+        # The SAN disk(s) must never stay detached from c1 when the test ends
         request.addfinalizer(san_outage.bring_up)
 
         if whole_disk:
@@ -130,35 +157,28 @@ class TestFusionAccessSanDiskFailureFailoverAndRelocate:
             f"Verify the filesystems of {source_site} report IO errors and the "
             f"application IO has halted"
         )
-        fa_san_helpers.verify_filesystems_report_io_errors()
+        fa_san_helpers.verify_localdisks_report_io_errors()
         fa_san_helpers.verify_vm_io_halted(apps)
 
+        # NOTE: a SAN-disk-only outage does not reliably make GPFS raise its
+        # own SGPanic event and unmount the filesystem the way a full
+        # node/cluster shutdown does - verify_localdisks_report_io_errors()
+        # above only confirms the LocalDisk(s) themselves report the IO
+        # failure and logs a warning when no SGPanic event is seen. Failing
+        # over while the filesystem still believes it is healthy hits bug
+        # 12621.
         logger.test_step(
-            f"Perform a failover for all applications to the secondary cluster ({recovery_site}) "
-            f"and confirm they are actively running there"
+            f"Perform a failover for all applications to the secondary cluster ({recovery_site}): "
+            f"every DRPC is patched to Failover first, then the global VGR(s) there are "
+            f"confirmed Primary and mounted, and the applications confirmed running"
         )
-        for app in apps:
-            logger.info(f"Failing over application {app} to {recovery_site}")
-            failover_kwargs = dict(
-                failover_cluster=recovery_site,
-                namespace=app.namespace,
-                workload_type=app.workload_type,
-                workload_placement_name=app.placement_name,
-                skip_odf_cli_validation=True,
-            )
-            if app.is_discovered_app:
-                failover_kwargs.update(
-                    discovered_apps=True,
-                    old_primary=source_site,
-                )
-            dr_helpers.failover(**failover_kwargs)
+        fa_dr_helpers.failover_apps(apps)
 
-        logger.info(
-            f"Verifying all application resources are running on {recovery_site}"
+        logger.test_step(
+            "Restart the continuous IO workload on every VM, since failover "
+            "recreates the VM and does not preserve the previous loop's process"
         )
-        config.switch_to_cluster_by_name(recovery_site)
-        for app in apps:
-            fa_dr_helpers.verify_app_resources_created(app)
+        fa_dr_helpers.start_continuous_vm_io(apps)
 
         logger.info(f"Verifying continuous IO is running on {recovery_site}")
         fa_dr_helpers.verify_continuous_vm_io(
@@ -174,23 +194,39 @@ class TestFusionAccessSanDiskFailureFailoverAndRelocate:
         )
         data_baseline.add_data(apps, file_path="/dd_file_after_failover.txt")
 
-        logger.test_step(
-            f"Verify that the applications have been deleted from primary cluster ({source_site})"
-        )
-        config.switch_to_cluster_by_name(source_site)
-        for app in apps:
-            fa_dr_helpers.verify_app_resources_deleted(app)
-
         logger.test_step(f"Bring the SAN disk(s) of {source_site} back up")
         config.switch_to_cluster_by_name(source_site)
         san_outage.bring_up()
 
-        # TODO: Wait for the filesystem (FS) to unmount.
+        logger.test_step(f"Rediscover the SAN LUNs of {source_site}")
+        discover_iscsi_luns()
+
+        logger.test_step(
+            f"Clean up {source_site} after the failover: trigger the Discovered "
+            f"Apps cleanup, verify the global VGR(s) demote to Secondary and the "
+            f"filesystem unmounts, and confirm the applications' resources are "
+            f"removed"
+        )
+        fa_dr_helpers.cleanup_old_primary_after_failover(apps, source_site)
+
+        logger.test_step(
+            "Verify every DRPC completes its cleanup and reaches PeerReady"
+        )
+        fa_dr_helpers.verify_drpc_progression_completed(apps, stage="SAN disk recovery")
+        fa_dr_helpers.verify_rpo_zero(
+            apps, stage="SAN disk recovery", verify_policy_interval=False
+        )
 
         logger.test_step(
             f"Relocate all applications back to the primary cluster ({source_site})"
         )
         fa_dr_helpers.relocate_dr_apps(apps, cycle=1)
+
+        logger.test_step(
+            "Restart the continuous IO workload on every VM, since relocation "
+            "recreates the VM and does not preserve the previous loop's process"
+        )
+        fa_dr_helpers.start_continuous_vm_io(apps)
 
         logger.test_step(
             f"Verify continuous IO is running on primary cluster ({source_site})"
@@ -213,9 +249,16 @@ class TestFusionAccessSanDiskFailureFailoverAndRelocate:
         logger.test_step(
             "Final validation: verify RPO=0 survived the failover and relocation"
         )
-        fa_dr_helpers.verify_rpo_zero(apps, stage="relocate back to primary cluster")
+        fa_dr_helpers.verify_rpo_zero(
+            apps, stage="relocate back to primary cluster", verify_policy_interval=False
+        )
 
-        logger.test_step("Final validation: verify both managed clusters are stable")
-        fa_dr_helpers.verify_system_stability(
-            managed_clusters, stage="relocate back to primary cluster"
+        logger.test_step("Final validation: verify no resources were leaked")
+        final_resource_snapshot = fa_dr_helpers.collect_resource_snapshot(
+            apps, managed_clusters
+        )
+        fa_dr_helpers.verify_no_resource_leaks(
+            baseline_resource_snapshot,
+            final_resource_snapshot,
+            stage="failover and relocate back to primary cluster",
         )

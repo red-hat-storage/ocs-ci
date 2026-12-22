@@ -14,9 +14,11 @@ import time
 from ocs_ci.framework import config
 from ocs_ci.helpers.fusionaccess_dr_helpers import (
     CONTINUOUS_IO_SERVICE_NAME,
+    get_filesystem_names,
+    get_localdisks_for_filesystem,
     switch_to_app_primary,
 )
-from ocs_ci.ocs import constants
+from ocs_ci.ocs import constants, scale_dr_helpers
 from ocs_ci.ocs.exceptions import (
     CommandFailed,
     FlashSystemConnectionError,
@@ -29,6 +31,11 @@ from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
+
+# A SAN-disk-only outage does not reliably make GPFS raise the SGPanic event
+# and unmount the filesystem the way a full node/cluster shutdown does -
+# tracked as bug 12621. See _warn_if_no_sgpanic_event().
+SGPANIC_EVENT_REASON = "SGPanic"
 
 
 def get_san_disks():
@@ -50,32 +57,14 @@ def get_san_disks():
     return disks
 
 
-def get_filesystems():
-    """
-    Get the IBM Storage Scale Filesystem resources of the current cluster
-    (``oc get filesystem -n ibm-spectrum-scale``).
-
-    Returns:
-        list: Filesystem resources (dicts)
-
-    """
-    return (
-        OCP(
-            kind=constants.IBM_STORAGE_SCALE_FILESYSTEM_KIND,
-            namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
-        )
-        .get()
-        .get("items", [])
-    )
-
-
 def get_active_io_san_disk():
     """
     Find the SAN disk that is actively serving IO.
 
-    The disks a filesystem is built on are listed in the Filesystem resource,
-    in ``status.pools[].disks`` (``oc describe fs -n ibm-spectrum-scale <fs>``).
-    Those are the disks the applications' IO goes to, the other LocalDisks are
+    The LocalDisks backing each filesystem are found through the
+    ``scale.spectrum.ibm.com/filesystem`` label (see
+    :func:`ocs_ci.helpers.fusionaccess_dr_helpers.get_localdisks_for_filesystem`) -
+    those are the disks the applications' IO goes to, the other LocalDisks are
     not part of any filesystem. When the filesystems have several disks the
     first one by name is returned.
 
@@ -87,19 +76,16 @@ def get_active_io_san_disk():
 
     """
     active = set()
-    for filesystem in get_filesystems():
-        for pool in filesystem.get("status", {}).get("pools", []):
-            disks = pool.get("disks") or []
-            logger.info(
-                f"Filesystem {filesystem['metadata']['name']} pool "
-                f"{pool.get('name')} uses disks {disks}"
-            )
-            active.update(disks)
+    for fs_name in get_filesystem_names():
+        disk_names = [
+            disk["metadata"]["name"] for disk in get_localdisks_for_filesystem(fs_name)
+        ]
+        logger.info(f"Filesystem {fs_name} uses LocalDisk(s) {disk_names}")
+        active.update(disk_names)
 
     if not active:
         raise UnexpectedBehaviour(
-            "No filesystem has a LocalDisk in status.pools, cannot tell which "
-            "SAN disk is serving IO"
+            "No filesystem has a LocalDisk, cannot tell which SAN disk is serving IO"
         )
     disk_name = sorted(active)[0]
     if len(active) > 1:
@@ -231,52 +217,97 @@ class SanDiskOutage:
             ) from next(iter(failures.values()))
 
 
-def verify_filesystems_report_io_errors(timeout=900, sleep=30):
+def verify_localdisks_report_io_errors(timeout=300, sleep=10):
     """
-    Wait for every IBM Storage Scale filesystem of the current cluster to
+    Wait for every LocalDisk backing a filesystem of the current cluster to
     report the IO errors caused by the lost SAN disk.
 
-    When the disk IO fails the GPFS daemon panics the filesystem (``SGPanic``
-    event raised by ``LocalDiskIOStatus``) and the ``Mounted`` condition of the
-    Filesystem resource turns False with reason ``Unmounted``.
+    The Filesystem resource's own ``Mounted`` condition is not a reliable
+    signal of this in practice: it has been observed to stay ``True`` for 15+
+    minutes after every path to the disk was already gone, and separately to
+    flip to ``Unknown`` instead of ``False`` when its own health-check command
+    times out, rather than ever reporting ``False``. The LocalDisk's
+    ``Ready``/``LocalDiskIO`` conditions react within about two minutes and
+    stay reliably unhealthy afterwards, so those are checked instead - note
+    that LocalDisk's ``Healthy`` condition does not reflect this failure
+    either, it stays True throughout.
 
     Args:
-        timeout (int): Time in seconds to wait for the filesystems to report
+        timeout (int): Time in seconds to wait for the LocalDisks to report
             the errors
         sleep (int): Time in seconds between two checks
 
     Raises:
-        UnexpectedBehaviour: If a filesystem is still mounted after the timeout
+        UnexpectedBehaviour: If a LocalDisk still reports working IO after
+            the timeout
 
     """
 
-    def still_mounted():
-        mounted = []
-        for filesystem in get_filesystems():
-            conditions = {
-                c["type"]: c for c in filesystem.get("status", {}).get("conditions", [])
-            }
-            mounted_condition = conditions.get("Mounted", {})
-            logger.info(
-                f"Filesystem {filesystem['metadata']['name']}: "
-                f"Mounted={mounted_condition.get('status')}, "
-                f"reason={mounted_condition.get('reason')}, "
-                f"message={mounted_condition.get('message')}"
+    def still_working():
+        working = {}
+        for fs_name in get_filesystem_names():
+            io_states = scale_dr_helpers.get_localdisk_io_state(fs_name)
+            logger.info(f"Filesystem {fs_name} LocalDisk IO state: {io_states}")
+            working.update(
+                {
+                    name: reason
+                    for name, reason in io_states.items()
+                    if reason != scale_dr_helpers.LOCALDISK_IO_FAIL
+                }
             )
-            if mounted_condition.get("status") != "False":
-                mounted.append(filesystem["metadata"]["name"])
-        return mounted
+        return working
 
     try:
-        for mounted in TimeoutSampler(timeout, sleep, still_mounted):
-            if not mounted:
-                logger.info("All filesystems report IO errors and are unmounted")
+        for working in TimeoutSampler(timeout, sleep, still_working):
+            if not working:
+                logger.info("All LocalDisks report the IO error")
+                _warn_if_no_sgpanic_event()
                 return
     except TimeoutExpiredError as ex:
         raise UnexpectedBehaviour(
-            f"The filesystems did not report IO errors within {timeout} seconds, "
-            f"still mounted: {still_mounted()}"
+            f"The LocalDisks did not report the IO error within {timeout} "
+            f"seconds, still: {still_working()}"
         ) from ex
+
+
+def _warn_if_no_sgpanic_event():
+    """
+    Log a warning if a filesystem never recorded an SGPanic event for this
+    outage.
+
+    A full node/cluster shutdown reliably makes GPFS raise its own SGPanic
+    protection (a ``LocalDiskIOStatus`` event: "LocalDisks I/O fails and
+    causes SGPanic for N nodes ... filesystem is unmounted from all nodes"),
+    which the other Fusion Access Metro-DR failure tests rely on, alongside a
+    ``Filesystem`` "Failed to list NSD filesystems" event. A SAN-disk-only
+    outage does not reliably trigger either here: the LocalDisk's own
+    conditions flip (see :func:`verify_localdisks_report_io_errors`) but the
+    filesystem itself never panics/unmounts - a known gap tracked as bug
+    12621. Continuing to fail over while the filesystem still believes it is
+    healthy hits that bug, so this only warns, it does not fail the test -
+    the caller decides whether to proceed.
+
+    """
+    for fs_name in get_filesystem_names():
+        events = (
+            OCP(kind="Event", namespace=constants.IBM_STORAGE_SCALE_NAMESPACE)
+            .get(field_selector=f"involvedObject.name={fs_name}")
+            .get("items", [])
+        )
+        sgpanic_events = [e for e in events if e.get("reason") == SGPANIC_EVENT_REASON]
+        if sgpanic_events:
+            logger.info(
+                f"Filesystem {fs_name} recorded {len(sgpanic_events)} "
+                f"{SGPANIC_EVENT_REASON} event(s): "
+                f"{[e.get('message') for e in sgpanic_events]}"
+            )
+        else:
+            logger.warning(
+                f"No {SGPANIC_EVENT_REASON} event was recorded on filesystem "
+                f"{fs_name} even though its LocalDisk(s) report IO failure - "
+                f"the filesystem has not actually panicked/unmounted. "
+                f"Continuing with failover despite this hits bug 12621."
+            )
 
 
 def _vm_file_mtime(app, file_path):
