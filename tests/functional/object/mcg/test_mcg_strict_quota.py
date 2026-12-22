@@ -457,6 +457,13 @@ class TestMCGStrictQuota(MCGTest):
         """
         Enable strict quota through each supported surface and confirm the
         bucket ends up in the expected enforcement mode and counts correctly.
+
+        Steps:
+        1. Create a bucket using the specified surface (obc_cli, bucketclass_cli,
+           obc_yaml, bucketclass_yaml, or variant overrides)
+        2. Verify the bucket's quota mode matches the expected mode
+        3. Upload a test object and read it back to verify data integrity
+        4. Verify the quota counter is populated only for strict mode buckets
         """
         if surface.endswith("_cli") and not strict_quota_cli_supported:
             pytest.skip(f"The NooBaa CLI on this runner has no {STRICT_QUOTA_FLAG}")
@@ -464,6 +471,7 @@ class TestMCGStrictQuota(MCGTest):
         strict = constants.QUOTA_MODE_STRICT
         asynchronous = constants.QUOTA_MODE_ASYNC
 
+        # 1. Create a bucket using the specified surface
         if surface == "obc_cli":
             obc_name = strict_quota_buckets.obc_cli(
                 max_size=size, max_objects=100, strict=True
@@ -509,6 +517,7 @@ class TestMCGStrictQuota(MCGTest):
                 {"strictQuota": "true", "maxSize": size, "maxObjects": "100"}
             )
 
+        # 2. Verify the bucket's quota mode matches the expected mode
         obc = OBC(obc_name)
         bucket = obc.bucket_name
         mode = get_bucket_quota_mode(bucket)
@@ -520,11 +529,13 @@ class TestMCGStrictQuota(MCGTest):
                 "but it must not have been"
             )
 
+        # 3. Upload a test object and read it back to verify data integrity
         body = _random_bytes(MIB)
         s3_put_object(obc, bucket, "probe", body)
         downloaded = s3_get_object(obc, bucket, "probe")["Body"].read()
         assert downloaded == body, f"The object read back from {bucket} differs"
 
+        # 4. Verify the quota counter is populated only for strict mode buckets
         # The counter only exists for a strict bucket, and its rows are created
         # on the first write rather than when the bucket is created.
         expected = (MIB, 1) if expected_strict else (0, 0)
@@ -544,10 +555,19 @@ class TestMCGStrictQuota(MCGTest):
 
         The CLI validates this itself and says so. The YAML path is refused by
         the provisioner, which leaves the OBC unbound and reports nothing on it.
+
+        Steps:
+        1. For CLI surfaces, attempt to create with strict mode and no limit,
+           verify the command fails with the expected error message
+        2. For YAML surface, create an OBC with strict mode and no limit
+        3. Verify the OBC does not reach Bound phase
+        4. Create a control OBC with the same spec plus a limit to verify the
+           missing limit is the only blocker
         """
         if surface.endswith("_cli") and not strict_quota_cli_supported:
             pytest.skip(f"The NooBaa CLI on this runner has no {STRICT_QUOTA_FLAG}")
 
+        # 1. For CLI surfaces, attempt creation and verify refusal
         if surface != "obc_yaml":
             name = create_unique_resource_name("nolimit", surface.replace("_", "-"))
             # Registered before the attempt: if the refusal ever regresses, the
@@ -577,19 +597,19 @@ class TestMCGStrictQuota(MCGTest):
             )
             return
 
+        # 2. For YAML surface, create an OBC with strict mode and no limit
         obc_name = strict_quota_buckets.obc_yaml(
             {constants.QUOTA_MODE_KEY: constants.QUOTA_MODE_STRICT}, wait=False
         )
+        # 3. Verify the OBC does not reach Bound phase
         with pytest.raises(TimeoutExpiredError):
             strict_quota_buckets.wait_for_bound(obc_name, timeout=120)
         assert not strict_quota_buckets.is_bound(
             obc_name
         ), f"OBC {obc_name} bound even though strict mode has no limit to enforce"
 
-        # The refusal is logged by the operator and never reaches the OBC, whose
-        # status only ever says Pending, so the cause has to be established by
-        # comparison: the same request with a limit added binds, which leaves
-        # the missing limit as the only thing that stopped the first one.
+        # 4. Create a control OBC with the same spec plus a limit to verify the
+        # missing limit is the only blocker
         control_name = strict_quota_buckets.obc_yaml(
             {
                 constants.QUOTA_MODE_KEY: constants.QUOTA_MODE_STRICT,
@@ -615,7 +635,16 @@ class TestMCGStrictQuota(MCGTest):
         refused even when it adds no bytes, that an overwrite at the limit is
         still allowed, and that with both limits set the object limit is what
         stops the upload.
+
+        Steps:
+        1. Create a strict BucketClass with an object limit of 10 and an OBC on it
+        2. Fill the bucket to the limit with mixed-size objects and verify counter
+        3. Verify a further upload is refused, even if it adds no bytes
+        4. Verify an overwrite at the limit is allowed and moves only byte difference
+        5. Create a bucket with both size and object limits and fill to object limit
+        6. Verify the object limit blocks uploads before the size limit is reached
         """
+        # 1. Create a strict BucketClass with an object limit of 10 and an OBC on it
         limit = 10
         bucketclass = strict_quota_buckets.bucketclass_yaml(
             max_objects=limit, mode=constants.QUOTA_MODE_STRICT
@@ -626,6 +655,7 @@ class TestMCGStrictQuota(MCGTest):
         bucket_id = get_bucket_id(bucket)
         assert get_bucket_quota_mode(bucket) == constants.QUOTA_MODE_STRICT
 
+        # 2. Fill the bucket to the limit with mixed-size objects and verify counter
         # Mixed sizes, including empty objects, which take a slot but no bytes.
         sizes = [1024, 4096, 65536, 102400, 524288, MIB, 2 * MIB, 0, 0, 0]
         for index, size in enumerate(sizes, start=1):
@@ -633,6 +663,7 @@ class TestMCGStrictQuota(MCGTest):
         verify_quota_usage(bucket, sum(sizes), limit, bucket_id)
         verify_quota_counter_matches_bucket(obc, bucket, bucket_id)
 
+        # 3. Verify a further upload is refused, even if it adds no bytes
         # An upload past the limit is refused, and so is one that adds no bytes
         # at all, because the slot is what is exhausted. The settle lets the
         # admission cache expire, so the refusal is decided on the real count.
@@ -641,6 +672,7 @@ class TestMCGStrictQuota(MCGTest):
         put_object_expect_quota_exceeded(obc, bucket, "over-2", b"")
         verify_quota_usage(bucket, sum(sizes), limit, bucket_id)
 
+        # 4. Verify an overwrite at the limit is allowed and moves only byte difference
         # Overwriting a key while the bucket sits on its limit takes no new
         # slot, so it must be allowed and must move only the byte difference.
         s3_put_object(obc, bucket, "obj-2", _random_bytes(1024))
@@ -648,6 +680,7 @@ class TestMCGStrictQuota(MCGTest):
         verify_quota_usage(bucket, expected_bytes, limit, bucket_id)
         verify_quota_counter_matches_bucket(obc, bucket, bucket_id)
 
+        # 5. Create a bucket with both size and object limits and fill to object limit
         # With both limits set, whichever is reached first blocks the upload.
         both_limit = 5
         both_bucketclass = strict_quota_buckets.bucketclass_yaml(
@@ -662,6 +695,7 @@ class TestMCGStrictQuota(MCGTest):
             s3_put_object(both_obc, both_bucket, f"obj-{index}", _random_bytes(MIB))
         verify_quota_usage(both_bucket, both_limit * MIB, both_limit)
 
+        # 6. Verify the object limit blocks uploads before the size limit is reached
         # That bucket holds a tiny fraction of its 1Gi size limit, so a refusal
         # here can only have come from the object limit.
         _wait_for_quota_cache_settle()
@@ -680,7 +714,17 @@ class TestMCGStrictQuota(MCGTest):
         with no wait, five rounds over, then confirm a bulk delete credits only
         the keys that existed, that repeating it credits nothing twice, and that
         emptying the bucket brings the counter back to exactly zero.
+
+        Steps:
+        1. Create a strict BucketClass with an object limit of 10 and an OBC on it
+        2. Fill the bucket to the limit and verify the counter matches the bucket
+        3. Verify a further upload is refused with 403 QuotaExceeded
+        4. Delete a key and immediately re-upload into the freed slot, 5 rounds
+        5. Bulk delete existing and non-existing keys, verify only real keys credited
+        6. Repeat the bulk delete and verify nothing is credited twice
+        7. Empty the bucket and verify the counter is exactly 0|0
         """
+        # 1. Create a strict BucketClass with an object limit of 10 and an OBC on it
         limit = 10
         bucketclass = strict_quota_buckets.bucketclass_yaml(
             max_objects=limit, mode=constants.QUOTA_MODE_STRICT
@@ -691,15 +735,18 @@ class TestMCGStrictQuota(MCGTest):
         bucket_id = get_bucket_id(bucket)
         assert get_bucket_quota_mode(bucket) == constants.QUOTA_MODE_STRICT
 
+        # 2. Fill the bucket to the limit and verify the counter matches the bucket
         # Uniform parts, so every total asserted below is exact.
         body = _random_bytes(MIB)
         for index in range(1, limit + 1):
             s3_put_object(obc, bucket, f"obj-{index}", body)
         verify_quota_usage(bucket, limit * MIB, limit, bucket_id)
         verify_quota_counter_matches_bucket(obc, bucket, bucket_id)
+        # 3. Verify a further upload is refused with 403 QuotaExceeded
         _wait_for_quota_cache_settle()
         put_object_expect_quota_exceeded(obc, bucket, "extra-1", body)
 
+        # 4. Delete a key and immediately re-upload into the freed slot, 5 rounds
         # Freeing a slot makes it usable straight away, with no wait for the
         # aggregator. This is what separates strict mode from the async quota.
         for index in range(1, 6):
@@ -708,6 +755,7 @@ class TestMCGStrictQuota(MCGTest):
             obc.s3_client.put_object(Bucket=bucket, Key=f"refill-{index}", Body=body)
             verify_quota_usage(bucket, limit * MIB, limit, bucket_id)
 
+        # 5. Bulk delete existing and non-existing keys, verify only real keys credited
         # S3 reports keys that never existed as deleted, but only the real ones
         # may give capacity back, and sending the request twice must not give it
         # back twice.
@@ -722,10 +770,12 @@ class TestMCGStrictQuota(MCGTest):
         )
         remaining = limit - 3
         verify_quota_usage(bucket, remaining * MIB, remaining, bucket_id)
+        # 6. Repeat the bulk delete and verify nothing is credited twice
         obc.s3_client.delete_objects(Bucket=bucket, Delete=delete_request)
         verify_quota_usage(bucket, remaining * MIB, remaining, bucket_id)
         verify_quota_counter_matches_bucket(obc, bucket, bucket_id)
 
+        # 7. Empty the bucket and verify the counter is exactly 0|0
         # Emptying the bucket must bring the counter back to exactly zero. A
         # leftover is a leak and a negative total is a double release.
         obc.s3_resource.Bucket(bucket).object_versions.delete()
@@ -741,7 +791,16 @@ class TestMCGStrictQuota(MCGTest):
 
         This case writes a full 1Gi, which is the smallest size quota NooBaa can
         express.
+
+        Steps:
+        1. Create a strict BucketClass with a 1Gi size limit and an OBC on it
+        2. Fill the bucket to exactly 1Gi with 8 parts of 128 MiB each
+        3. Verify further writes are refused, even a single byte
+        4. Verify reads and listing of full bucket still work
+        5. Delete an object and immediately re-upload without waiting
+        6. Bulk delete two objects and immediately re-upload both
         """
+        # 1. Create a strict BucketClass with a 1Gi size limit and an OBC on it
         bucketclass = strict_quota_buckets.bucketclass_yaml(
             max_size=constants.MIN_BUCKET_QUOTA_SIZE,
             mode=constants.QUOTA_MODE_STRICT,
@@ -753,6 +812,7 @@ class TestMCGStrictQuota(MCGTest):
         assert get_bucket_quota_mode(bucket) == constants.QUOTA_MODE_STRICT
         verify_quota_usage(bucket, 0, 0, bucket_id)
 
+        # 2. Fill the bucket to exactly 1Gi with 8 parts of 128 MiB each
         part = _random_bytes(SIZE_LIMIT_PART)
         for index in range(1, SIZE_LIMIT_PARTS + 1):
             s3_put_object(obc, bucket, f"obj-{index}", part)
@@ -760,6 +820,7 @@ class TestMCGStrictQuota(MCGTest):
         full = SIZE_LIMIT_PARTS * SIZE_LIMIT_PART
         verify_quota_counter_matches_bucket(obc, bucket, bucket_id)
 
+        # 3. Verify further writes are refused, even a single byte
         # The rule is "would go over the limit", so even a single byte is
         # refused, and nothing half written may be left behind.
         _wait_for_quota_cache_settle()
@@ -767,6 +828,7 @@ class TestMCGStrictQuota(MCGTest):
         put_object_expect_quota_exceeded(obc, bucket, "over-2", b"x")
         verify_quota_usage(bucket, full, SIZE_LIMIT_PARTS, bucket_id)
 
+        # 4. Verify reads and listing of full bucket still work
         # A full bucket must never lock the customer out of their own data.
         for key in ["obj-1", "obj-2"]:
             assert (
@@ -780,6 +842,7 @@ class TestMCGStrictQuota(MCGTest):
         assert listed["KeyCount"] == 2, "A paged listing of the full bucket failed"
         verify_quota_usage(bucket, full, SIZE_LIMIT_PARTS, bucket_id)
 
+        # 5. Delete an object and immediately re-upload without waiting
         # Capacity comes back on the delete itself, so an upload issued with no
         # pause at all is accepted.
         s3_delete_object(obc, bucket, f"obj-{SIZE_LIMIT_PARTS}")
@@ -789,6 +852,7 @@ class TestMCGStrictQuota(MCGTest):
         obc.s3_client.put_object(Bucket=bucket, Key="refill-1", Body=part)
         verify_quota_usage(bucket, full, SIZE_LIMIT_PARTS, bucket_id)
 
+        # 6. Bulk delete two objects and immediately re-upload both
         obc.s3_client.delete_objects(
             Bucket=bucket,
             Delete={"Objects": [{"Key": "obj-3"}, {"Key": "obj-4"}]},
