@@ -7528,9 +7528,9 @@ def nsfs_bucket_factory_fixture(
 
 @pytest.fixture(scope="function")
 def s3_bucket_on_store_factory(
+    request,
     backingstore_factory,
-    namespace_store_factory,
-    mcg_account_factory,
+    mcg_obj_session,
     bucket_factory,
 ):
     """
@@ -7544,54 +7544,22 @@ def s3_bucket_on_store_factory(
     Stores are always created with the "oc" method. The "cli" backingstore deletion flow
     does not tolerate a store that the test already deleted, which breaks teardown.
 
-    Fixture ordering - teardown runs in reverse order of first use, and the account must be
-    deleted after its buckets and before the stores. Request this fixture before (or
-    instead of) mcg_account_factory, and do not request mcg_account_factory ahead of the
-    store factories. Safe:
-
-        def test_x(self, mcg_obj, s3_bucket_on_store_factory, backingstore_factory):
-            ...
-
-    Unsafe - mcg_account_factory is set up first, so its account is deleted after the
-    stores and can still reference one of them:
-
-        def test_x(self, mcg_account_factory, backingstore_factory, s3_bucket_on_store_factory):
-            ...
-
     Returns:
         func: Factory method - each call creates a store (or reuses a given one),
             an account and a bucket
 
     """
 
-    def _create(
-        uls_dict=None,
-        nss_dict=None,
-        store=None,
-        account_name=None,
-        **account_kwargs,
-    ):
+    def _create(uls_dict=None, store=None, account_name=None, **account_kwargs):
         """
-        Exactly one of uls_dict, nss_dict and store must be provided.
+        Exactly one of uls_dict and store must be provided.
 
         Args:
             uls_dict (dict): Backingstore definition, as accepted by backingstore_factory
                 i.e. {"pv": [(1, 20, constants.DEFAULT_STORAGECLASS_RBD)]}
-            nss_dict (dict): Namespacestore definition, as accepted by namespace_store_factory
-                i.e. {"nsfs": [("pvc-name", "10Gi", "sub-path", "GPFS")]}
-                Only NSFS namespacestores can back an S3-created bucket. Cloud
-                namespacestores (aws, azure, ...) fail with HTTP 500, since NooBaa cannot
-                create the underlying bucket (NamespaceS3.create_uls is not implemented).
-                An NSFS namespacestore as an account's default_resource requires
-                nsfs_account_config=True (pass it and any other NSFS kwargs through
-                account_kwargs), otherwise bucket creation fails with
-                MISSING_NSFS_ACCOUNT_CONFIGURATION. The resulting bucket is a namespace
-                bucket with no tier, so a tier-based placement update does not apply to it.
-                The factory does not mount an NSFS PVC into the endpoint pods - see
-                nsfs_bucket_factory
             store (object): An existing store object having a 'name' attribute
             account_name (str): Name of the account to create. Generated when None
-            **account_kwargs: Passed as is to mcg_account_factory
+            **account_kwargs: Passed as is to the MCG account factory
 
         Returns:
             dict: store (the store used), account_name (str), creds (dict, the account's S3
@@ -7599,17 +7567,18 @@ def s3_bucket_on_store_factory(
                 bucket (the created bucket object)
 
         """
-        if sum(arg is not None for arg in (uls_dict, nss_dict, store)) != 1:
-            raise ValueError("Provide exactly one of uls_dict, nss_dict or store")
+        if (uls_dict is None) == (store is None):
+            raise ValueError("Provide exactly one of uls_dict or store")
         if uls_dict:
             store = backingstore_factory("oc", uls_dict)[0]
-        elif nss_dict:
-            store = namespace_store_factory("oc", nss_dict)[0]
 
+        # The account's deletion is registered here rather than at fixture setup, so it
+        # always runs before the stores' deletion, whatever the order in which the test
+        # requests its fixtures. Finalizers run in reverse order of registration
         account_name = account_name or helpers.create_unique_resource_name(
             resource_description="account", resource_type="mcg"
         )
-        creds = mcg_account_factory(
+        creds = mcg_account_factory_fixture(request, mcg_obj_session)(
             name=account_name, default_resource=store.name, **account_kwargs
         )
         s3_resource = boto3.resource(
@@ -7623,6 +7592,9 @@ def s3_bucket_on_store_factory(
         bucket = retry(ClientError, tries=5, delay=10)(bucket_factory)(
             interface="s3", s3resource=s3_resource
         )[0]
+        # Registered after the account's deletion, so the bucket is deleted first -
+        # NooBaa does not delete an account that still owns buckets
+        request.addfinalizer(bucket.delete)
         return {
             "store": store,
             "account_name": account_name,
