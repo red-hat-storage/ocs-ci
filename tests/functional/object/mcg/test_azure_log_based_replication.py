@@ -39,13 +39,13 @@ class TestAzureLogBasedReplication(MCGTest):
     DEFAULT_TIMEOUT = 30 * 60
 
     @pytest.fixture(scope="class", autouse=True)
-    def reduce_replication_delay_setup(self, add_env_vars_to_noobaa_core_class):
+    def reduce_replication_delay_setup(self, add_env_vars_to_noobaa_config_class):
         """
         Reduce the replicators' delays to one minute.
 
         """
         new_delay_in_milliseconds = 60 * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config_class(
             [
                 (constants.BUCKET_REPLICATOR_DELAY_PARAM, new_delay_in_milliseconds),
                 (
@@ -77,7 +77,10 @@ class TestAzureLogBasedReplication(MCGTest):
         """
         objs_amount = 10
 
-        # 1. Set up log-based replication with deletion sync
+        logger.test_step(
+            "Set up log-based replication with deletion sync from an Azure "
+            "namespace bucket to a target bucket"
+        )
         source_bucketclass_dict = {
             "interface": "OC",
             "namespace_policy_dict": {
@@ -96,7 +99,7 @@ class TestAzureLogBasedReplication(MCGTest):
             bucketclass=source_bucketclass_dict, replication_policy=replication_policy
         )[0]
 
-        # 2. Upload objects to the source bucket
+        logger.test_step(f"Upload {objs_amount} objects to {source_bucket.name}")
         obj_keys = write_random_test_objects_to_bucket(
             io_pod=awscli_pod_session,
             bucket_to_write=source_bucket.name,
@@ -105,7 +108,10 @@ class TestAzureLogBasedReplication(MCGTest):
             mcg_obj=mcg_obj_session,
         )
 
-        # 3. Wait for the objects to be replicated to the target bucket
+        logger.test_step(
+            f"Wait for the objects to be replicated to {target_bucket.name} "
+            f"(timeout: {self.DEFAULT_TIMEOUT}s)"
+        )
         assert compare_bucket_object_list(
             mcg_obj_session,
             source_bucket.name,
@@ -116,17 +122,23 @@ class TestAzureLogBasedReplication(MCGTest):
             obj.key
             for obj in mcg_obj_session.s3_list_all_objects_in_bucket(target_bucket.name)
         }
+        logger.assertion(
+            f"Target bucket objects: expected={len(obj_keys)}, "
+            f"actual={len(target_objs)}, match={target_objs == set(obj_keys)}"
+        )
         assert target_objs == set(obj_keys), (
             "The target bucket does not contain exactly the uploaded objects. "
             f"Expected: {set(obj_keys)}, found: {target_objs}"
         )
 
-        # 4. Delete all objects from the source bucket
-        logger.info(f"Deleting all objects from {source_bucket.name}")
+        logger.test_step(f"Delete all objects from {source_bucket.name}")
         for obj_key in obj_keys:
             s3_delete_object(mcg_obj_session, source_bucket.name, obj_key)
 
-        # 5. Wait for the objects to be deleted from the target bucket
+        logger.test_step(
+            f"Wait for the deletions to be synced to {target_bucket.name} "
+            f"(timeout: {self.DEFAULT_TIMEOUT}s)"
+        )
         assert compare_bucket_object_list(
             mcg_obj_session,
             source_bucket.name,
@@ -137,6 +149,10 @@ class TestAzureLogBasedReplication(MCGTest):
             obj.key
             for obj in mcg_obj_session.s3_list_all_objects_in_bucket(target_bucket.name)
         }
+        logger.assertion(
+            "Target bucket objects after deletion sync: expected=0, "
+            f"actual={len(target_objs)}"
+        )
         assert (
             not target_objs
         ), f"The target bucket still contains deleted objects: {target_objs}"

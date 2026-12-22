@@ -9968,6 +9968,107 @@ def add_env_vars_to_noobaa_core_fixture(request, mcg_obj_session):
     return add_env_vars_to_noobaa_core_implementation
 
 
+@pytest.fixture(scope="session")
+def add_env_vars_to_noobaa_config_session(request, mcg_obj_session):
+    """
+    Session scoped fixture for adding env vars to the noobaa-config configmap
+
+    """
+    return add_env_vars_to_noobaa_config_fixture(request, mcg_obj_session)
+
+
+@pytest.fixture(scope="class")
+def add_env_vars_to_noobaa_config_class(request, mcg_obj_session):
+    """
+    Class-scoped fixture for adding env vars to the noobaa-config configmap
+
+    """
+    return add_env_vars_to_noobaa_config_fixture(request, mcg_obj_session)
+
+
+@pytest.fixture(scope="function")
+def add_env_vars_to_noobaa_config(request, mcg_obj_session):
+    """
+    Function-scoped fixture for adding env vars to the noobaa-config configmap
+
+    """
+    return add_env_vars_to_noobaa_config_fixture(request, mcg_obj_session)
+
+
+def add_env_vars_to_noobaa_config_fixture(request, mcg_obj_session):
+    """
+    Add env vars to the noobaa-config configmap, which the NooBaa pods
+    (including the bg-workers) load their env vars from.
+
+    """
+    with ocsci_config.RunWithProviderConfigContextIfAvailable():
+        configmap_obj = OCP(
+            kind="configmap", namespace=ocsci_config.ENV_DATA["cluster_namespace"]
+        )
+        added_env_vars = []
+
+    def add_env_vars_to_noobaa_config_implementation(new_env_vars_touples):
+        """
+        Implementation of add_env_vars_to_noobaa_config_fixture()
+
+        Args:
+            new_env_vars_touples (list): A list of touples, each containing the env var name and
+                value to be added to the noobaa-config configmap
+                i.e. [("env_var_name_1", "env_var_value_1"), ("env_var_name_2", "env_var_value_2")]
+
+        """
+        with ocsci_config.RunWithProviderConfigContextIfAvailable():
+            configmap_data = configmap_obj.get(
+                resource_name=constants.NOOBAA_CONFIGMAP
+            )["data"]
+
+            new_env_vars = []
+            for env_var, value in new_env_vars_touples:
+                if env_var in configmap_data:
+                    log.warning(
+                        f"Env var {env_var} already exists in the {constants.NOOBAA_CONFIGMAP} configmap"
+                    )
+                    continue
+                new_env_vars.append(f"{env_var}={value}")
+                added_env_vars.append(env_var)
+
+            if not new_env_vars:
+                return
+
+            log.info(
+                f"Adding following new env vars to the {constants.NOOBAA_CONFIGMAP} configmap: "
+                f"{[env_var.split('=')[0] for env_var in new_env_vars]}"
+            )
+            configmap_obj.exec_oc_cmd(
+                f"set data configmap/{constants.NOOBAA_CONFIGMAP} {' '.join(new_env_vars)}",
+                out_yaml_format=False,
+            )
+            mcg_obj_session.wait_for_ready_status()
+
+    def finalizer():
+        """
+        Remove any env vars that were added to the noobaa-config configmap
+
+        """
+        log.info(
+            f"Removing the added env vars from the {constants.NOOBAA_CONFIGMAP} configmap: "
+            f"{added_env_vars}"
+        )
+        if not added_env_vars:
+            return
+
+        with ocsci_config.RunWithProviderConfigContextIfAvailable():
+            configmap_obj.exec_oc_cmd(
+                f"set data configmap/{constants.NOOBAA_CONFIGMAP} "
+                f"{' '.join(f'{env_var}-' for env_var in added_env_vars)}",
+                out_yaml_format=False,
+            )
+            mcg_obj_session.wait_for_ready_status()
+
+    request.addfinalizer(finalizer)
+    return add_env_vars_to_noobaa_config_implementation
+
+
 @pytest.fixture(scope="class")
 def add_env_vars_to_noobaa_endpoint_class(request, mcg_obj_session):
     """
