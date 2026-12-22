@@ -24,6 +24,7 @@ from ocs_ci.ocs import constants, ocp
 from ocs_ci.ocs.cluster import is_hci_cluster
 from ocs_ci.ocs.defaults import RBD_NAME
 from ocs_ci.ocs.exceptions import (
+    ConfigurationError,
     TimeoutExpiredError,
     UnexpectedBehaviour,
     NotFoundError,
@@ -4373,6 +4374,55 @@ def create_multiclusterservice_dr():
     validate_serviceexport()
 
 
+def ensure_fdf_catalog_deployment_config():
+    """
+    Make sure DEPLOYMENT has ``fdf_image_tag`` and ``fdf_pre_release_registry``.
+
+    These values are normally loaded from ``ocs_ci/framework/conf/fdf_version/``
+    by the ``deploy-fdf`` entrypoint (``--fdf-version``). A ``run-ci`` based DR
+    deployment does not go through it, so on the ACM hub they are unset and the
+    ImageDigestMirrorSet extraction runs against ``None/<catalog>:None``.
+
+    Missing values are taken from the ``fdf-<major>.<minor>.yaml`` file matching
+    ``ENV_DATA.ocs_version``. Values that are already set are never overridden.
+
+    Raises:
+        ConfigurationError: If the values are missing and cannot be resolved
+
+    """
+    required_keys = ("fdf_image_tag", "fdf_pre_release_registry")
+    if all(config.DEPLOYMENT.get(key) for key in required_keys):
+        return
+
+    ocs_version = str(config.ENV_DATA.get("ocs_version", ""))
+    major_minor = ".".join(ocs_version.split(".")[:2])
+    version_config_file = os.path.join(
+        constants.FDF_VERSION_CONF_DIR, f"fdf-{major_minor}.yaml"
+    )
+    if not os.path.exists(version_config_file):
+        raise ConfigurationError(
+            "DEPLOYMENT.fdf_image_tag and DEPLOYMENT.fdf_pre_release_registry are not set and "
+            f"FDF version config file {version_config_file} (from ENV_DATA.ocs_version "
+            f"'{ocs_version}') does not exist"
+        )
+
+    with open(version_config_file) as version_config:
+        fdf_deployment_config = yaml.safe_load(version_config).get("DEPLOYMENT", {})
+    for key in required_keys:
+        if not config.DEPLOYMENT.get(key) and fdf_deployment_config.get(key):
+            config.DEPLOYMENT[key] = fdf_deployment_config[key]
+            logger.info(
+                f"DEPLOYMENT.{key} not set, using '{fdf_deployment_config[key]}' "
+                f"from {version_config_file}"
+            )
+
+    missing = [key for key in required_keys if not config.DEPLOYMENT.get(key)]
+    if missing:
+        raise ConfigurationError(
+            f"DEPLOYMENT.{', DEPLOYMENT.'.join(missing)} not set and not found in {version_config_file}"
+        )
+
+
 def setup_fdf_catsrc_for_hub():
     """
     Create or verify the FDF CatalogSource (isf-data-foundation-catalog) on the
@@ -4389,6 +4439,7 @@ def setup_fdf_catsrc_for_hub():
     """
     logger.info("Creating FDF specific resource")
 
+    ensure_fdf_catalog_deployment_config()
     fdf = FusionDataFoundationDeployment()
     fdf.create_image_tag_mirror_set()
     fdf.create_image_digest_mirror_set()
