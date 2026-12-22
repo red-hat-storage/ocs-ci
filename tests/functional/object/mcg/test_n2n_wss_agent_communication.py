@@ -292,8 +292,29 @@ def get_listening_wss_ports(agent_pod, since=None):
         set: Ports the agent announced
 
     """
+    return {port for _, port in get_listening_wss_endpoints(agent_pod, since=since)}
+
+
+def get_listening_wss_endpoints(agent_pod, since=None):
+    """
+    Get the address and port pairs an agent announced for peer connections.
+
+    A port only has to be free on the address it is bound to. Every agent gets
+    a pod of its own with an address of its own, so two agents sharing a port
+    number is normal and not a clash.
+
+    Args:
+        agent_pod (Pod): The agent pod
+        since (str): Only look at logs newer than this relative duration
+
+    Returns:
+        set: (address, port) pairs the agent announced
+
+    """
     logs = get_agent_logs(agent_pod, since=since, grep="N2N WSS ACCEPT")
-    return {int(port) for _, port in WSS_ENDPOINT_PATTERN.findall(logs)}
+    return {
+        (address, int(port)) for address, port in WSS_ENDPOINT_PATTERN.findall(logs)
+    }
 
 
 def count_read_blocks(agent_pod, since):
@@ -905,8 +926,14 @@ class TestN2NWssAgentCommunication:
                     f"{POD_AGENT_PORT_MIN}-{POD_AGENT_PORT_MAX} range"
                 )
 
-        all_ports = [port for ports in ports_per_agent.values() for port in ports]
-        assert len(all_ports) == len(
-            set(all_ports)
-        ), f"Two agents announced the same port: {ports_per_agent}"
+        # A clash is two agents on the same address and port, not two agents on
+        # the same port. Each agent has a pod, and each pod has its own address.
+        endpoints = [
+            endpoint
+            for agent in agents
+            for endpoint in get_listening_wss_endpoints(agent)
+        ]
+        assert len(endpoints) == len(
+            set(endpoints)
+        ), f"Two agents announced the same address and port: {endpoints}"
         logger.info(f"Peer ports in use: {ports_per_agent}")
