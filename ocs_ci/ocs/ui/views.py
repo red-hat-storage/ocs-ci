@@ -3257,10 +3257,15 @@ virtualmachine = {
         "//tbody[@role='rowgroup']/tr[td[@id='name']]",
         By.XPATH,
     ),
-    "instance_type_general_purpose_card": (
+    "instance_type_general_purpose_series_toggle": (
         "//div[contains(@class,'instance-type-series-menu-card__card-title')]"
         "[normalize-space(.)='General Purpose']"
-        "/ancestor::div[contains(@class,'instance-type-series-menu-card__toggle-card')]",
+        "/ancestor::div[contains(@class,'instance-type-series-menu-card__toggle-card')]"
+        "//button[contains(@class,'instance-type-series-menu-card__card-toggle-text')]",
+        By.XPATH,
+    ),
+    "instance_type_general_purpose_small_option": (
+        "//*[normalize-space(text())='small: 1 CPUs, 2 GiB Memory']",
         By.XPATH,
     ),
     "vm_details_storageclass_dropdown": (
