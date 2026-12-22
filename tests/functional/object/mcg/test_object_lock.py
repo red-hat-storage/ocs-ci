@@ -118,20 +118,6 @@ def get_error_code(error):
     return type(error).__name__
 
 
-def get_errors(outcomes):
-    """
-    Get the exceptions out of the outcomes of run_s3_ops_in_parallel
-
-    Args:
-        outcomes (list): (result, exception) tuples
-
-    Returns:
-        list: The exceptions of the operations that failed
-
-    """
-    return [error for _, error in outcomes if error]
-
-
 def assert_no_errors(outcomes, description):
     """
     Assert that none of the operations run by run_s3_ops_in_parallel failed
@@ -141,7 +127,7 @@ def assert_no_errors(outcomes, description):
         description (str): What the operations did, used in the messages
 
     """
-    errors = get_errors(outcomes)
+    errors = [error for _, error in outcomes if error]
     logger.assertion(f"Failed {description}: {errors}")
     assert not errors, f"Concurrent {description} failed: {errors}"
 
@@ -175,32 +161,6 @@ def assert_version_deleted(s3_obj, bucket_name, object_key, version_id):
     remaining = s3_get_object_version_ids(s3_obj, bucket_name, object_key)
     logger.assertion(f"Versions of {object_key}: {remaining}, deleted={version_id}")
     assert version_id not in remaining, f"Version {version_id} was not deleted"
-
-
-def build_bucket_policy(bucket_name, grants):
-    """
-    Build a bucket policy with a statement per principal
-
-    Args:
-        bucket_name (str): Name of the bucket the policy applies to
-        grants (list): (sid, principal, actions) tuples, where actions are
-            S3 actions without the "s3:" prefix, e.g. ["PutObject"]
-
-    Returns:
-        dict: The bucket policy
-
-    """
-    statements = []
-    for sid, principal, actions in grants:
-        statements.extend(
-            gen_bucket_policy(
-                user_list=[principal],
-                actions_list=actions,
-                resources_list=[bucket_name, f"{bucket_name}/*"],
-                sid=sid,
-            )["Statement"]
-        )
-    return {"Version": "2012-10-17", "Statement": statements}
 
 
 @mcg
@@ -956,9 +916,11 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
         admin, user_a = principals["admin"], principals["user_a"]
         bucket_name = bucket_factory(amount=1, interface="S3", object_lock=True)[0].name
         s3_put_bucket_versioning(admin, bucket_name, status="Enabled")
-        policy = build_bucket_policy(
-            bucket_name,
-            [("UserAFullAccess", user_a.id_for_policy_principal, ["*"])],
+        policy = gen_bucket_policy(
+            user_list=[user_a.id_for_policy_principal],
+            actions_list=["*"],
+            resources_list=[bucket_name, f"{bucket_name}/*"],
+            sid="UserAFullAccess",
         )
         put_bucket_policy(admin, bucket_name, json.dumps(policy))
 
@@ -969,7 +931,7 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
     @tier2
     @skipif_external_mode
     @skipif_ibm_cloud_managed
-    @polarion_id("OCS-XXXX")  # TODO: assign Polarion ID before merge
+    @polarion_id("OCS-8511")
     def test_object_lock_multiuser_concurrency(self, principals, object_lock_bucket):
         """
         Object Lock with multiple users, and under concurrent requests
@@ -1103,7 +1065,7 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
                 for i in range(CONCURRENCY)
             ]
         )
-        error_codes = [get_error_code(error) for error in get_errors(outcomes)]
+        error_codes = [get_error_code(error) for _, error in outcomes if error]
         logger.assertion(f"Error codes of the deletes without bypass: {error_codes}")
         assert error_codes == ["AccessDenied"] * CONCURRENCY, error_codes
         remaining = s3_get_object_version_ids(admin, bucket, key)
@@ -1127,8 +1089,8 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
         )
         bypass_outcomes = [o for o, bypass in zip(outcomes, with_bypass) if bypass]
         plain_outcomes = [o for o, bypass in zip(outcomes, with_bypass) if not bypass]
-        bypass_codes = [get_error_code(error) for error in get_errors(bypass_outcomes)]
-        plain_codes = [get_error_code(error) for error in get_errors(plain_outcomes)]
+        bypass_codes = [get_error_code(err) for _, err in bypass_outcomes if err]
+        plain_codes = [get_error_code(err) for _, err in plain_outcomes if err]
         logger.assertion(
             f"Error codes with bypass: {bypass_codes}, without bypass: "
             f"{plain_codes}, bypass deletes succeeded="
@@ -1163,7 +1125,7 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
         results = [get_error_code(error) if error else "ok" for _, error in outcomes]
         logger.assertion(f"Latest date update succeeded: error={outcomes[-1][1]}")
         assert outcomes[-1][1] is None, "Extending to the latest date failed"
-        error_codes = [get_error_code(error) for error in get_errors(outcomes)]
+        error_codes = [get_error_code(error) for _, error in outcomes if error]
         logger.assertion(f"Error codes of the lost updates: {error_codes}")
         assert all(code == "AccessDenied" for code in error_codes)
         final = s3_get_object_retention(user_a, bucket, key, version_id=version_id)[
