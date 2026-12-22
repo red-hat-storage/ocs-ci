@@ -751,6 +751,7 @@ def run_cmd_multicluster(
         "client connection lost",
         "proxyconnect tcp",
         "i/o timeout",
+        "connection timed out",
         "websocket: close 1006",
         "Service Unavailable",
     ),
