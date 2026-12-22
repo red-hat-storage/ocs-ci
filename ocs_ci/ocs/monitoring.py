@@ -476,8 +476,18 @@ def validate_no_prometheus_rule_failures(threading_lock=None):
     return all(test_results.values())
 
 
-def validate_cr_phase_failure_alert(cr_kind, cr_name, namespace=None):
-    """Validate CR phase failure alert and recovery with metric verification."""
+def validate_cr_phase_failure_alert(
+    cr_kind, cr_name, namespace=None, failure_state_ready_event=None
+):
+    """Validate CR phase failure alert and recovery with metric verification.
+
+    Args:
+        cr_kind (str): CR kind (e.g., "CephBlockPool", "NooBaa")
+        cr_name (str): CR instance name
+        namespace (str): Namespace where CR is located
+        failure_state_ready_event (threading.Event): Optional event signaled after
+            failure metric verification, before alert firing validation.
+    """
 
     namespace = namespace or config.ENV_DATA.get(
         "cluster_namespace", "openshift-storage"
@@ -516,6 +526,9 @@ def validate_cr_phase_failure_alert(cr_kind, cr_name, namespace=None):
         assert (
             metric_phase == cr_config.failure_phase
         ), f"Expected phase {cr_config.failure_phase}, got {metric_phase}"
+
+        if failure_state_ready_event:
+            failure_state_ready_event.set()
 
         wait_for_alert_firing(prometheus_api, cr_config.alert, timeout=600)
 
