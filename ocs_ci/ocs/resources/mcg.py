@@ -845,6 +845,7 @@ class MCG:
                 f"with policy {namespace_policy_type} is not supported"
             )
 
+    @config.run_with_provider_context_if_available
     def update_bucket_placement(self, bucket_name, placement, backingstore_names):
         """
         Update the placement of a bucket's first tier using the NooBaa CLI
@@ -904,6 +905,8 @@ class MCG:
                 raise
 
             for written_object in obj_list:
+                # A missing size must fail loudly - see the comment on "size" below
+                object_size = written_object["size"]
                 try:
                     object_chunks = (
                         self.send_rpc_query(
@@ -915,7 +918,7 @@ class MCG:
                                 "obj_id": written_object.get("obj_id"),
                                 # size is required - without it, core computes a NaN
                                 # byte range and the read_object_mapping RPC fails
-                                "size": written_object.get("size"),
+                                "size": object_size,
                             },
                         )
                         .json()
