@@ -18,7 +18,12 @@ from ocs_ci.framework.pytest_customization.marks import (
     skipif_no_lso,
     skipif_stretch_cluster,
 )
-from ocs_ci.framework.testlib import ManageTest, skipif_ocs_version, tier4b
+from ocs_ci.framework.testlib import (
+    ManageTest,
+    polarion_id,
+    skipif_ocs_version,
+    tier4b,
+)
 from ocs_ci.helpers.partial_osd_recovery_helpers import (
     deploy_osd_prepare_interrupter,
     get_osd_dump_map,
@@ -78,17 +83,7 @@ class TestPartialOSDRecovery(ManageTest):
         self.device_set = sc_spec["storageDeviceSets"][0]
         self.encrypted = sc_spec.get("encryption", {}).get("enable", False)
 
-        # Add a disk if there is no spare LSO PV, and discover the target node
-        lso_sc_name = storage_cluster.get_deviceset_sc_name(self.device_set)
-        verify_available_pvs_for_deviceclass(lso_sc_name, num_of_pvs=1)
-        spare_pvs = get_pv_in_status(lso_sc_name, constants.STATUS_AVAILABLE)
-        if len(spare_pvs) != 1:
-            pytest.skip(f"Requires exactly one spare PV, found {len(spare_pvs)}")
-        # The spare PV determines the target node and the expected PV and claim
-        self.pv_name = spare_pvs[0]["metadata"]["name"]
-        self.spare_pv_uid = spare_pvs[0]["metadata"]["uid"]
-        self.node = spare_pvs[0]["metadata"]["labels"][constants.HOSTNAME_LABEL]
-        self.boot_id = get_node_boot_id(self.node)
+        self._discover_spare_pv()
 
         # Record baseline OSDs and PV-PVC bindings
         self.original_osds = get_osd_dump_map()
@@ -106,6 +101,22 @@ class TestPartialOSDRecovery(ManageTest):
             app_pod = pod_factory(interface=interface, pvc=pvc)
             files = {"original.bin": write_file_with_fio(app_pod, "original.bin", 4)}
             self.workloads.append((pvc, app_pod, get_pvc_pv_uids(pvc), files))
+
+    def _discover_spare_pv(self):
+        """
+        Add a disk if there is no spare LSO PV, and discover the target node.
+        The spare PV determines the target node and the expected PV and claim.
+        Skip the test if there is not exactly one spare PV.
+        """
+        lso_sc_name = storage_cluster.get_deviceset_sc_name(self.device_set)
+        verify_available_pvs_for_deviceclass(lso_sc_name, num_of_pvs=1)
+        spare_pvs = get_pv_in_status(lso_sc_name, constants.STATUS_AVAILABLE)
+        if len(spare_pvs) != 1:
+            pytest.skip(f"Requires exactly one spare PV, found {len(spare_pvs)}")
+        self.pv_name = spare_pvs[0]["metadata"]["name"]
+        self.spare_pv_uid = spare_pvs[0]["metadata"]["uid"]
+        self.node = spare_pvs[0]["metadata"]["labels"][constants.HOSTNAME_LABEL]
+        self.boot_id = get_node_boot_id(self.node)
 
     def _has_unfinished_prepare_job(self):
         """
@@ -287,6 +298,7 @@ class TestPartialOSDRecovery(ManageTest):
         assert get_node_boot_id(self.node) == self.boot_id, "Target node rebooted"
         assert self.original_bindings.items() <= get_osd_node_pvc_pv_map().items()
 
+    @polarion_id("OCS-8510")
     def test_partial_osd_recovery_after_prepare_interruption(
         self, request, enable_wipe_devices_from_other_clusters
     ):
@@ -294,14 +306,22 @@ class TestPartialOSDRecovery(ManageTest):
         Recover partial OSD preparation after a controlled interruption.
 
         Steps:
-        1. Enable wipeDevicesFromOtherClusters and expand storage device set.
-        2. Interrupt the prepare process during initial OSD metadata writing.
-        3. Verify that OSD metadata is incomplete, BlueStore label is unreadable,
-           and ceph-volume raw list shows no usable OSD.
-        4. Resume prepare process and allow prepare job to clean and prepare disk.
-        5. Verify recovery, new OSD creation, encryption, and stable UUIDs.
-        6. Verify Ceph health, OSD tree, StorageCluster Ready status, PV/PVC
-           bindings, and verify read/write I/O and checksums on test workloads.
+        1. With wipeDevicesFromOtherClusters enabled (by the fixture), deploy the
+           OSD prepare interrupter on the target node and expand the storage
+           device set, to start the OSD prepare on the spare LSO disk.
+        2. The interrupter pauses the prepare process during the initial OSD
+           metadata writing and terminates the OSD mkfs and ceph-volume.
+        3. Verify that the BlueStore label is unreadable, ceph-volume raw list
+           shows no usable OSD, the prepare pod is paused without restarts or
+           replacement jobs, the wipe flag is set and the target node did not
+           reboot.
+        4. Resume the prepare process and allow the prepare job to clean and
+           prepare the disk.
+        5. Verify the OSD recovery, the new OSD creation, the OSD prepare retry
+           logs, the encryption, and the stable UUIDs.
+        6. Trigger StorageCluster reconciliation, verify the OSD UUIDs, Ceph
+           health, StorageCluster Ready status, PV/PVC bindings, and the
+           read/write I/O and checksums on the test workloads.
         """
         # Step 1: Deploy the interrupter and expand the device set to start OSD preparation
         log.info("Step 1: Deploying the interrupter and expanding the device set")

@@ -15,6 +15,7 @@ from ocs_ci.ocs import constants
 from ocs_ci.ocs.cluster import CephCluster, verify_osd_under_node_in_osd_tree
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources import pod, storage_cluster
+from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.resources.pvc import get_osd_node_pvc_pv_map
 from ocs_ci.utility import templating
 from ocs_ci.utility.utils import TimeoutSampler
@@ -51,13 +52,17 @@ def deploy_osd_prepare_interrupter(node_name, namespace=None):
     pod_data["spec"]["containers"][0]["command"] = ["sh", "-c", script]
 
     log.info(f"Deploying OSD prepare interrupter pod {pod_name} on node {node_name}")
-    resource = helpers.create_resource(**pod_data)
+    resource = OCS(**pod_data)
     try:
+        resource.create()
         resource.ocp.wait(pod_name, condition="Ready", timeout=120)
         interrupter_pod = pod.get_pod_obj(pod_name, namespace)
         wait_for_interrupter_state(pod_name, "armed", namespace=namespace)
     except Exception:
-        resource.delete()
+        # The pod may not exist if its creation failed
+        resource.ocp.exec_oc_cmd(
+            f"delete pod {pod_name} --ignore-not-found", out_yaml_format=False
+        )
         raise
     return interrupter_pod
 
