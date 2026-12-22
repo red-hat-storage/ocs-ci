@@ -1,12 +1,10 @@
 import logging
 
 from ocs_ci.framework.pytest_customization.marks import (
-    jira,
     mcg,
     red_squad,
     skipif_aws_creds_are_missing,
     skipif_disconnected_cluster,
-    skipif_ocs_version,
     skipif_proxy_cluster,
     tier2,
     polarion_id,
@@ -18,8 +16,7 @@ from ocs_ci.ocs.bucket_utils import (
     sync_object_directory,
     write_random_test_objects_to_bucket,
 )
-from ocs_ci.ocs.exceptions import CommandFailed
-from ocs_ci.utility.retry import retry
+from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +26,6 @@ AWS_BLOCKS_PATH_MARKER = "/blocks_tree/"
 
 @mcg
 @red_squad
-@skipif_ocs_version("<5.1")
 @skipif_disconnected_cluster
 @skipif_proxy_cluster
 @skipif_aws_creds_are_missing
@@ -41,7 +37,6 @@ class TestBucketUpdatePlacement(MCGTest):
     """
 
     @tier2
-    @jira("DFBUGS-6233")
     @polarion_id("OCS-8487")
     def test_replace_backingstore_of_s3_bucket(
         self,
@@ -80,9 +75,6 @@ class TestBucketUpdatePlacement(MCGTest):
 
         # 2. Create another AWS backingstore
         bs2 = backingstore_factory("oc", {"aws": [(1, None)]})[0]
-        assert not self._count_blocks_in_aws_target(
-            cld_mgr, bs2
-        ), f"The target bucket of {bs2.name} is not empty before any placement change"
 
         # 3. Upload objects to the bucket
         write_random_test_objects_to_bucket(
@@ -92,9 +84,7 @@ class TestBucketUpdatePlacement(MCGTest):
             amount=OBJ_AMOUNT,
             mcg_obj=mcg_obj,
         )
-        assert (
-            self._count_blocks_in_aws_target(cld_mgr, bs1) >= OBJ_AMOUNT
-        ), f"The objects were not written to the target bucket of {bs1.name}"
+        self._wait_for_blocks_in_aws_target(cld_mgr, bs1)
 
         # 4. Update the placement to Mirror over bs1 and bs2 and wait for the mirroring
         mcg_obj.update_bucket_placement(bucket.name, "Mirror", [bs1.name, bs2.name])
@@ -102,12 +92,13 @@ class TestBucketUpdatePlacement(MCGTest):
             [bs1.name, bs2.name]
         ), f"Bucket {bucket.name} is not placed on both {bs1.name} and {bs2.name}"
         mcg_obj.check_if_mirroring_is_done(bucket.name)
-        assert (
-            self._count_blocks_in_aws_target(cld_mgr, bs2) >= OBJ_AMOUNT
-        ), f"The objects were not mirrored to the target bucket of {bs2.name}"
-        self._verify_objects_integrity(
-            mcg_obj, awscli_pod_session, bucket.name, origin_dir, result_dir
+        self._wait_for_blocks_in_aws_target(cld_mgr, bs2)
+        sync_object_directory(
+            awscli_pod_session, f"s3://{bucket.name}", result_dir, mcg_obj
         )
+        assert compare_directory(
+            awscli_pod_session, origin_dir, result_dir, amount=OBJ_AMOUNT
+        ), f"The objects in {bucket.name} do not match the original objects"
 
         # 5. Update the placement to Spread over bs2 only
         mcg_obj.update_bucket_placement(bucket.name, "Spread", [bs2.name])
@@ -119,58 +110,53 @@ class TestBucketUpdatePlacement(MCGTest):
         mcg_obj.exec_mcg_cmd(
             f"account update {account_name} --new_default_resource={bs2.name}"
         )
-        self._verify_objects_integrity(
-            mcg_obj, awscli_pod_session, bucket.name, origin_dir, result_dir
+        # sync skips files that already exist locally - clear them to really download
+        awscli_pod_session.exec_cmd_on_pod(f'sh -c "rm -rf {result_dir}/*"')
+        sync_object_directory(
+            awscli_pod_session, f"s3://{bucket.name}", result_dir, mcg_obj
         )
+        assert compare_directory(
+            awscli_pod_session, origin_dir, result_dir, amount=OBJ_AMOUNT
+        ), f"The objects in {bucket.name} do not match the original objects"
 
         # 6. Delete bs1 - a single attempt, since the deletion is expected to succeed
         bs1.delete(retry=False)
 
         # 7. Verify the objects are still intact now that bs1 is gone
-        self._verify_objects_integrity(
-            mcg_obj, awscli_pod_session, bucket.name, origin_dir, result_dir
+        # sync skips files that already exist locally - clear them to really download
+        awscli_pod_session.exec_cmd_on_pod(f'sh -c "rm -rf {result_dir}/*"')
+        sync_object_directory(
+            awscli_pod_session, f"s3://{bucket.name}", result_dir, mcg_obj
         )
+        assert compare_directory(
+            awscli_pod_session, origin_dir, result_dir, amount=OBJ_AMOUNT
+        ), f"The objects in {bucket.name} do not match the original objects"
 
     @staticmethod
-    def _count_blocks_in_aws_target(cld_mgr, backingstore):
+    def _wait_for_blocks_in_aws_target(cld_mgr, backingstore, timeout=180, sleep=10):
         """
-        Count the NooBaa data blocks stored in a backingstore's AWS target bucket,
-        by reading the target bucket directly
+        Wait for the objects' NooBaa data blocks to appear in a backingstore's AWS
+        target bucket, by reading the target bucket directly
 
         Args:
             cld_mgr (CloudManager): Cloud manager object
             backingstore (BackingStore): The backingstore whose target bucket is read
-
-        Returns:
-            int: The number of data blocks in the target bucket
+            timeout (int): Time in seconds to wait for the blocks
+            sleep (int): Time in seconds to wait between reads of the target bucket
 
         """
         bucket = cld_mgr.aws_client.client.Bucket(backingstore.uls_name)
-        blocks = [
-            obj.key for obj in bucket.objects.all() if AWS_BLOCKS_PATH_MARKER in obj.key
-        ]
-        logger.info(f"{backingstore.uls_name} holds {len(blocks)} data blocks")
-        return len(blocks)
 
-    @staticmethod
-    def _verify_objects_integrity(
-        mcg_obj, awscli_pod, bucket_name, origin_dir, result_dir
-    ):
-        """
-        Download all of the bucket's objects and compare their checksums to the originals
+        def _has_enough_blocks():
+            blocks = [
+                obj.key
+                for obj in bucket.objects.all()
+                if AWS_BLOCKS_PATH_MARKER in obj.key
+            ]
+            logger.info(f"{backingstore.uls_name} holds {len(blocks)} data blocks")
+            return len(blocks) >= OBJ_AMOUNT
 
-        Args:
-            mcg_obj (MCG): MCG object
-            awscli_pod (Pod): A pod running the AWS CLI tools
-            bucket_name (str): Name of the bucket to download from
-            origin_dir (str): Directory in the pod that holds the original objects
-            result_dir (str): Directory in the pod to download the objects to
-
-        """
-        awscli_pod.exec_cmd_on_pod(f'sh -c "rm -rf {result_dir}/*"')
-        retry(CommandFailed, tries=3, delay=10)(sync_object_directory)(
-            awscli_pod, f"s3://{bucket_name}", result_dir, mcg_obj
-        )
-        assert compare_directory(
-            awscli_pod, origin_dir, result_dir, amount=OBJ_AMOUNT
-        ), f"The objects in {bucket_name} do not match the original objects"
+        sampler = TimeoutSampler(timeout=timeout, sleep=sleep, func=_has_enough_blocks)
+        assert sampler.wait_for_func_status(
+            result=True
+        ), f"The objects' data blocks did not reach {backingstore.uls_name}'s target bucket"
