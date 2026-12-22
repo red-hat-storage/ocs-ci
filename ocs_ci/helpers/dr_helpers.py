@@ -4521,9 +4521,10 @@ def get_workload_repo_clone_token():
 def ensure_gitops_private_repo_secret():
     """
     Make sure the GitOps private repo Secret exists on all the clusters and is
-    configured with the current GitHub App credentials. A missing Secret, or one
-    that doesn't match (e.g. created with the deprecated personal access token),
-    is replaced.
+    configured with the current GitHub App credentials. A missing Secret is
+    created, and one that doesn't match (e.g. created with the deprecated
+    personal access token) is replaced in place, so the repository is never left
+    without credentials.
     """
     expected = get_argocd_repo_secret_data(
         config.ENV_DATA.get("dr_workload_repo_url"),
@@ -4536,9 +4537,11 @@ def ensure_gitops_private_repo_secret():
                 namespace=constants.GITOPS_NAMESPACE,
                 resource_name=constants.GITOPS_PRIVATE_REPO_SECRET,
             )
+            replace = True
             try:
                 data = secret_obj.get().get("data", {})
             except (CommandFailed, FileNotFoundError):
+                replace = False
                 logger.info(
                     f"Secret {constants.GITOPS_PRIVATE_REPO_SECRET} not found "
                     f"on cluster {index}, creating it"
@@ -4547,7 +4550,9 @@ def ensure_gitops_private_repo_secret():
                 current = {
                     key: base64.b64decode(value).decode() for key, value in data.items()
                 }
-                if all(current.get(key) == value for key, value in expected.items()):
+                # Obsolete fields (e.g. the 'password' of the deprecated token)
+                # also make the Secret a mismatch
+                if current == expected:
                     logger.info(
                         f"Secret {constants.GITOPS_PRIVATE_REPO_SECRET} on cluster "
                         f"{index} is up to date"
@@ -4557,12 +4562,7 @@ def ensure_gitops_private_repo_secret():
                     f"Secret {constants.GITOPS_PRIVATE_REPO_SECRET} on cluster "
                     f"{index} doesn't match the GitHub App credentials, replacing it"
                 )
-                secret_obj.exec_oc_cmd(
-                    f"delete secret {constants.GITOPS_PRIVATE_REPO_SECRET} "
-                    f"-n {constants.GITOPS_NAMESPACE}",
-                    out_yaml_format=False,
-                )
-            create_gitops_private_repo_secret()
+            create_gitops_private_repo_secret(expected, replace=replace)
 
 
 def refresh_private_repo_sub_secrets():
@@ -4606,11 +4606,18 @@ def refresh_private_repo_sub_secrets():
                 )
 
 
-def create_gitops_private_repo_secret():
+def create_gitops_private_repo_secret(secret_data=None, replace=False):
     """
     Create Gitops Secret that are required to pull workloads from Private Git repo.
     ArgoCD authenticates using the GitHub App directly, so it generates and
     renews the access tokens by itself.
+
+    Args:
+        secret_data (dict): stringData of the Secret. If not provided, it is
+            generated using the GitHub App
+        replace (bool): If True, the existing Secret is replaced in place (all its
+            fields are overwritten, the obsolete ones are removed) instead of
+            creating a new one
     """
 
     gitops_private_repo_secret = templating.load_yaml(
@@ -4620,13 +4627,12 @@ def create_gitops_private_repo_secret():
         "name"
     ] = constants.GITOPS_PRIVATE_REPO_SECRET
 
-    gitops_private_repo_secret["stringData"].pop("password", None)
-    gitops_private_repo_secret["stringData"].update(
-        get_argocd_repo_secret_data(
+    if secret_data is None:
+        secret_data = get_argocd_repo_secret_data(
             config.ENV_DATA.get("dr_workload_repo_url"),
             get_workload_repo_github_app_auth(),
         )
-    )
+    gitops_private_repo_secret["stringData"] = dict(secret_data)
     gitops_private_repo_secret_yaml = tempfile.NamedTemporaryFile(
         mode="w+", prefix="gitops_private", delete=False
     )
@@ -4636,7 +4642,7 @@ def create_gitops_private_repo_secret():
             gitops_private_repo_secret, gitops_private_repo_secret_yaml.name
         )
         run_cmd(  # IgnoreDeprecation
-            f"oc create -f {gitops_private_repo_secret_yaml.name}"
+            f"oc {'replace' if replace else 'create'} -f {gitops_private_repo_secret_yaml.name}"
         )
     finally:
         os.unlink(gitops_private_repo_secret_yaml.name)

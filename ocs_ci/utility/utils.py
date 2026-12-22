@@ -4291,6 +4291,16 @@ def clone_repo(
             exec_cmd(f"git sparse-checkout set {sparse_paths}", cwd=location)
     else:
         log.info("Repository already cloned at %s, skipping clone", location)
+        if clone_token:
+            # The origin URL stored by the first clone holds a token that may have
+            # expired (e.g. GitHub App tokens are valid for 1 hour)
+            log.info("Updating the origin credentials of the cloned repository")
+            authed_url = url.replace("https://", f"https://{clone_token}@")
+            exec_cmd(
+                f"git remote set-url origin {authed_url}",
+                secrets=[clone_token],
+                cwd=location,
+            )
         log.info("Fetching latest changes from repository")
         exec_cmd("git fetch --all", cwd=location, timeout=timeout)
     log.info("Checking out repository to specific branch: %s", branch)
