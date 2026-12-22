@@ -59,7 +59,12 @@ def check_subctl_cli():
 
 
 @pytest.fixture(autouse=True, scope="function")
-def rdr_health_check():
+# Backport of #16065, adapted for release-4.21: `request` is added to the
+# signature because this fixture takes no arguments on 4.21, unlike master —
+# without it the guard below raises NameError on every RDR test. Upstream also
+# guards setup_odf_cli_binary and update_odf_cli_dr_kubeconfigs, which do not
+# exist on this branch, so those two guards were dropped.
+def rdr_health_check(request):
     """
     Verify cluster health on both managed clusters before each RDR test.
     Checks Ceph health, rbd-mirror daemon status, and mirroring health.
@@ -67,6 +72,12 @@ def rdr_health_check():
     """
     if config.MULTICLUSTER.get("multicluster_mode") != constants.RDR_MODE:
         return
+
+    if request.session.items:
+        for item in request.session.items:
+            if "test_deploy_rdr" in item.nodeid:
+                log.info("Skipping rdr_health_check fixture for test_deploy_rdr")
+                return
 
     if config.RUN["cli_params"].get("dev_mode"):
         log.info("Skipping RDR health checks for development mode")
