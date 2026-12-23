@@ -1,0 +1,12 @@
+---
+# Provision Fusion Access SAN storage by creating a LUN group through the console.
+# Needs AUTH.ibm_entitlement_key in data/auth.yaml, and the ENV_DATA san_* keys from
+# an untracked conf since they carry credentials. See
+# ocs_ci/deployment/fusion_access_storage.py for the full list.
+#
+# This is the Metro-DR entry point: it runs KMM, the pull secrets, the Scale
+# operator and the storage step on every managed cluster. It is mutually
+# exclusive with fusion_access_deployment, which selects the premigration
+# single-cluster path instead - do not pass both.
+DEPLOYMENT:
+  fusion_access_storage: true

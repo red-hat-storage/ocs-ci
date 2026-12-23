@@ -227,8 +227,10 @@ class FusionDeployment:
             if config.ENV_DATA.get("platform", "").lower() == constants.IBM_HCI_PLATFORM
             else self.operator_name
         )
+        # Fully qualified kind, the short name resolves to the ACM subscription.
         results = run_cmd(
-            f"oc get subscription {sub_name} -n {self.namespace} --kubeconfig {self.kubeconfig} -o yaml"
+            f"oc get {constants.SUBSCRIPTION_COREOS} {sub_name} -n {self.namespace} "
+            f"--kubeconfig {self.kubeconfig} -o yaml"
         )
         build = yaml.safe_load(results)["status"]["installedCSV"]
         version = ".".join(build.split(".")[1:])

@@ -198,9 +198,12 @@ version.
 * `ec_data_chunks` - The k value for erasure coding — number of data chunks. Data is split into this many pieces. Requires `ec_default_pools: true` (Default: 2)
 * `ec_coding_chunks` - The m value for erasure coding — number of parity (coding) chunks. Determines how many simultaneous host failures the pool can tolerate. Requires `ec_default_pools: true` (Default: 1)
 * `ec_failure_domain` - CRUSH failure domain for EC pools. Each chunk is placed on a different unit of this domain. Use `host` for vSphere/bare metal. Requires k+m failure domain units. (Default: "host")
+* `fusion_access` - Select the Fusion Access variant of the metro-dr flow: no MirrorPeer, no fencing, DRClusters created directly and Ramen metadata kept in S3. It only picks the DR flow, it does not deploy any storage, so it is independent of `fusion_access_deployment`. (Default: false). Use with `conf/ocsci/multicluster_mode_mdr_fusion_access.yaml`.
 * `fusion_access_deployment` - Enable IBM Fusion Access for SAN operator deployment after OCP is deployed. When `true`, the `openshift-fusion-access-operator` is installed from the `certified-operators` CatalogSource. (Default: false). Use with `conf/ocsci/fusion_access_deployment.yaml`.
 * `fusion_access_channel` - Subscription channel for the Fusion Access operator. (Default: `"stable-v1"`)
 * `fusion_access_skip_cr` - When `true`, skip creation of the `FusionAccess` CR after the operator CSV reaches `Succeeded`. Useful when the CR is managed externally or created manually. (Default: false)
+* `fusion_access_storage` - Deploy the Fusion Access Metro-DR storage stack (KMM, pull secrets, the Scale operator and the LUN group) on every managed cluster. This is the Metro-DR entry point and is independent of `fusion_access_deployment`, which selects the premigration path instead - do not set both. (Default: false). Use with `conf/ocsci/fusion_access_storage_deployment.yaml`.
+* `ibm_storage_scale_deployment` - Install IBM Storage Scale (CNSA) from the FDF catalog instead of the Fusion Access operator. Fusion Access only adds a console plugin over the same `scale.spectrum.ibm.com` CRDs, which a Metro-DR run drives directly. Requires `fusion_access_storage`. (Default: false). Use with `conf/ocsci/ibm_storage_scale_deployment.yaml`.
 
 #### REPORTING
 
