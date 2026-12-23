@@ -160,13 +160,16 @@ class TestFusionAccessSanDiskFailureFailoverAndRelocate:
         fa_san_helpers.verify_localdisks_report_io_errors()
         fa_san_helpers.verify_vm_io_halted(apps)
 
-        # NOTE: a SAN-disk-only outage does not reliably make GPFS raise its
-        # own SGPanic event and unmount the filesystem the way a full
-        # node/cluster shutdown does - verify_localdisks_report_io_errors()
-        # above only confirms the LocalDisk(s) themselves report the IO
-        # failure and logs a warning when no SGPanic event is seen. Failing
-        # over while the filesystem still believes it is healthy hits bug
-        # 12621.
+        # A SAN-disk-only outage does not reliably make GPFS raise its own
+        # SGPanic event and unmount the filesystem the way a full
+        # node/cluster shutdown does, so this is verified as its own step and
+        # fails the test if the filesystem never panics/unmounts - see
+        # verify_sgpanic_event_recorded() for bug 12621.
+        logger.test_step(
+            f"Verify the filesystems of {source_site} recorded an SGPanic event"
+        )
+        fa_san_helpers.verify_sgpanic_event_recorded()
+
         logger.test_step(
             f"Perform a failover for all applications to the secondary cluster ({recovery_site}): "
             f"every DRPC is patched to Failover first, then the global VGR(s) there are "

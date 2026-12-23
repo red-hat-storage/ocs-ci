@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 # A SAN-disk-only outage does not reliably make GPFS raise the SGPanic event
 # and unmount the filesystem the way a full node/cluster shutdown does -
-# tracked as bug 12621. See _warn_if_no_sgpanic_event().
+# tracked as bug 12621. See verify_sgpanic_event_recorded().
 SGPANIC_EVENT_REASON = "SGPanic"
 
 
@@ -261,7 +261,6 @@ def verify_localdisks_report_io_errors(timeout=300, sleep=10):
         for working in TimeoutSampler(timeout, sleep, still_working):
             if not working:
                 logger.info("All LocalDisks report the IO error")
-                _warn_if_no_sgpanic_event()
                 return
     except TimeoutExpiredError as ex:
         raise UnexpectedBehaviour(
@@ -270,10 +269,10 @@ def verify_localdisks_report_io_errors(timeout=300, sleep=10):
         ) from ex
 
 
-def _warn_if_no_sgpanic_event():
+def verify_sgpanic_event_recorded(timeout=600, sleep=15):
     """
-    Log a warning if a filesystem never recorded an SGPanic event for this
-    outage.
+    Wait for every filesystem of the current cluster to record an SGPanic
+    event for this outage.
 
     A full node/cluster shutdown reliably makes GPFS raise its own SGPanic
     protection (a ``LocalDiskIOStatus`` event: "LocalDisks I/O fails and
@@ -282,32 +281,55 @@ def _warn_if_no_sgpanic_event():
     ``Filesystem`` "Failed to list NSD filesystems" event. A SAN-disk-only
     outage does not reliably trigger either here: the LocalDisk's own
     conditions flip (see :func:`verify_localdisks_report_io_errors`) but the
-    filesystem itself never panics/unmounts - a known gap tracked as bug
-    12621. Continuing to fail over while the filesystem still believes it is
-    healthy hits that bug, so this only warns, it does not fail the test -
-    the caller decides whether to proceed.
+    filesystem itself can take a long time to panic/unmount, or never does -
+    a known gap tracked as bug 12621. Failing over while the filesystem still
+    believes it is healthy hits that bug, so this is checked as its own,
+    separate step and fails the test if the event never shows up, rather than
+    only warning about it.
+
+    Args:
+        timeout (int): Time in seconds to wait for the SGPanic event
+        sleep (int): Time in seconds between two checks
+
+    Raises:
+        UnexpectedBehaviour: If a filesystem still has not recorded an
+            SGPanic event after the timeout - bug 12621
 
     """
-    for fs_name in get_filesystem_names():
-        events = (
-            OCP(kind="Event", namespace=constants.IBM_STORAGE_SCALE_NAMESPACE)
-            .get(field_selector=f"involvedObject.name={fs_name}")
-            .get("items", [])
-        )
-        sgpanic_events = [e for e in events if e.get("reason") == SGPANIC_EVENT_REASON]
-        if sgpanic_events:
-            logger.info(
-                f"Filesystem {fs_name} recorded {len(sgpanic_events)} "
-                f"{SGPANIC_EVENT_REASON} event(s): "
-                f"{[e.get('message') for e in sgpanic_events]}"
+
+    def missing_sgpanic_event():
+        missing = []
+        for fs_name in get_filesystem_names():
+            events = (
+                OCP(kind="Event", namespace=constants.IBM_STORAGE_SCALE_NAMESPACE)
+                .get(field_selector=f"involvedObject.name={fs_name}")
+                .get("items", [])
             )
-        else:
-            logger.warning(
-                f"No {SGPANIC_EVENT_REASON} event was recorded on filesystem "
-                f"{fs_name} even though its LocalDisk(s) report IO failure - "
-                f"the filesystem has not actually panicked/unmounted. "
-                f"Continuing with failover despite this hits bug 12621."
-            )
+            sgpanic_events = [
+                e for e in events if e.get("reason") == SGPANIC_EVENT_REASON
+            ]
+            if sgpanic_events:
+                logger.info(
+                    f"Filesystem {fs_name} recorded {len(sgpanic_events)} "
+                    f"{SGPANIC_EVENT_REASON} event(s): "
+                    f"{[e.get('message') for e in sgpanic_events]}"
+                )
+            else:
+                missing.append(fs_name)
+        return missing
+
+    try:
+        for missing in TimeoutSampler(timeout, sleep, missing_sgpanic_event):
+            if not missing:
+                logger.info("Every filesystem recorded an SGPanic event")
+                return
+    except TimeoutExpiredError as ex:
+        raise UnexpectedBehaviour(
+            f"No {SGPANIC_EVENT_REASON} event was recorded within {timeout} "
+            f"seconds on filesystem(s) {missing_sgpanic_event()} even though "
+            f"their LocalDisk(s) report IO failure - the filesystem never "
+            f"panicked/unmounted, this hits bug 12621"
+        ) from ex
 
 
 def _vm_file_mtime(app, file_path):
