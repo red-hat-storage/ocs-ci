@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: granite-from-lightspeed
+  namespace: granite-qe
+  labels:
+    app: granite
+spec:
+  podSelector:
+    matchLabels:
+      app: granite
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-lightspeed
+      ports:
+        - protocol: TCP
+          port: 8080
