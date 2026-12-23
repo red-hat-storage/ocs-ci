@@ -54,6 +54,55 @@ def get_fusion_access_storageclass():
     return config.ENV_DATA.get("fusion_access_storageclass", constants.FUSION_ACCESS_SC)
 
 
+def get_fusion_access_vm_storageclass():
+    """
+    Get the storage class used for CNV VM disks backed by the IBM Storage
+    Scale filesystem
+
+    Returns:
+        str: Name of the storage class
+
+    """
+    return config.ENV_DATA.get(
+        "fusion_access_vm_storageclass", constants.FUSION_ACCESS_SC_VM
+    )
+
+
+def create_fusion_access_vm_pvc(source_name, namespace, pvc_size="30Gi"):
+    """
+    Create the PVC backing a CNV VM disk on the Fusion Access VM storage
+    class.
+
+    The generic 'cnv_workload' fixture always requests 'volumeMode: Block'
+    for this PVC, but the Spectrum Scale CSI driver only supports
+    'Filesystem', so this builds the PVC directly from the same template
+    instead of going through 'create_pvc_using_data_source'. The resulting
+    PVC is meant to be passed as 'existing_pvc_obj' to 'cnv_workload', which
+    then skips its own PVC creation and uses this one as-is.
+
+    Args:
+        source_name (str): Name of the VolumeImportSource data source for the PVC
+        namespace (str): The namespace in which to create the PVC
+        pvc_size (str): Size of the PVC
+
+    Returns:
+        pvc_obj: PVC object
+
+    """
+    pvc_data = templating.load_yaml(constants.CNV_VM_PVC_YAML)
+    pvc_data["metadata"]["name"] = helpers.create_unique_resource_name("test", "pvc")
+    pvc_data["metadata"]["namespace"] = namespace
+    pvc_data["spec"]["dataSourceRef"]["name"] = source_name
+    pvc_data["spec"]["accessModes"] = [constants.ACCESS_MODE_RWX]
+    pvc_data["spec"]["resources"]["requests"]["storage"] = pvc_size
+    pvc_data["spec"]["storageClassName"] = get_fusion_access_vm_storageclass()
+    pvc_data["spec"]["volumeMode"] = constants.VOLUME_MODE_FILESYSTEM
+    pvc_obj = helpers.create_resource(**pvc_data)
+    logger.info(f"Created PVC {pvc_obj.name} for the Fusion Access VM")
+
+    return pvc_obj
+
+
 def get_arbiter_nodes():
     """
     Get the nodes of the arbiter zone of the stretch cluster
@@ -274,6 +323,58 @@ def create_workload_from_template(
     return created_resources
 
 
+def deploy_workload_and_wait(
+    template_path,
+    namespace,
+    label,
+    sc_name=None,
+    teardown_factory=None,
+    pvc_timeout=600,
+    pod_timeout=600,
+):
+    """
+    Create a workload from its template and wait for its PVC(s) to be Bound
+    and its pod(s) to be Running before returning.
+
+    Deploying every workload this way, one at a time, rather than creating
+    them all first and waiting afterwards, means a workload that fails to
+    come up is caught right where it was created instead of surfacing later
+    as an unrelated looking timeout once every workload is already being
+    waited on at once.
+
+    Args:
+        template_path (str): Path of the multi document workload template
+        namespace (str): Namespace to create the resources in
+        label (str): Label of the workload, used to wait for its pod(s)
+        sc_name (str): Storage class to use for the PVC of the workload. The
+            storage class defined in the template is used when not provided
+        teardown_factory (function): Teardown factory to register the created
+            resources with
+        pvc_timeout (int): Time in seconds to wait for the PVC(s) to be Bound
+        pod_timeout (int): Time in seconds to wait for the pod(s) to be Running
+
+    Returns:
+        list: OCS objects representing the created resources, same as
+            'create_workload_from_template'
+
+    """
+    created_resources = create_workload_from_template(
+        template_path=template_path,
+        namespace=namespace,
+        sc_name=sc_name,
+        teardown_factory=teardown_factory,
+    )
+    for resource_obj in created_resources:
+        if isinstance(resource_obj, PVC):
+            logger.info(f"Waiting for PVC {resource_obj.name} to reach Bound state")
+            helpers.wait_for_resource_state(
+                resource_obj, state=constants.STATUS_BOUND, timeout=pvc_timeout
+            )
+
+    wait_for_workload_pods(labels=[label], namespace=namespace, timeout=pod_timeout)
+    return created_resources
+
+
 def get_running_workload_pods(label, namespace):
     """
     Get the pods of a workload that are running and not terminating.
@@ -343,6 +444,10 @@ def wait_for_workload_pods(labels, namespace, expected_count=None, timeout=600):
     """
     count = expected_count if expected_count is not None else 1
     for label in labels:
+        logger.info(
+            f"Waiting for {count} pod(s) of workload {label} to exist in "
+            f"{namespace}"
+        )
         if not wait_for_pods_by_label_count(
             label=label,
             expected_count=count,
@@ -362,6 +467,10 @@ def wait_for_workload_pods(labels, namespace, expected_count=None, timeout=600):
             raise UnexpectedBehaviour(
                 f"No pods found with label {label} in namespace {namespace}"
             )
+        logger.info(
+            f"Waiting for pod(s) {pod_names} of workload {label} to reach "
+            f"Running state"
+        )
         if not retry(CommandFailed, tries=6, delay=10)(wait_for_pods_to_be_running)(
             namespace=namespace, pod_names=pod_names, timeout=timeout
         ):
@@ -370,6 +479,36 @@ def wait_for_workload_pods(labels, namespace, expected_count=None, timeout=600):
                 f"within {timeout} seconds"
             )
         logger.info(f"Workload pods {pod_names} are running")
+
+
+def _make_pod_sh_exec(pod_obj, container=None):
+    """
+    Build a function that runs a shell command on a pod, targeting a specific
+    container when given.
+
+    'exec_sh_cmd_on_pod' has no way to target a single container of a
+    multi-container pod: it forwards an unknown 'container' kwarg straight
+    down to 'subprocess.run', which rejects it. 'exec_cmd_on_pod' does support
+    picking a container through 'container_name', but it runs its command
+    argument directly rather than through a shell, so it cannot be given the
+    same command string as-is, it has to be wrapped in 'sh -c' itself.
+
+    Args:
+        pod_obj (Pod): Pod object to run the command on
+        container (str, optional): Container to target, uses the pod's only
+            container when None
+
+    Returns:
+        function: Takes a shell command string and returns its stdout
+
+    """
+    if container:
+        return lambda command: pod_obj.exec_cmd_on_pod(
+            command=f"sh -c '{command}'",
+            out_yaml_format=False,
+            container_name=container,
+        )
+    return lambda command: pod_obj.exec_sh_cmd_on_pod(command=command, sh="sh")
 
 
 def create_baseline_file(pod_obj, mount_path, container=None):
@@ -388,19 +527,12 @@ def create_baseline_file(pod_obj, mount_path, container=None):
 
     """
     file_path = f"{mount_path}/{constants.FUSION_ACCESS_BASELINE_FILE}"
-    kwargs = {"sh": "sh"}
-    if container:
-        kwargs["container"] = container
-    elif "file-uploader" in pod_obj.name:
-        kwargs["container"] = "file-generator"
+    if container is None and "file-uploader" in pod_obj.name:
+        container = "file-generator"
 
-    pod_obj.exec_sh_cmd_on_pod(
-        command=f"head -c 65536 /dev/urandom | od -An -x > {file_path} && sync",
-        **kwargs,
-    )
-    md5sum = pod_obj.exec_sh_cmd_on_pod(
-        command=f"md5sum {file_path}", **kwargs
-    ).split()[0]
+    exec_sh = _make_pod_sh_exec(pod_obj, container)
+    exec_sh(f"head -c 65536 /dev/urandom | od -An -x > {file_path} && sync")
+    md5sum = exec_sh(f"md5sum {file_path}").split()[0]
     logger.info(f"Baseline file created at {file_path} with md5sum {md5sum}")
     return md5sum
 
@@ -420,15 +552,11 @@ def verify_baseline_file(pod_obj, mount_path, md5sum_before, container=None):
 
     """
     file_path = f"{mount_path}/{constants.FUSION_ACCESS_BASELINE_FILE}"
-    kwargs = {"sh": "sh"}
-    if container:
-        kwargs["container"] = container
-    elif "file-uploader" in pod_obj.name:
-        kwargs["container"] = "file-generator"
+    if container is None and "file-uploader" in pod_obj.name:
+        container = "file-generator"
 
-    md5sum_after = pod_obj.exec_sh_cmd_on_pod(
-        command=f"md5sum {file_path}", **kwargs
-    ).split()[0]
+    exec_sh = _make_pod_sh_exec(pod_obj, container)
+    md5sum_after = exec_sh(f"md5sum {file_path}").split()[0]
     assert md5sum_before == md5sum_after, (
         f"Data corruption detected in {pod_obj.name}! md5sum of {file_path} was "
         f"{md5sum_before} before the failure and is {md5sum_after} now"
@@ -748,10 +876,13 @@ def parse_scale_cmd_output(output):
     Parse the colon delimited output of an 'mm' command run with '-Y'.
 
     The format is one 'HEADER' line naming the fields followed by one line per
-    record, both using the same field positions, for example::
+    record, both using the same field positions. Captured (truncated below for
+    width) from a real cluster running 'mmgetstate -a -Y': 'nodeName' is the
+    long admin hostname, 'daemonShortName' is the short name matching the
+    Kubernetes node name::
 
-        mmgetstate::HEADER:version:reserved:reserved:nodeName:nodeNumber:state:...
-        mmgetstate::0:1:::control-plane-2.admin...:1:active:3:5:7:quorum node:...
+        mmgetstate::HEADER:...:nodeName:nodeNumber:state:quorum:nodesUp:...:daemonShortName:...
+        mmgetstate::...:control-plane-0.admin...:1:active:3:5:...:control-plane-0:...
 
     The field positions differ between commands and between releases, so the
     indices are taken from the HEADER line instead of being hardcoded.
@@ -999,31 +1130,39 @@ def wait_for_scale_quorum_nodes(expected_quorum_nodes, timeout=900, sleep_time=3
 
 def get_workload_placement(labels, namespace):
     """
-    Get where the pods of the given workloads run and how often they have
-    restarted.
+    Get where the pods of the given workloads run, how often they have
+    restarted, and their UID.
 
     Used by the arbiter failure test to assert the workloads were not disturbed
-    at all. A pod that was evicted and recreated gets a new name, one that was
-    restarted in place keeps its name but its restart count goes up, so both
-    are captured.
+    at all. A pod that was evicted and recreated by a Deployment gets a new
+    name, but the logwriter workload is a StatefulSet: a replacement pod keeps
+    the same name and can land back on the same node with its restart count
+    reset to 0, which would otherwise look identical to a pod that was never
+    touched. The UID is unique to each pod object and changes on every
+    recreation, so it is what actually catches that case.
 
     Args:
         labels (list): Labels of the workloads
         namespace (str): Namespace of the workloads
 
     Returns:
-        dict: Mapping of the pod name to a tuple of its node name and the sum
-            of the restart counts of its containers
+        dict: Mapping of the pod name to a tuple of its node name, the sum of
+            the restart counts of its containers, and its UID
 
     """
     placement = {}
     for label in labels:
         for pod_obj in get_running_workload_pods(label=label, namespace=namespace):
+            pod_data = pod_obj.get()
             restarts = sum(
                 container.get("restartCount", 0)
-                for container in pod_obj.get()["status"].get("containerStatuses", [])
+                for container in pod_data["status"].get("containerStatuses", [])
             )
-            placement[pod_obj.name] = (get_pod_node(pod_obj).name, restarts)
+            placement[pod_obj.name] = (
+                pod_data["spec"]["nodeName"],
+                restarts,
+                pod_data["metadata"]["uid"],
+            )
 
     logger.info(f"Workload placement: {placement}")
     return placement

@@ -1,6 +1,6 @@
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -26,7 +26,11 @@ from ocs_ci.helpers.fusion_access_helper import (
     wait_for_scale_quorum_nodes,
 )
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import TimeoutExpiredError, UnexpectedBehaviour
+from ocs_ci.ocs.exceptions import (
+    CommandFailed,
+    TimeoutExpiredError,
+    UnexpectedBehaviour,
+)
 from ocs_ci.ocs.node import wait_for_nodes_status
 from ocs_ci.utility.utils import TimeoutSampler
 
@@ -187,6 +191,16 @@ class TestFusionAccessArbiterNodeFailureAndRecovery:
         for node_name, state_before in node_states_before.items():
             if node_name in arbiter_node_names:
                 continue
+            # Comparing only to 'state_before' would pass vacuously for a node
+            # that was already unhealthy ahead of the failure, which is not
+            # what "every other node stays active" means
+            assert (
+                node_states_during.get(node_name) == constants.SCALE_NODE_STATE_ACTIVE
+            ), (
+                f"Node {node_name} is in GPFS state "
+                f"{node_states_during.get(node_name)} with the arbiter down, "
+                f"expected {constants.SCALE_NODE_STATE_ACTIVE}"
+            )
             assert node_states_during.get(node_name) == state_before, (
                 f"Node {node_name} is in GPFS state "
                 f"{node_states_during.get(node_name)} with the arbiter down, "
@@ -247,6 +261,22 @@ class TestFusionAccessArbiterNodeFailureAndRecovery:
             exclude_nodes=exclude,
         )
 
+        # The first placement check only covers the moment right after the
+        # shutdown. A pod restart during the rest of the outage, for example
+        # the uploader recovering from a transient issue, would otherwise go
+        # unnoticed since nothing else re-checks placement before this point
+        placement_after_outage = get_workload_placement(
+            labels=list(WORKLOAD_MOUNT_PATHS) + [constants.LOGWRITER_RBD_LABEL],
+            namespace=namespace,
+        )
+        assert placement_after_outage == placement_before, (
+            f"The workloads were disturbed during the arbiter outage. "
+            f"Placement and restart counts were {placement_before} before and "
+            f"are {placement_after_outage} now. Losing the arbiter holds no "
+            f"application data and must not affect the workloads at all"
+        )
+        log.info("The workloads are still untouched after the full outage")
+
         # Step 6: bring the arbiter back
         log.info(f"Starting the arbiter node {arbiter_node_name} back up")
         nodes.start_nodes(nodes=arbiter_nodes)
@@ -302,15 +332,34 @@ class TestFusionAccessArbiterNodeFailureAndRecovery:
         )
         log.info("The Storage Scale cluster is back to its pre failure state")
 
+        # Placement is checked once more after the arbiter rejoined, so that a
+        # restart triggered anywhere between the outage check above and the
+        # full recovery, for example by the quorum role moving back, is not
+        # missed either
+        placement_after = get_workload_placement(
+            labels=list(WORKLOAD_MOUNT_PATHS) + [constants.LOGWRITER_RBD_LABEL],
+            namespace=namespace,
+        )
+        assert placement_after == placement_before, (
+            f"The workloads were disturbed by the arbiter failure. Placement "
+            f"and restart counts were {placement_before} before and are "
+            f"{placement_after} after the recovery. Losing the arbiter holds "
+            f"no application data and must not affect the workloads at all"
+        )
+        log.info("The workloads are still untouched after the full recovery")
+
         # No write pause should have been seen at any point, in either data
-        # zone, since neither of them ever went down
+        # zone, since neither of them ever went down. 'post_failure_checks' is
+        # not used here: it is built for a data zone failure, where one zone's
+        # writers are expected to pause, so it tolerates missed samples both
+        # per pod and across pods. Nothing should pause at all for an arbiter
+        # failure, so every minute is checked directly instead
         sc_obj.get_logwriter_reader_pods(
             label=constants.LOGWRITER_RBD_LABEL, namespace=namespace
         )
-        sc_obj.post_failure_checks(
-            start_time, end_time, types=["rbd"], wait_for_read_completion=False
+        verify_no_write_pause(
+            sc_obj, constants.LOGWRITER_RBD_LABEL, start_time, end_time
         )
-        log.info("No write pause seen for the logwriter workload")
 
         assert sc_obj.check_for_data_loss(
             constants.LOGWRITER_RBD_LABEL
@@ -362,18 +411,82 @@ def hold_arbiter_down(start_time, duration, exclude_nodes, check_interval=300):
     log.info(f"The arbiter has been down for the full {duration} seconds")
 
 
+def verify_no_write_pause(sc_obj, label, start_time, end_time):
+    """
+    Assert every pod of the given logwriter workload wrote during every
+    minute between start_time and end_time, with no tolerance for a missed
+    minute.
+
+    'StretchCluster.check_for_write_pause' is built for a data zone failure:
+    it tolerates up to 5 missed minutes per pod before counting it as paused
+    at all, and the RBD check built on top of it tolerates one paused pod
+    overall, because in that scenario one zone's writers are expected to
+    pause. An arbiter failure holds no application data and must not affect
+    either data zone's writers at all, so every minute is checked directly
+    here instead of reusing those tolerances.
+
+    Args:
+        sc_obj (StretchCluster): Stretch cluster object with 'workload_map'
+            and 'logfile_map' already populated for 'label'
+        label (str): Label of the logwriter workload
+        start_time (datetime): Start of the window to check
+        end_time (datetime): End of the window to check
+
+    Raises:
+        AssertionError: If any pod is missing a write for any minute in the
+            window
+
+    """
+    for pod_obj in sc_obj.workload_map[label][0]:
+        for file_name in sc_obj.logfile_map[label][0]:
+            try:
+                file_log = pod_obj.exec_sh_cmd_on_pod(command=f"cat {file_name}")
+            except CommandFailed as err:
+                if "No such file or directory" in err.args[0]:
+                    log.info(
+                        f"{file_name} is not present on {pod_obj.name}, it was "
+                        f"never written to in this window"
+                    )
+                    continue
+                raise
+
+            missing_minutes = []
+            time_var = start_time
+            while time_var <= end_time + timedelta(minutes=1):
+                t_time = time_var.strftime("%H:%M")
+                if f"T{t_time}" not in file_log:
+                    missing_minutes.append(t_time)
+                time_var += timedelta(minutes=1)
+
+            assert not missing_minutes, (
+                f"Logwriter pod {pod_obj.name} missed writes to {file_name} "
+                f"at {missing_minutes} between {start_time} and {end_time}. "
+                f"The arbiter failure holds no application data and must not "
+                f"pause writes in either data zone"
+            )
+
+    log.info(f"No write pause seen for any {label} pod")
+
+
 def verify_workloads_writing(namespace, timeout=300, sleep_time=30):
     """
     Verify the file-uploader workload is still writing to its volume.
 
-    The workload writes a file every 30 seconds, so the number of files it has
-    written going up proves IO is still flowing. This is what distinguishes an
-    arbiter failure, where nothing should pause, from a data zone failure,
-    where the surviving zone keeps writing but the failed one does not.
+    The workload writes a new, uniquely named file every 30 seconds, so a
+    filename appearing that was not there before proves IO is still flowing.
+    This is what distinguishes an arbiter failure, where nothing should pause,
+    from a data zone failure, where the surviving zone keeps writing but the
+    failed one does not.
+
+    A raw file count cannot be used for this: once the workload holds more
+    than 100 files it deletes the oldest one on every new write to stay at the
+    cap, so a successful write can leave the count unchanged and a count-based
+    check would then wait out the full timeout despite IO never having
+    stopped.
 
     Args:
         namespace (str): Namespace of the workload
-        timeout (int): Time in seconds to wait for the file count to go up
+        timeout (int): Time in seconds to wait for a new file to appear
         sleep_time (int): Time in seconds between two checks
 
     Raises:
@@ -385,30 +498,31 @@ def verify_workloads_writing(namespace, timeout=300, sleep_time=30):
         label=constants.FILE_UPLOADER_FUSION_LABEL, namespace=namespace
     )
 
-    def _file_count():
-        return int(
+    def _filenames():
+        return set(
             pod_obj.exec_sh_cmd_on_pod(
-                command="ls -1 /srv/*.dat 2>/dev/null | wc -l", sh="sh"
-            ).strip()
+                command="ls -1 /srv/*.dat 2>/dev/null", sh="sh"
+            ).split()
         )
 
-    count_before = _file_count()
-    log.info(f"The file-uploader has written {count_before} files so far")
+    filenames_before = _filenames()
+    log.info(f"The file-uploader has written {len(filenames_before)} files so far")
 
     try:
-        for count_now in TimeoutSampler(
-            timeout=timeout, sleep=sleep_time, func=_file_count
+        for filenames_now in TimeoutSampler(
+            timeout=timeout, sleep=sleep_time, func=_filenames
         ):
-            if count_now > count_before:
+            new_files = filenames_now - filenames_before
+            if new_files:
                 log.info(
-                    f"The file-uploader is still writing, its file count went "
-                    f"from {count_before} to {count_now}"
+                    f"The file-uploader is still writing, new files: "
+                    f"{sorted(new_files)}"
                 )
                 return
-            log.info(f"The file-uploader is still at {count_now} files, waiting")
+            log.info("The file-uploader has not written a new file yet, waiting")
     except TimeoutExpiredError:
         raise UnexpectedBehaviour(
             f"The file-uploader has not written a new file in {timeout} "
-            f"seconds, it is still at {count_before} files. IO has stalled "
-            f"while the arbiter is down"
+            f"seconds, it is still at {sorted(filenames_before)}. IO has "
+            f"stalled while the arbiter is down"
         )

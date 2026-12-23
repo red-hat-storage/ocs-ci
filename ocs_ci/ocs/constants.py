@@ -4363,6 +4363,12 @@ FUSION_ACCESS_ARBITER_ZONE_LABEL = "arbiter"
 # Overridable through ENV_DATA['fusion_access_storageclass'].
 FUSION_ACCESS_SC = "san-fs1"
 
+# Storage class for CNV VM disks backed by the same filesystem. The Spectrum
+# Scale CSI driver does not support 'volumeMode: Block', which is what the VM
+# disk PVC requests, so this dedicated storage class is needed instead of
+# FUSION_ACCESS_SC. Overridable through ENV_DATA['fusion_access_vm_storageclass'].
+FUSION_ACCESS_SC_VM = "san-fs1-vm"
+
 # Fusion Access workload templates
 FUSION_ACCESS_WORKLOAD_DIR = os.path.join(TEMPLATE_WORKLOAD_DIR, "fusion_access")
 BUSYBOX_FUSION_PATH = os.path.join(FUSION_ACCESS_WORKLOAD_DIR, "busybox.fusion.yaml")
@@ -4387,13 +4393,9 @@ SCALE_CORE_POD_LABEL = "app.kubernetes.io/name=core"
 SCALE_CORE_CONTAINER = "gpfs"
 SCALE_MM_BIN_PATH = "/usr/lpp/mmfs/bin"
 
-# GPFS daemon states reported by 'mmgetstate'. A node that is unreachable shows
-# up as 'unknown', one that is reachable but whose daemon has not joined the
-# cluster yet as 'down', and a recovering node passes through both on its way
-# back to 'active'
+# State 'mmgetstate' reports for a node whose GPFS daemon is up and has
+# rejoined the cluster
 SCALE_NODE_STATE_ACTIVE = "active"
-SCALE_NODE_STATE_DOWN = "down"
-SCALE_NODE_STATE_UNKNOWN = "unknown"
 
 # Daemon CR of the Scale cluster and the annotation its Quorum controller keeps
 # the current set of quorum nodes in. The operator moves the quorum role off a
