@@ -278,7 +278,15 @@ def repair_rbd_image(odf_cli_runner, pool, image):
         odf_cli_runner (ODFCliRunner): The ODF CLI runner
         pool (str): RBD pool name
         image (str): RBD image name
+
+    Raises:
+        UnexpectedBehaviour: If the image has watchers
     """
+    watchers = get_rbd_image_watchers(pool, image)
+    if watchers:
+        raise UnexpectedBehaviour(
+            f"Image {image} has watchers and cannot be repaired offline: {watchers}"
+        )
     odf_cli_runner.run_command(
         f"rbd feature enable {_image_spec(pool, image)} "
         f"{' '.join(constants.REQUIRED_RBD_IMAGE_FEATURES)}"

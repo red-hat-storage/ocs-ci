@@ -58,6 +58,75 @@ log = logging.getLogger(__name__)
 RBD_DIFF_TIME_TOLERANCE_SEC = 2
 
 
+def _extent_exists(extent):
+    """
+    Check the ``exists`` state of an ``rbd diff`` extent. The JSON output of
+    ``rbd diff`` has the strings ``"true"`` and ``"false"``, not booleans.
+
+    Args:
+        extent (dict): An ``rbd diff`` extent
+
+    Returns:
+        bool: True if the extent exists, False otherwise
+    """
+    return str(extent["exists"]).lower() == "true"
+
+
+def get_lost_rbd_diff_extents(extents_before, extents_after):
+    """
+    Get the ``rbd diff`` extents that the other diff does not fully cover with
+    the same existence state.
+
+    Args:
+        extents_before (list): The reference extents, dicts with the keys
+            ``offset``, ``length`` and ``exists``
+        extents_after (list): The extents to compare against the reference
+
+    Returns:
+        list: The reference extents with a byte range that is not covered by
+            the extents of the same existence state, empty if all are covered
+    """
+    exists_ranges = []
+    not_exists_ranges = []
+
+    # Merge the extents after the repair into sorted, non-overlapping byte
+    # ranges, kept separately for the extents that exist and for the extents
+    # that do not exist. A range is a ``[start, end]`` list, where ``end`` is
+    # the first byte after the range.
+    for extent_after in sorted(extents_after, key=lambda e: e["offset"]):
+        if _extent_exists(extent_after):
+            merged_ranges = exists_ranges
+        else:
+            merged_ranges = not_exists_ranges
+        extent_start = extent_after["offset"]
+        extent_end = extent_after["offset"] + extent_after["length"]
+        last_merged_end = merged_ranges[-1][1] if merged_ranges else None
+        if last_merged_end is not None and extent_start <= last_merged_end:
+            # The extent touches or overlaps the last merged range: extend it
+            merged_ranges[-1][1] = max(last_merged_end, extent_end)
+        else:
+            merged_ranges.append([extent_start, extent_end])
+
+    # Collect the extents before the repair whose whole byte range is not
+    # inside a single merged range with the same existence state after the repair
+    lost_extents = []
+    for extent_before in extents_before:
+        if _extent_exists(extent_before):
+            merged_ranges = exists_ranges
+        else:
+            merged_ranges = not_exists_ranges
+        extent_start = extent_before["offset"]
+        extent_end = extent_before["offset"] + extent_before["length"]
+        is_covered = False
+        for range_start, range_end in merged_ranges:
+            if range_start <= extent_start and extent_end <= range_end:
+                is_covered = True
+                break
+        if not is_covered:
+            lost_extents.append(extent_before)
+    return lost_extents
+
+
 @green_squad
 @tier1
 @skipif_ocs_version("<5.1")
@@ -291,9 +360,9 @@ class TestRbdImageFeatureRepair(ManageTest):
         Verify the features, flags, object maps, image IDs, parents and
         ``rbd diff`` of the repaired images.
 
-        The ``rbd diff`` must not lose any extent. New extents are logged as a
-        warning. It may be at most ``RBD_DIFF_TIME_TOLERANCE_SEC`` seconds
-        slower than before the repair.
+        The ``rbd diff`` must keep the range and the existence state of every
+        extent. New extents are logged as a warning. It may be at most
+        ``RBD_DIFF_TIME_TOLERANCE_SEC`` seconds slower than before the repair.
 
         Args:
             images (dict): Workload name to RBD image name
@@ -315,18 +384,18 @@ class TestRbdImageFeatureRepair(ManageTest):
             elapsed_before, extents_before = diff_before[name]
             elapsed_after, extents_after = diff_after[name]
             log.info(f"The {name} rbd diff keeps all the extents after the repair")
-            offsets_before = {extent["offset"] for extent in extents_before}
-            offsets_after = {extent["offset"] for extent in extents_after}
-            assert offsets_before <= offsets_after, (
-                f"The {name} rbd diff lost extents at offsets "
-                f"{sorted(offsets_before - offsets_after)} after the repair"
+            lost_extents = get_lost_rbd_diff_extents(extents_before, extents_after)
+            assert not lost_extents, (
+                f"The {name} rbd diff lost or changed the extents {lost_extents} "
+                f"after the repair"
             )
-            if offsets_after - offsets_before:
+            new_extents = get_lost_rbd_diff_extents(extents_after, extents_before)
+            if new_extents:
                 # Not a failure: the diff without the object map may skip
                 # existing objects that the rebuilt object map lists
                 log.warning(
-                    f"The {name} rbd diff returned new extents after the repair "
-                    f"at offsets {sorted(offsets_after - offsets_before)}"
+                    f"The {name} rbd diff returned new extents after the repair: "
+                    f"{new_extents}"
                 )
             log.info(
                 f"The {name} rbd diff after the repair is at most "
