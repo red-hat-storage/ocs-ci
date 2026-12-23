@@ -4,6 +4,7 @@ import re
 import pytest
 
 from ocs_ci.ocs.resources.pod import get_mon_pods
+from ocs_ci.ocs.resources.storage_cluster import StorageCluster
 from ocs_ci.utility import version
 from ocs_ci.framework.testlib import (
     tier1,
@@ -17,6 +18,87 @@ from ocs_ci.framework.testlib import (
 log = logging.getLogger(__name__)
 
 
+def validate_cr_table(output):
+    """Validate CR table in odf get health output (normal or verbose).
+
+    Validates:
+    - Table presence: Header with COMPONENT, NAME, and OBSERVED columns
+    - Column structure: Columns in correct order
+    - Row validity: Every data row parses correctly with non-empty component,
+      name, and observed status. Message can be empty, "-", or multi-word text.
+
+    Args:
+        output: CompletedProcess object from run_get_health()
+
+    Raises:
+        AssertionError: If validation fails
+    """
+    combined = output.stdout.decode() + output.stderr.decode()
+
+    # Find header line
+    header_line = None
+    for line in combined.split("\n"):
+        if "COMPONENT" in line and "NAME" in line:
+            header_line = line
+            break
+
+    assert header_line, "CR table header not found"
+
+    # Validate all required columns exist
+    assert "COMPONENT" in header_line, "COMPONENT column not found"
+    assert "NAME" in header_line, "NAME column not found"
+    assert "OBSERVED" in header_line, "OBSERVED column not found"
+    assert "STATUS" in header_line, "STATUS column not found"
+    assert "MESSAGE" in header_line, "MESSAGE column not found"
+
+    # Validate columns are in correct order
+    comp_idx = header_line.find("COMPONENT")
+    name_idx = header_line.find("NAME")
+    obs_idx = header_line.find("OBSERVED")
+    status_idx = header_line.find("STATUS")
+
+    assert (
+        comp_idx >= 0 and name_idx >= 0 and obs_idx >= 0
+    ), "Required columns not found at expected positions"
+    assert comp_idx < name_idx < obs_idx < status_idx, (
+        f"Column order incorrect: COMPONENT@{comp_idx}, NAME@{name_idx}, "
+        f"OBSERVED@{obs_idx}, STATUS@{status_idx}"
+    )
+
+    # Extract and validate CR rows
+    cr_parser = re.compile(r"([\w\s]+?)\s{2,}(\S+)\s{2,}(\w+)\s+(.*)")
+    row_count = 0
+    in_table = False
+
+    for line in combined.split("\n"):
+        if line == header_line:
+            in_table = True
+            continue
+
+        if not in_table:
+            continue
+
+        # Stop at blank or separator
+        if not line.strip() or line.startswith("="):
+            break
+
+        # Parse row
+        match = cr_parser.match(line)
+        assert match, f"CR row malformed: {line}"
+
+        component = match.group(1).strip()
+        name = match.group(2)
+        observed = match.group(3)
+
+        assert component, f"Empty component: {line}"
+        assert name, f"Empty name: {line}"
+        assert observed, f"Empty observed: {line}"
+
+        row_count += 1
+
+    assert row_count > 0, "No valid CR rows found in table"
+
+
 @tier1
 @brown_squad
 @skipif_ocs_version("<4.15")
@@ -24,12 +106,19 @@ class TestGetCommands:
     @pytest.fixture(autouse=True)
     def setup(self, odf_cli_setup):
         self.odf_cli_runner = odf_cli_setup
+        self.storage_cluster = StorageCluster()
+        self.sc_namespace = self.storage_cluster.namespace
 
+    @pytest.mark.parametrize(
+        "verbose",
+        [False, True],
+        ids=["normal", "verbose"],
+    )
     @skipif_external_mode
     @runs_on_provider
     @polarion_id("OCS-6237")
-    def test_get_health(self):
-        output = self.odf_cli_runner.run_get_health()
+    def test_get_health(self, verbose):
+        output = self.odf_cli_runner.run_get_health(verbose=verbose)
         if version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23:
             self.validate_mon_pods(output)
             self.validate_mon_quorum_and_health(output)
@@ -40,6 +129,7 @@ class TestGetCommands:
             self.validate_cluster_capacity(output)
             self.validate_node_pressure(output)
             self.validate_noobaa(output)
+            validate_cr_table(output)
         else:
             self.validate_mon_pods_legacy(output)
             self.validate_mon_quorum_and_health_legacy(output)
