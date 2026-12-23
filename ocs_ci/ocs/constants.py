@@ -102,6 +102,8 @@ PROVIDER_CLIENT_DEPLOYMENT_DIR = os.path.join(
     TEMPLATE_DIR, "provider-client-deployment"
 )
 RESILIENCY_DIR = os.path.join(TOP_DIR, "ocs_ci", "resiliency")
+SCRIPTS_DIR = os.path.join(TOP_DIR, "scripts")
+RBD_SCRIPTS_DIR = os.path.join(SCRIPTS_DIR, "python", "rbd")
 
 # OCP Deployment constants
 CHRONY_TEMPLATE = os.path.join(
