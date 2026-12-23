@@ -80,6 +80,14 @@ def create_fusion_access_vm_pvc(source_name, namespace, pvc_size="30Gi"):
     PVC is meant to be passed as 'existing_pvc_obj' to 'cnv_workload', which
     then skips its own PVC creation and uses this one as-is.
 
+    Since 'existing_pvc_obj' is only used to wire the VM to the PVC,
+    'VirtualMachine.delete()' never deletes it or the VolumeImportSource it
+    was created from, so the caller is expected to register both with
+    'teardown_factory'. The PVC is returned as a PVC object rather than the
+    generic OCS object 'create_resource' hands back, since the teardown
+    factory reads 'reclaim_policy' off every PVC it is given and that
+    property only exists on the PVC class.
+
     Args:
         source_name (str): Name of the VolumeImportSource data source for the PVC
         namespace (str): The namespace in which to create the PVC
@@ -97,7 +105,8 @@ def create_fusion_access_vm_pvc(source_name, namespace, pvc_size="30Gi"):
     pvc_data["spec"]["resources"]["requests"]["storage"] = pvc_size
     pvc_data["spec"]["storageClassName"] = get_fusion_access_vm_storageclass()
     pvc_data["spec"]["volumeMode"] = constants.VOLUME_MODE_FILESYSTEM
-    pvc_obj = helpers.create_resource(**pvc_data)
+    helpers.create_resource(**pvc_data)
+    pvc_obj = PVC(**pvc_data)
     logger.info(f"Created PVC {pvc_obj.name} for the Fusion Access VM")
 
     return pvc_obj

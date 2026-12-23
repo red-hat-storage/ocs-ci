@@ -73,6 +73,7 @@ class TestFusionAccessArbiterNodeFailureAndRecovery:
         self,
         nodes,
         node_restart_teardown,
+        fusion_access_node_recovery_teardown,
         setup_fusion_access_workloads,
         setup_stretch_cluster_project,
     ):
@@ -182,6 +183,36 @@ class TestFusionAccessArbiterNodeFailureAndRecovery:
         log.info(
             f"Storage Scale kept its quorum with the arbiter down, {quorum_up} "
             f"of the {quorum_needed} needed quorum nodes are up"
+        )
+
+        # The final check at the end of the test only compares the quorum
+        # designation once the arbiter is back to what it was before, which
+        # would trivially pass if the designation never actually changed. The
+        # operator moves the quorum role off a node whose daemon goes down, so
+        # this waits to see that actually happen here rather than only
+        # inferring it from the round trip
+        quorum_nodes_during = None
+        try:
+            for quorum_nodes_during in TimeoutSampler(
+                timeout=300, sleep=30, func=get_scale_quorum_nodes
+            ):
+                if arbiter_node_name not in quorum_nodes_during:
+                    break
+                log.info(
+                    f"Quorum nodes are still {sorted(quorum_nodes_during)}, "
+                    f"waiting for the arbiter {arbiter_node_name} to be "
+                    f"dropped from the quorum designation"
+                )
+        except TimeoutExpiredError:
+            pass
+        assert arbiter_node_name not in quorum_nodes_during, (
+            f"The arbiter {arbiter_node_name} is still designated a quorum "
+            f"node ({sorted(quorum_nodes_during)}) with it down, the operator "
+            f"should have moved the quorum role off it"
+        )
+        log.info(
+            f"The arbiter {arbiter_node_name} was dropped from the quorum "
+            f"nodes, now {sorted(quorum_nodes_during)}"
         )
 
         # Every node other than the arbiter must still be active, and the
@@ -434,10 +465,12 @@ def verify_no_write_pause(sc_obj, label, start_time, end_time):
 
     Raises:
         AssertionError: If any pod is missing a write for any minute in the
-            window
+            window, or if a pod had no readable log file at all to check,
+            since that is not evidence of an undisturbed writer either
 
     """
     for pod_obj in sc_obj.workload_map[label][0]:
+        checked_any_file = False
         for file_name in sc_obj.logfile_map[label][0]:
             try:
                 file_log = pod_obj.exec_sh_cmd_on_pod(command=f"cat {file_name}")
@@ -450,9 +483,10 @@ def verify_no_write_pause(sc_obj, label, start_time, end_time):
                     continue
                 raise
 
+            checked_any_file = True
             missing_minutes = []
             time_var = start_time
-            while time_var <= end_time + timedelta(minutes=1):
+            while time_var <= end_time:
                 t_time = time_var.strftime("%H:%M")
                 if f"T{t_time}" not in file_log:
                     missing_minutes.append(t_time)
@@ -465,64 +499,80 @@ def verify_no_write_pause(sc_obj, label, start_time, end_time):
                 f"pause writes in either data zone"
             )
 
+        # A pod with none of the workload's known log files readable is not
+        # proof it was undisturbed, it means nothing was actually checked for
+        # it. That is indistinguishable from the pod having silently stopped
+        # writing and its file being dropped, so it must fail rather than
+        # pass by having nothing to assert on
+        assert checked_any_file, (
+            f"None of the expected log files {sc_obj.logfile_map[label][0]} "
+            f"were readable on {pod_obj.name}, so no write pause evidence "
+            f"could be gathered for it"
+        )
+
     log.info(f"No write pause seen for any {label} pod")
+
+
+WORKLOAD_GLOB_PATTERNS = {
+    constants.BUSYBOX_FUSION_LABEL: "/mnt/test/data_*",
+    constants.FILE_UPLOADER_FUSION_LABEL: "/srv/*.dat",
+}
 
 
 def verify_workloads_writing(namespace, timeout=300, sleep_time=30):
     """
-    Verify the file-uploader workload is still writing to its volume.
+    Verify the busybox and file-uploader workloads are still writing to their
+    volumes.
 
-    The workload writes a new, uniquely named file every 30 seconds, so a
+    Both workloads write a new, uniquely named file every few seconds, so a
     filename appearing that was not there before proves IO is still flowing.
     This is what distinguishes an arbiter failure, where nothing should pause,
     from a data zone failure, where the surviving zone keeps writing but the
     failed one does not.
 
-    A raw file count cannot be used for this: once the workload holds more
-    than 100 files it deletes the oldest one on every new write to stay at the
-    cap, so a successful write can leave the count unchanged and a count-based
-    check would then wait out the full timeout despite IO never having
-    stopped.
+    A raw file count cannot be used for this: the file-uploader deletes the
+    oldest file on every new write once it holds more than 100, so a
+    successful write can leave the count unchanged and a count-based check
+    would then wait out the full timeout despite IO never having stopped.
 
     Args:
-        namespace (str): Namespace of the workload
+        namespace (str): Namespace of the workloads
         timeout (int): Time in seconds to wait for a new file to appear
         sleep_time (int): Time in seconds between two checks
 
     Raises:
-        UnexpectedBehaviour: If the workload has not written anything new
+        UnexpectedBehaviour: If either workload has not written anything new
             within the timeout
 
     """
-    pod_obj = get_workload_pod(
-        label=constants.FILE_UPLOADER_FUSION_LABEL, namespace=namespace
-    )
+    for label, glob_pattern in WORKLOAD_GLOB_PATTERNS.items():
+        pod_obj = get_workload_pod(label=label, namespace=namespace)
 
-    def _filenames():
-        return set(
-            pod_obj.exec_sh_cmd_on_pod(
-                command="ls -1 /srv/*.dat 2>/dev/null", sh="sh"
-            ).split()
-        )
+        def _filenames(pod_obj=pod_obj, glob_pattern=glob_pattern):
+            return set(
+                pod_obj.exec_sh_cmd_on_pod(
+                    command=f"ls -1 {glob_pattern} 2>/dev/null", sh="sh"
+                ).split()
+            )
 
-    filenames_before = _filenames()
-    log.info(f"The file-uploader has written {len(filenames_before)} files so far")
+        filenames_before = _filenames()
+        log.info(f"{pod_obj.name} has written {len(filenames_before)} files so far")
 
-    try:
-        for filenames_now in TimeoutSampler(
-            timeout=timeout, sleep=sleep_time, func=_filenames
-        ):
-            new_files = filenames_now - filenames_before
-            if new_files:
-                log.info(
-                    f"The file-uploader is still writing, new files: "
-                    f"{sorted(new_files)}"
-                )
-                return
-            log.info("The file-uploader has not written a new file yet, waiting")
-    except TimeoutExpiredError:
-        raise UnexpectedBehaviour(
-            f"The file-uploader has not written a new file in {timeout} "
-            f"seconds, it is still at {sorted(filenames_before)}. IO has "
-            f"stalled while the arbiter is down"
-        )
+        try:
+            for filenames_now in TimeoutSampler(
+                timeout=timeout, sleep=sleep_time, func=_filenames
+            ):
+                new_files = filenames_now - filenames_before
+                if new_files:
+                    log.info(
+                        f"{pod_obj.name} is still writing, new files: "
+                        f"{sorted(new_files)}"
+                    )
+                    break
+                log.info(f"{pod_obj.name} has not written a new file yet, waiting")
+        except TimeoutExpiredError:
+            raise UnexpectedBehaviour(
+                f"{pod_obj.name} has not written a new file in {timeout} "
+                f"seconds, it is still at {sorted(filenames_before)}. IO has "
+                f"stalled while the arbiter is down"
+            )

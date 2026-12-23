@@ -100,9 +100,14 @@ def setup_fusion_access_workloads(
         volumeimportsource_obj = create_volume_import_source(
             url=constants.CNV_CENTOS_SOURCE
         )
+        teardown_factory(volumeimportsource_obj)
         vm_pvc_obj = create_fusion_access_vm_pvc(
             source_name=volumeimportsource_obj.name, namespace=namespace
         )
+        # 'VirtualMachine.delete()' only cleans up a PVC and VolumeImportSource
+        # it created itself, not ones handed to it through 'existing_pvc_obj',
+        # so both are registered here instead
+        teardown_factory(vm_pvc_obj)
         log.info(f"Waiting for VM PVC {vm_pvc_obj.name} to reach Bound state")
         wait_for_resource_state(vm_pvc_obj, state=constants.STATUS_BOUND, timeout=1200)
         log.info(f"VM PVC {vm_pvc_obj.name} is Bound, waiting for the VM to be running")
