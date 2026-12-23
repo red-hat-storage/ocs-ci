@@ -455,15 +455,13 @@ class TestMCGStrictQuota(MCGTest):
         self, strict_quota_buckets, strict_quota_cli_supported, surface, expected_strict
     ):
         """
-        Enable strict quota through each supported surface and confirm the
-        bucket ends up in the expected enforcement mode and counts correctly.
+        Enable strict quota through each surface and verify the bucket mode and counter.
 
         Steps:
-        1. Create a bucket using the specified surface (obc_cli, bucketclass_cli,
-           obc_yaml, bucketclass_yaml, or variant overrides)
+        1. Create a bucket using the specified surface
         2. Verify the bucket's quota mode matches the expected mode
-        3. Upload a test object and read it back to verify data integrity
-        4. Verify the quota counter is populated only for strict mode buckets
+        3. Upload and read back a test object
+        4. Verify the quota counter is populated only for strict mode
         """
         if surface.endswith("_cli") and not strict_quota_cli_supported:
             pytest.skip(f"The NooBaa CLI on this runner has no {STRICT_QUOTA_FLAG}")
@@ -551,18 +549,13 @@ class TestMCGStrictQuota(MCGTest):
         self, mcg_obj, strict_quota_buckets, strict_quota_cli_supported, surface
     ):
         """
-        Strict mode with nothing to enforce must be refused.
-
-        The CLI validates this itself and says so. The YAML path is refused by
-        the provisioner, which leaves the OBC unbound and reports nothing on it.
+        Strict mode with no limit must be refused (CLI) or stay Pending (YAML).
 
         Steps:
-        1. For CLI surfaces, attempt to create with strict mode and no limit,
-           verify the command fails with the expected error message
+        1. For CLI surfaces, verify creation fails with the expected error
         2. For YAML surface, create an OBC with strict mode and no limit
         3. Verify the OBC does not reach Bound phase
-        4. Create a control OBC with the same spec plus a limit to verify the
-           missing limit is the only blocker
+        4. Create a control OBC with a limit to verify missing limit is the blocker
         """
         if surface.endswith("_cli") and not strict_quota_cli_supported:
             pytest.skip(f"The NooBaa CLI on this runner has no {STRICT_QUOTA_FLAG}")
@@ -631,18 +624,16 @@ class TestMCGStrictQuota(MCGTest):
     @pytest.mark.usefixtures("single_endpoint_only_factory")
     def test_strict_quota_object_limit_enforcement(self, strict_quota_buckets):
         """
-        Fill a strict bucket to its object limit, confirm a further upload is
-        refused even when it adds no bytes, that an overwrite at the limit is
-        still allowed, and that with both limits set the object limit is what
-        stops the upload.
+        Fill a strict bucket to its object limit and verify refusal, overwrites, and
+        interaction with size limits.
 
         Steps:
-        1. Create a strict BucketClass with an object limit of 10 and an OBC on it
-        2. Fill the bucket to the limit with mixed-size objects and verify counter
-        3. Verify a further upload is refused, even if it adds no bytes
-        4. Verify an overwrite at the limit is allowed and moves only byte difference
-        5. Create a bucket with both size and object limits and fill to object limit
-        6. Verify the object limit blocks uploads before the size limit is reached
+        1. Create a strict BucketClass with object limit 10 and an OBC
+        2. Fill the bucket to the limit with mixed-size objects
+        3. Verify further uploads are refused, even with zero bytes
+        4. Verify overwrites at the limit are allowed
+        5. Create a bucket with both size and object limits
+        6. Verify the object limit blocks uploads before size limit
         """
         # 1. Create a strict BucketClass with an object limit of 10 and an OBC on it
         limit = 10
@@ -710,19 +701,16 @@ class TestMCGStrictQuota(MCGTest):
     @pytest.mark.usefixtures("single_endpoint_only_factory")
     def test_strict_quota_delete_frees_space_immediately(self, strict_quota_buckets):
         """
-        Confirm a delete gives capacity back at once: free a slot and reuse it
-        with no wait, five rounds over, then confirm a bulk delete credits only
-        the keys that existed, that repeating it credits nothing twice, and that
-        emptying the bucket brings the counter back to exactly zero.
+        Verify deletes free capacity immediately and counter accuracy on bulk ops.
 
         Steps:
-        1. Create a strict BucketClass with an object limit of 10 and an OBC on it
-        2. Fill the bucket to the limit and verify the counter matches the bucket
-        3. Verify a further upload is refused with 403 QuotaExceeded
-        4. Delete a key and immediately re-upload into the freed slot, 5 rounds
+        1. Create a strict BucketClass with object limit 10 and an OBC
+        2. Fill the bucket to the limit and verify the counter
+        3. Verify further uploads are refused
+        4. Delete and re-upload into freed slot, 5 rounds
         5. Bulk delete existing and non-existing keys, verify only real keys credited
-        6. Repeat the bulk delete and verify nothing is credited twice
-        7. Empty the bucket and verify the counter is exactly 0|0
+        6. Repeat bulk delete and verify nothing credited twice
+        7. Empty the bucket and verify counter is exactly 0|0
         """
         # 1. Create a strict BucketClass with an object limit of 10 and an OBC on it
         limit = 10
@@ -786,15 +774,11 @@ class TestMCGStrictQuota(MCGTest):
     @pytest.mark.usefixtures("single_endpoint_only_factory")
     def test_strict_quota_size_limit_enforcement(self, strict_quota_buckets):
         """
-        Fill a strict bucket to its size limit, confirm writes are refused while
-        reads keep working, and that a delete frees bytes for immediate reuse.
-
-        This case writes a full 1Gi, which is the smallest size quota NooBaa can
-        express.
+        Fill a strict bucket to its 1Gi size limit and verify writes refused, reads work.
 
         Steps:
-        1. Create a strict BucketClass with a 1Gi size limit and an OBC on it
-        2. Fill the bucket to exactly 1Gi with 8 parts of 128 MiB each
+        1. Create a strict BucketClass with 1Gi size limit and an OBC
+        2. Fill the bucket to exactly 1Gi
         3. Verify further writes are refused, even a single byte
         4. Verify reads and listing of full bucket still work
         5. Delete an object and immediately re-upload without waiting
