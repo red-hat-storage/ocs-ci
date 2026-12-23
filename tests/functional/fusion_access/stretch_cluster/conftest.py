@@ -104,12 +104,17 @@ def setup_fusion_access_workloads(
         vm_pvc_obj = create_fusion_access_vm_pvc(
             source_name=volumeimportsource_obj.name, namespace=namespace
         )
-        # 'VirtualMachine.delete()' only cleans up a PVC and VolumeImportSource
-        # it created itself, not ones handed to it through 'existing_pvc_obj',
-        # so both are registered here instead
-        teardown_factory(vm_pvc_obj)
         log.info(f"Waiting for VM PVC {vm_pvc_obj.name} to reach Bound state")
         wait_for_resource_state(vm_pvc_obj, state=constants.STATUS_BOUND, timeout=1200)
+        # 'VirtualMachine.delete()' only cleans up a PVC and VolumeImportSource
+        # it created itself, not ones handed to it through 'existing_pvc_obj',
+        # so it is registered here instead. This is deliberately done only
+        # once Bound: the generic teardown factory reads the PVC's backing PV
+        # reclaim policy before deleting it, which requires 'spec.volumeName'
+        # to be set, and would fail outside its own 'CommandFailed' handling
+        # for a PVC that never bound, aborting cleanup of every resource
+        # registered before it in the same teardown
+        teardown_factory(vm_pvc_obj)
         log.info(f"VM PVC {vm_pvc_obj.name} is Bound, waiting for the VM to be running")
         vm_obj = cnv_workload(
             volume_interface=constants.VM_VOLUME_PVC,
