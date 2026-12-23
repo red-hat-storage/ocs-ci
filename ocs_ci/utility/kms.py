@@ -36,6 +36,26 @@ from ocs_ci.ocs.exceptions import (
     UnexpectedBehaviour,
 )
 from ocs_ci.helpers import helpers
+from ocs_ci.helpers.gklm_helper import (
+    CSI_SECRET_FIELDS,
+    GKLM,
+    OCS_SECRET_FIELDS,
+    build_gklm_connection_name,
+    build_gklm_csi_connection,
+    build_gklm_csi_secret,
+    build_gklm_ocs_connection,
+    build_gklm_ocs_secret,
+    _require_matching_pem_pair,
+    client_name_from_certificate,
+    gklm_configuration_plan,
+    gklm_auth_value,
+    gklm_connection_name_ok,
+    gklm_secret_name,
+    reusable_gklm_secrets,
+    saved_gklm_connection_name,
+    secret_has_fields,
+    write_gklm_text,
+)
 from ocs_ci.ocs.resources import storage_cluster
 from ocs_ci.utility import templating, version
 from ocs_ci.utility.retry import retry
@@ -43,6 +63,7 @@ from ocs_ci.utility.utils import (
     download_file,
     delete_file,
     load_auth_config,
+    exec_cmd,
     run_cmd,
     get_vault_cli,
     get_running_cluster_id,
@@ -60,6 +81,38 @@ from ocs_ci.ocs.resources.pvc import get_deviceset_pvcs
 
 
 logger = logging.getLogger(__name__)
+
+
+def _gklm_secret_name_ok(name, prefix):
+    """
+    Return True when name is ``<prefix><8 alphanumeric characters>``.
+    """
+    if not name or not name.startswith(prefix):
+        return False
+    suffix = name[len(prefix) :]
+    return len(suffix) == 8 and suffix.isalnum()
+
+
+def _decode_secret_value(value):
+    """
+    Decode one secret data value and reject an empty result.
+
+    Args:
+        value (str): base64 secret data
+
+    Returns:
+        str: decoded text
+
+    Raises:
+        KMIPDeploymentError: the value is not usable text
+    """
+    try:
+        decoded = base64.b64decode(value).decode().strip()
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise KMIPDeploymentError("GKLM secret contains an unreadable key id") from exc
+    if not decoded:
+        raise KMIPDeploymentError("GKLM secret contains an empty key id")
+    return decoded
 
 
 class KMS(object):
@@ -95,6 +148,20 @@ class KMS(object):
         )
         templating.dump_data_to_temp_yaml(resource_data, resource_data_yaml.name)
         run_cmd(f"oc create -f {resource_data_yaml.name}", timeout=300)
+
+    def apply_resource(self, resource_data, prefix=None):
+        """
+        Apply a resource so a deployment retry updates it in place.
+
+        Args:
+            resource_data (dict): yaml dictionary for the resource
+            prefix (str): prefix for NamedTemporaryFile
+        """
+        resource_data_yaml = tempfile.NamedTemporaryFile(
+            mode="w+", prefix=prefix, delete=False
+        )
+        templating.dump_data_to_temp_yaml(resource_data, resource_data_yaml.name)
+        exec_cmd(f"oc apply -f {resource_data_yaml.name}", timeout=300)
 
 
 class Vault(KMS):
@@ -1702,7 +1769,7 @@ class HPCS(KMS):
 class KMIP(KMS):
     """
     A class which handles deployment and other
-    configs related to KMIP (Thales CipherTrust Manager)
+    configs related to KMIP (Thales CipherTrust Manager and IBM GKLM)
 
     """
 
@@ -1711,6 +1778,150 @@ class KMIP(KMS):
         self.kmip_secret_name = None
         self.kmip_key_identifier = None
         self.kmsid = None
+        self.gklm = None
+        self.gklm_client_name = None
+        if self.is_gklm():
+            self._load_gklm_conf()
+        else:
+            self._load_ciphertrust_conf()
+
+    @staticmethod
+    def is_gklm():
+        """
+        Return True when this deployment uses IBM GKLM as the KMIP server.
+        """
+        service_name = config.ENV_DATA.get("KMS_SERVICE_NAME") or ""
+        return service_name.lower() == constants.GKLM_KMS_PROFIDER
+
+    def gklm_service_name(self):
+        """
+        Return the KMIP KMS_SERVICE_NAME. For GKLM this is ``gklm``.
+
+        Returns:
+            str: KMS service name
+        """
+        return config.ENV_DATA.get("KMS_SERVICE_NAME") or constants.GKLM_KMS_PROFIDER
+
+    def gklm_connection_name(self):
+        """
+        Return the GKLM connection name, ``gklm-conn-<8>``.
+
+        Deployment config ``KMS_SERVICE_NAME`` stays ``gklm``. This connection
+        name is the csi-kms-connection-details key, the StorageClass
+        encryptionKMSID, and the ``KMS_SERVICE_NAME`` value stored in both
+        KMS ConfigMaps. A retry reuses the name saved under data/gklm or
+        already stored on the cluster.
+
+        Returns:
+            str: connection name
+        """
+        cached = getattr(self, "_gklm_connection_name", None)
+        if cached:
+            self.kmsid = cached
+            return cached
+        saved = saved_gklm_connection_name()
+        if saved:
+            return self._remember_gklm_connection_name(saved)
+        discovered = self._discover_gklm_connection_name()
+        if discovered:
+            write_gklm_text(constants.GKLM_CONNECTION_NAME_FILE, discovered)
+            return self._remember_gklm_connection_name(discovered)
+        name = build_gklm_connection_name()
+        write_gklm_text(constants.GKLM_CONNECTION_NAME_FILE, name)
+        logger.info(f"Using GKLM connection {name}")
+        return self._remember_gklm_connection_name(name)
+
+    def _remember_gklm_connection_name(self, name):
+        """
+        Keep the chosen connection name for this KMIP object.
+
+        Args:
+            name (str): ``gklm-conn-<8>``
+
+        Returns:
+            str: the same connection name
+        """
+        self._gklm_connection_name = name
+        self.kmsid = name
+        return name
+
+    def _discover_gklm_connection_name(self):
+        """
+        Read a ``gklm-conn-<8>`` name that is already on the cluster.
+
+        Returns:
+            str: connection name, or None when the cluster has none yet
+        """
+        ocs_data = self._gklm_configmap_data(
+            constants.VAULT_KMS_CONNECTION_DETAILS_RESOURCE
+        )
+        ocs_name = ocs_data.get("KMS_SERVICE_NAME")
+        if gklm_connection_name_ok(ocs_name):
+            return ocs_name
+        csi_data = self._gklm_configmap_data(constants.VAULT_KMS_CSI_CONNECTION_DETAILS)
+        matches = [key for key in csi_data if gklm_connection_name_ok(key)]
+        if len(matches) > 1:
+            logger.warning(
+                "Found multiple GKLM connections "
+                f"{', '.join(matches)}. Reusing {matches[0]}"
+            )
+        if matches:
+            return matches[0]
+        return None
+
+    def _gklm_configmap_data(self, name):
+        """
+        Read one ConfigMap data map. A missing ConfigMap is an empty map.
+
+        Args:
+            name (str): ConfigMap name
+
+        Returns:
+            dict: ConfigMap data
+
+        Raises:
+            KMIPDeploymentError: the ConfigMap could not be read
+        """
+        namespace = config.ENV_DATA.get("cluster_namespace")
+        if not namespace:
+            return {}
+        try:
+            raw = exec_cmd(
+                f"oc get configmap {name} -n {namespace} -o json",
+                timeout=180,
+            ).stdout.decode()
+        except CommandFailed as exc:
+            message = str(exc).lower()
+            if "notfound" in message or "not found" in message:
+                return {}
+            raise KMIPDeploymentError(
+                f"Failed to read ConfigMap {name} while selecting the GKLM "
+                "connection name"
+            ) from exc
+        return json.loads(raw).get("data") or {}
+
+    def _load_gklm_conf(self):
+        """
+        Load the GKLM KMIP address and CA certificate from config.AUTH['gklm'].
+
+        The client certificate, client key, and unique identifier are generated
+        during deploy. GKLM_USER and GKLM_PASSWORD are read from the same section.
+        """
+        logger.info("Loading GKLM KMIP connection details from config.AUTH")
+        self.kmip_endpoint = gklm_auth_value("GKLM_ENDPOINT")
+        self.kmip_port = gklm_auth_value("GKLM_PORT", default=constants.GKLM_KMIP_PORT)
+        self.kmip_ca_cert_base64 = gklm_auth_value("GKLM_CA_CERT")
+        self.kmip_client_cert_base64 = None
+        self.kmip_client_key_base64 = None
+        self.kmip_tls_server_name = config.ENV_DATA.get("TLS_SERVER_NAME", "")
+        self.kmip_ciphertrust_user = None
+        self.kmip_ciphertrust_pwd = None
+        self._gklm_material_cache = None
+
+    def _load_ciphertrust_conf(self):
+        """
+        Load Thales CipherTrust KMIP certificates and credentials from auth.yaml.
+        """
         logger.info("Loading KMIP details from auth config")
         self.kmip_conf = load_auth_config()["kmip"]
         self.kmip_endpoint = self.kmip_conf["KMIP_ENDPOINT"]
@@ -1725,15 +1936,363 @@ class KMIP(KMS):
     def deploy(self):
         """
         This function delegates the deployment of KMS using KMIP.
-        Thales CipherTrust Manager is the only supported vendor for now.
+        Thales CipherTrust Manager and IBM GKLM are the supported servers.
 
         """
-        if version.get_semantic_ocs_version_from_config() >= version.VERSION_4_12:
-            self.deploy_kmip_ciphertrust()
-        else:
+        if version.get_semantic_ocs_version_from_config() < version.VERSION_4_12:
             raise KMIPDeploymentError(
                 "Use of KMIP is not supported on clusters below ODF 4.12"
             )
+        if self.is_gklm():
+            self.deploy_kmip_gklm()
+        else:
+            self.deploy_kmip_ciphertrust()
+
+    def deploy_kmip_gklm(self):
+        """
+        Register this cluster with GKLM and create the encryption resources.
+
+        Secrets and ConfigMaps are created before the StorageCluster CR.
+        ``storage_cluster_setup`` writes ``clusterWide`` and ``kms.enable``
+        onto that CR. When a StorageCluster already exists, this method
+        patches those fields after the secrets are in place. StorageClass
+        resources are created only when ``sc_encryption`` is set. A retry
+        reuses a valid secret and does not create another GKLM key.
+        """
+        plan = gklm_configuration_plan(
+            config.ENV_DATA.get("encryption_at_rest"),
+            config.ENV_DATA.get("KMS_SERVICE_NAME"),
+            config.DEPLOYMENT.get("sc_encryption"),
+        )
+        if not config.ENV_DATA.get("encryption_at_rest"):
+            logger.info(
+                "Skipping GKLM configuration because encryption_at_rest is disabled"
+            )
+            return
+        if not plan["cluster_wide"]:
+            logger.info(
+                "Skipping GKLM configuration because KMS_SERVICE_NAME is not gklm"
+            )
+            return
+        logger.info("Configuring GKLM cluster-wide encryption")
+        self.kmip_secret_name = self._create_gklm_kmip_secret("ocs")
+        self._create_ocs_kmip_connection_details()
+        if plan["storage_class"]:
+            logger.info("Configuring GKLM StorageClass encryption")
+            self.kmip_csi_secret_name = self._create_gklm_kmip_secret("csi")
+            self.create_kmip_csi_kms_connection_details()
+        else:
+            logger.info(
+                "sc_encryption is disabled; skipping the GKLM CSI secret and "
+                "csi-kms-connection-details ConfigMap"
+            )
+        self._align_gklm_storagecluster(plan["storage_class"])
+
+    def _ensure_gklm(self):
+        if self.gklm is None:
+            self.gklm = GKLM()
+        return self.gklm
+
+    def _apply_gklm_material(self, material):
+        """
+        Store the generated certificate, key, and unique identifier.
+
+        Args:
+            material (GKLMClientMaterial): result of GKLM.onboard_cluster
+        """
+        self.gklm_client_name = material.client_name
+        self.kmip_client_cert_base64 = material.client_cert_base64
+        self.kmip_client_key_base64 = material.client_key_base64
+        self.kmip_key_identifier = material.unique_identifier
+        self.kmip_endpoint = material.kmip_host
+        self.kmip_port = material.kmip_port
+        self.kmip_tls_server_name = ""
+
+    def _create_gklm_kmip_secret(self, secret_type):
+        """
+        Create or reuse one GKLM secret.
+
+        Args:
+            secret_type (str): ``ocs`` for cluster-wide encryption, ``csi`` for
+                StorageClass encryption
+
+        Returns:
+            str: secret name
+
+        Raises:
+            KMIPDeploymentError: the secret could not be applied
+            ValueError: secret_type is neither ``ocs`` nor ``csi``
+        """
+        if secret_type == "ocs":
+            prefix = constants.GKLM_OCS_SECRET_PREFIX
+            fields = OCS_SECRET_FIELDS
+        elif secret_type == "csi":
+            prefix = constants.GKLM_CSI_SECRET_PREFIX
+            fields = CSI_SECRET_FIELDS
+        else:
+            raise ValueError("The value should be either 'ocs' or 'csi'")
+        existing = self._find_gklm_secret(prefix, fields)
+        if existing:
+            name = existing["metadata"]["name"]
+            self._remember_gklm_secret(existing, secret_type)
+            logger.info(f"Reusing GKLM {secret_type} secret {name}")
+            return name
+        material = self._gklm_material()
+        namespace = config.ENV_DATA["cluster_namespace"]
+        gklm = self._ensure_gklm()
+        if secret_type == "ocs":
+            gklm.ensure_cluster_key(material)
+            name = gklm_secret_name(prefix)
+            secret = build_gklm_ocs_secret(
+                name,
+                namespace,
+                self.kmip_ca_cert_base64,
+                material.client_cert_base64,
+                material.client_key_base64,
+                material.new_active_key_id,
+                material.unique_identifier,
+                material.client_name,
+            )
+            self.kmip_key_identifier = material.unique_identifier
+        else:
+            gklm.ensure_csi_key(material)
+            name = gklm_secret_name(prefix)
+            secret = build_gklm_csi_secret(
+                name,
+                namespace,
+                self.kmip_ca_cert_base64,
+                material.client_cert_base64,
+                material.client_key_base64,
+                material.csi_unique_identifier,
+                material.client_name,
+            )
+            self.kmip_csi_secret_name = name
+            self.kmip_key_identifier = material.csi_unique_identifier
+        applied = self._apply_gklm_resource(secret, "secret", name, "gklm-kmip-secret")
+        if not secret_has_fields(applied, fields):
+            raise KMIPDeploymentError(
+                f"GKLM {secret_type} secret {name} is missing required data"
+            )
+        logger.info(f"Created GKLM {secret_type} secret {name}")
+        return name
+
+    def _gklm_material(self):
+        """
+        Return the GKLM client material for this deploy, creating it once.
+        """
+        if self._gklm_material_cache is None:
+            self._gklm_material_cache = self._ensure_gklm().prepare_client()
+            self._apply_gklm_material(self._gklm_material_cache)
+        return self._gklm_material_cache
+
+    def _find_gklm_secret(self, prefix, fields):
+        """
+        Find one reusable GKLM secret. An invalid secret is left in place
+        and is not selected.
+
+        Args:
+            prefix (str): secret name prefix
+            fields (tuple): data keys the secret must contain
+
+        Returns:
+            dict: Secret object, or None
+        """
+        namespace = config.ENV_DATA["cluster_namespace"]
+        try:
+            raw = exec_cmd(
+                f"oc get secrets -n {namespace} -o json", timeout=180
+            ).stdout.decode()
+        except CommandFailed as exc:
+            raise KMIPDeploymentError(
+                f"Failed to list secrets in {namespace} while configuring GKLM"
+            ) from exc
+        found = reusable_gklm_secrets(
+            json.loads(raw).get("items") or [], prefix, fields
+        )
+        if not found:
+            return None
+        if len(found) > 1:
+            names = ", ".join(secret["metadata"]["name"] for secret in found)
+            logger.warning(
+                f"Found multiple GKLM secrets with prefix {prefix}: {names}. "
+                f"Reusing {found[0]['metadata']['name']}"
+            )
+        return found[0]
+
+    def _remember_gklm_secret(self, secret, secret_type):
+        """
+        Keep certificate material from an existing secret for the rest of the deploy.
+
+        Args:
+            secret (dict): Secret object
+            secret_type (str): ``ocs`` or ``csi``
+        """
+        data = secret.get("data") or {}
+        try:
+            cert_pem = base64.b64decode(data["CLIENT_CERT"]).decode()
+            key_pem = base64.b64decode(data["CLIENT_KEY"]).decode()
+            ca_pem = base64.b64decode(data["CA_CERT"]).decode()
+        except (KeyError, ValueError, UnicodeDecodeError) as exc:
+            raise KMIPDeploymentError(
+                f"Existing GKLM secret {secret['metadata']['name']} has "
+                "unreadable certificate data"
+            ) from exc
+        annotations = (secret.get("metadata") or {}).get("annotations") or {}
+        client_name = annotations.get(constants.GKLM_CLIENT_ANNOTATION)
+        if not client_name:
+            client_name = client_name_from_certificate(cert_pem)
+        self.kmip_ca_cert_base64 = data["CA_CERT"]
+        self.kmip_client_cert_base64 = data["CLIENT_CERT"]
+        self.kmip_client_key_base64 = data["CLIENT_KEY"]
+        self.gklm_client_name = client_name
+        self.kmip_tls_server_name = ""
+        write_gklm_text(constants.GKLM_CA_CERT_PEM, ca_pem)
+        write_gklm_text(constants.GKLM_CLIENT_CERT_PEM, cert_pem)
+        write_gklm_text(constants.GKLM_CLIENT_KEY_PEM, key_pem, mode=0o600)
+        write_gklm_text(constants.GKLM_CLIENT_NAME_FILE, client_name)
+        try:
+            _require_matching_pem_pair(
+                constants.GKLM_CLIENT_CERT_PEM, constants.GKLM_CLIENT_KEY_PEM
+            )
+        except KMIPOperationError as exc:
+            raise KMIPDeploymentError(
+                f"Existing GKLM secret {secret['metadata']['name']} "
+                "certificate does not match its private key"
+            ) from exc
+        if secret_type == "ocs":
+            self.kmip_secret_name = secret["metadata"]["name"]
+            self.kmip_key_identifier = _decode_secret_value(data["UniqueIdentifierNew"])
+            write_gklm_text(
+                constants.GKLM_UNIQUE_IDENTIFIER_FILE, self.kmip_key_identifier
+            )
+            write_gklm_text(
+                constants.GKLM_ACTIVE_KEY_FILE,
+                _decode_secret_value(data["NewActiveKeyID"]),
+            )
+        else:
+            self.kmip_csi_secret_name = secret["metadata"]["name"]
+            self.kmip_key_identifier = _decode_secret_value(data["UNIQUE_IDENTIFIER"])
+            write_gklm_text(
+                constants.GKLM_CSI_UNIQUE_IDENTIFIER_FILE, self.kmip_key_identifier
+            )
+
+    def _apply_gklm_resource(self, resource, kind, name, prefix):
+        """
+        Apply a GKLM resource and read it back.
+
+        Args:
+            resource (dict): manifest
+            kind (str): oc resource kind
+            name (str): resource name
+            prefix (str): temporary file prefix
+
+        Returns:
+            dict: object read back from the cluster
+
+        Raises:
+            KMIPDeploymentError: apply or the follow-up read failed
+        """
+        namespace = resource["metadata"]["namespace"]
+        try:
+            self.apply_resource(resource, prefix=prefix)
+            raw = exec_cmd(
+                f"oc get {kind} {name} -n {namespace} -o json",
+                timeout=180,
+            ).stdout.decode()
+        except CommandFailed as exc:
+            raise KMIPDeploymentError(
+                f"Failed to apply GKLM {kind} {name} in {namespace}"
+            ) from exc
+        return json.loads(raw)
+
+    def _align_gklm_storagecluster(self, sc_encryption):
+        """
+        Patch an existing StorageCluster so GKLM encryption is enabled.
+
+        On a fresh deployment the CR does not exist yet. ``storage_cluster_setup``
+        creates it with these settings after this method returns.
+
+        Args:
+            sc_encryption (bool): also set ``storageClass: true``
+        """
+        namespace = config.ENV_DATA["cluster_namespace"]
+        try:
+            raw = exec_cmd(
+                f"oc get storagecluster -n {namespace} -o json",
+                timeout=180,
+            ).stdout.decode()
+        except CommandFailed as exc:
+            message = str(exc).lower()
+            if "notfound" in message or "not found" in message:
+                logger.info(
+                    "StorageCluster is not present yet; the deployment sets "
+                    "GKLM encryption when the CR is created"
+                )
+                return
+            raise KMIPDeploymentError(
+                "Failed to read StorageCluster while configuring GKLM encryption"
+            ) from exc
+        items = json.loads(raw).get("items") or []
+        if not items:
+            logger.info(
+                "StorageCluster is not present yet; the deployment sets "
+                "GKLM encryption when the CR is created"
+            )
+            return
+        cluster = items[0]
+        name = cluster["metadata"]["name"]
+        encryption = (cluster.get("spec") or {}).get("encryption") or {}
+        kms_settings = encryption.get("kms") or {}
+        storage_class_ready = (
+            encryption.get("storageClass") is True if sc_encryption else True
+        )
+        if (
+            encryption.get("clusterWide") is True
+            and kms_settings.get("enable") is True
+            and storage_class_ready
+        ):
+            logger.info(f"StorageCluster {name} already has GKLM encryption settings")
+            return
+        patch = {
+            "spec": {
+                "encryption": {
+                    "clusterWide": True,
+                    "kms": {"enable": True},
+                }
+            }
+        }
+        if sc_encryption:
+            patch["spec"]["encryption"]["storageClass"] = True
+        try:
+            exec_cmd(
+                f"oc patch storagecluster {name} -n {namespace} --type merge "
+                f"-p {shlex.quote(json.dumps(patch))}",
+                timeout=180,
+            )
+            refreshed = json.loads(
+                exec_cmd(
+                    f"oc get storagecluster {name} -n {namespace} -o json",
+                    timeout=180,
+                ).stdout.decode()
+            )
+        except CommandFailed as exc:
+            raise KMIPDeploymentError(
+                f"Failed to patch StorageCluster {name} for GKLM encryption"
+            ) from exc
+        applied = (refreshed.get("spec") or {}).get("encryption") or {}
+        applied_kms = applied.get("kms") or {}
+        if (
+            applied.get("clusterWide") is not True
+            or applied_kms.get("enable") is not True
+        ):
+            raise KMIPDeploymentError(
+                f"StorageCluster {name} did not accept the GKLM encryption settings"
+            )
+        if sc_encryption and applied.get("storageClass") is not True:
+            raise KMIPDeploymentError(
+                f"StorageCluster {name} did not enable StorageClass encryption"
+            )
+        logger.info(f"Patched StorageCluster {name} with GKLM encryption settings")
 
     def deploy_kmip_ciphertrust(self):
         """
@@ -1761,6 +2320,44 @@ class KMIP(KMS):
 
         """
         self.kmip_secret_name = self.create_kmip_secret()
+        self._create_ocs_kmip_connection_details()
+
+    def _create_ocs_kmip_connection_details(self):
+        """
+        Create the flat ocs-kms-connection-details ConfigMap for cluster-wide
+        encryption.
+        """
+        if self.is_gklm():
+            namespace = config.ENV_DATA["cluster_namespace"]
+            connection_name = self.gklm_connection_name()
+            connection_data = build_gklm_ocs_connection(
+                namespace,
+                f"{self.kmip_endpoint}:{self.kmip_port}",
+                self.kmip_secret_name,
+                connection_name,
+            )
+            applied = self._apply_gklm_resource(
+                connection_data,
+                "configmap",
+                constants.VAULT_KMS_CONNECTION_DETAILS_RESOURCE,
+                "kms-connection",
+            )
+            data = applied.get("data") or {}
+            if data.get("KMIP_SECRET_NAME") != self.kmip_secret_name:
+                raise KMIPDeploymentError(
+                    "ocs-kms-connection-details does not reference "
+                    f"{self.kmip_secret_name}"
+                )
+            if data.get("KMS_SERVICE_NAME") != connection_name:
+                raise KMIPDeploymentError(
+                    "ocs-kms-connection-details has KMS_SERVICE_NAME "
+                    f"{data.get('KMS_SERVICE_NAME')}, expected {connection_name}"
+                )
+            logger.info(
+                "Created ocs-kms-connection-details for GKLM connection "
+                f"{connection_name} and secret {self.kmip_secret_name}"
+            )
+            return
         connection_data = templating.load_yaml(
             constants.KMIP_OCS_KMS_CONNECTION_DETAILS
         )
@@ -1786,6 +2383,9 @@ class KMIP(KMS):
         """
 
         logger.info(f"Creating {type} KMIP secret ")
+        if self.is_gklm():
+            return self._create_gklm_kmip_secret(type)
+
         if type == "csi":
             kmip_kms_secret = templating.load_yaml(constants.KMIP_CSI_KMS_SECRET)
             self.kmip_key_identifier = self.create_ciphertrust_key(key_name=self.kmsid)
@@ -1802,9 +2402,8 @@ class KMIP(KMS):
         kmip_kms_secret["data"]["CA_CERT"] = self.kmip_ca_cert_base64
         kmip_kms_secret["data"]["CLIENT_CERT"] = self.kmip_client_cert_base64
         kmip_kms_secret["data"]["CLIENT_KEY"] = self.kmip_client_key_base64
-        kmip_kms_secret["metadata"]["name"] = helpers.create_unique_resource_name(
-            "thales-kmip", type
-        )
+        secret_name = helpers.create_unique_resource_name("thales-kmip", type)
+        kmip_kms_secret["metadata"]["name"] = secret_name
         kmip_kms_secret["metadata"]["namespace"] = config.ENV_DATA["cluster_namespace"]
         self.create_resource(kmip_kms_secret, prefix="thales-kmip-secret")
         logger.info(f"KMIP secret {kmip_kms_secret['metadata']['name']} created")
@@ -1976,7 +2575,144 @@ class KMIP(KMS):
         Verify ODF deployment using KMIP
 
         """
-        self.validate_ciphertrust_deployment()
+        if self.is_gklm():
+            self.validate_gklm_deployment()
+        else:
+            self.validate_ciphertrust_deployment()
+
+    @retry(NotFoundError, tries=10, delay=30)
+    def validate_gklm_deployment(self):
+        """
+        Verify the GKLM KMIP secret and that the registered client owns its key.
+
+        Raises:
+            NotFoundError: KMS is not enabled, or the secret is missing a field
+                the cluster needs
+        """
+        if not is_kms_enabled():
+            logger.error("KMS not enabled on storage cluster")
+            raise NotFoundError("KMS flag not found")
+
+        connection = ocp.OCP(
+            kind="configmap",
+            namespace=config.ENV_DATA["cluster_namespace"],
+            resource_name=constants.VAULT_KMS_CONNECTION_DETAILS_RESOURCE,
+        )
+        connection_data = connection.get().get("data") or {}
+        secret_name = connection_data.get("KMIP_SECRET_NAME")
+        if not _gklm_secret_name_ok(secret_name, constants.GKLM_OCS_SECRET_PREFIX):
+            raise NotFoundError(
+                "ocs-kms-connection-details does not reference a "
+                f"{constants.GKLM_OCS_SECRET_PREFIX}<8> secret"
+            )
+        connection_name = self.gklm_connection_name()
+        if connection_data.get("KMS_SERVICE_NAME") != connection_name:
+            raise NotFoundError(
+                "ocs-kms-connection-details has KMS_SERVICE_NAME "
+                f"{connection_data.get('KMS_SERVICE_NAME')}, expected {connection_name}"
+            )
+        expected_endpoint = f"{self.kmip_endpoint}:{self.kmip_port}"
+        if connection_data.get("KMIP_ENDPOINT") != expected_endpoint:
+            raise NotFoundError(
+                "ocs-kms-connection-details has KMIP_ENDPOINT "
+                f"{connection_data.get('KMIP_ENDPOINT')}, expected {expected_endpoint}"
+            )
+        secret = ocp.OCP(
+            kind="secret",
+            namespace=config.ENV_DATA["cluster_namespace"],
+            resource_name=secret_name,
+        ).get()
+        secret_data = secret.get("data") or {}
+        for field in OCS_SECRET_FIELDS:
+            if not secret_data.get(field):
+                raise NotFoundError(f"GKLM secret {secret_name} is missing {field}")
+        _decode_secret_value(secret_data["NewActiveKeyID"])
+        _decode_secret_value(secret_data["UniqueIdentifierNew"])
+        if config.DEPLOYMENT.get("sc_encryption"):
+            self._validate_gklm_storageclass_encryption()
+        else:
+            logger.info(
+                "sc_encryption is disabled; validated GKLM cluster-wide encryption only"
+            )
+        client_name = (
+            secret.get("metadata", {})
+            .get("annotations", {})
+            .get(constants.GKLM_CLIENT_ANNOTATION)
+        )
+        if client_name:
+            self._ensure_gklm().assert_client_owns_objects(client_name)
+        logger.info(
+            f"GKLM cluster-wide encryption uses secret {secret_name} "
+            f"and connection {connection_name}"
+        )
+
+    def _validate_gklm_storageclass_encryption(self):
+        """
+        Verify the CSI KMIP connection and that an encrypted StorageClass
+        points at the GKLM connection name.
+
+        Raises:
+            NotFoundError: the CSI connection or encrypted StorageClass is absent
+        """
+        connection_name = self.gklm_connection_name()
+        csi_connection = ocp.OCP(
+            kind="configmap",
+            namespace=config.ENV_DATA["cluster_namespace"],
+            resource_name=constants.VAULT_KMS_CSI_CONNECTION_DETAILS,
+        )
+        raw_connection = (csi_connection.get().get("data") or {}).get(connection_name)
+        if not raw_connection:
+            raise NotFoundError(
+                f"csi-kms-connection-details has no '{connection_name}' entry"
+            )
+        try:
+            connection = json.loads(raw_connection)
+        except ValueError as exc:
+            raise NotFoundError(
+                f"csi-kms-connection-details entry {connection_name} is not valid JSON"
+            ) from exc
+        if connection.get("KMS_SERVICE_NAME") != connection_name:
+            raise NotFoundError(
+                f"GKLM connection {connection_name} has KMS_SERVICE_NAME "
+                f"{connection.get('KMS_SERVICE_NAME')}, expected {connection_name}"
+            )
+        if connection.get("USE_CRYPTO_RPC") != "false":
+            raise NotFoundError(
+                f"GKLM StorageClass connection {connection_name} must set "
+                "USE_CRYPTO_RPC=false"
+            )
+        csi_secret_name = connection.get("KMIP_SECRET_NAME")
+        if not _gklm_secret_name_ok(csi_secret_name, constants.GKLM_CSI_SECRET_PREFIX):
+            raise NotFoundError(
+                "csi-kms-connection-details does not reference a "
+                f"{constants.GKLM_CSI_SECRET_PREFIX}<8> secret"
+            )
+        csi_secret = ocp.OCP(
+            kind="secret",
+            namespace=config.ENV_DATA["cluster_namespace"],
+            resource_name=csi_secret_name,
+        ).get()
+        csi_data = csi_secret.get("data") or {}
+        for field in CSI_SECRET_FIELDS:
+            if not csi_data.get(field):
+                raise NotFoundError(
+                    f"GKLM CSI secret {csi_secret_name} is missing {field}"
+                )
+        _decode_secret_value(csi_data["UNIQUE_IDENTIFIER"])
+        encrypted_classes = exec_cmd(
+            "oc get storageclass -o jsonpath="
+            '\'{range .items[*]}{.metadata.name}{" "}'
+            '{.parameters.encryptionKMSID}{"\\n"}{end}\''
+        ).stdout.decode()
+        if connection_name not in encrypted_classes.split():
+            raise NotFoundError(
+                f"No StorageClass uses encryptionKMSID {connection_name}. "
+                f"Found: {encrypted_classes.strip() or 'none'}"
+            )
+        logger.info(
+            f"GKLM StorageClass encryption uses connection {connection_name} "
+            f"and secret {csi_secret_name}"
+        )
 
     @retry(NotFoundError, tries=10, delay=30)
     def validate_ciphertrust_deployment(self):
@@ -2027,15 +2763,49 @@ class KMIP(KMS):
 
         """
 
+        secret_name = (
+            getattr(self, "kmip_csi_secret_name", None) or self.kmip_secret_name
+        )
+        if self.is_gklm():
+            connection_name = self.gklm_connection_name()
+            connection_data = build_gklm_csi_connection(
+                namespace,
+                f"{self.kmip_endpoint}:{self.kmip_port}",
+                secret_name,
+                connection_name,
+            )
+            applied = self._apply_gklm_resource(
+                connection_data,
+                "configmap",
+                constants.VAULT_KMS_CSI_CONNECTION_DETAILS,
+                "csikmsconn",
+            )
+            raw_connection = (applied.get("data") or {}).get(connection_name)
+            try:
+                parsed = json.loads(raw_connection or "")
+            except ValueError as exc:
+                raise KMIPDeploymentError(
+                    f"csi-kms-connection-details entry {connection_name} "
+                    "is not valid JSON"
+                ) from exc
+            if parsed.get("KMIP_SECRET_NAME") != secret_name:
+                raise KMIPDeploymentError(
+                    "csi-kms-connection-details does not reference " f"{secret_name}"
+                )
+            logger.info(
+                "Created csi-kms-connection-details for GKLM connection "
+                f"{connection_name} and secret {secret_name}"
+            )
+            return
+
         csi_kms_conn_details = templating.load_yaml(
             constants.KMIP_CSI_KMS_CONNECTION_DETAILS
         )
         conn_str = csi_kms_conn_details["data"]["1-kmip"]
         buf = json.loads(conn_str)
         buf["KMIP_ENDPOINT"] = f"{self.kmip_endpoint}:{self.kmip_port}"
-        buf["KMIP_SECRET_NAME"] = self.kmip_secret_name
+        buf["KMIP_SECRET_NAME"] = secret_name
         buf["TLS_SERVER_NAME"] = self.kmip_tls_server_name
-
         csi_kms_conn_details["data"]["1-kmip"] = json.dumps(buf)
         csi_kms_conn_details["metadata"]["namespace"] = namespace
         self.create_resource(csi_kms_conn_details, prefix="csikmsconn")
@@ -2045,6 +2815,12 @@ class KMIP(KMS):
         Cleanup for KMIP
 
         """
+        if self.is_gklm():
+            logger.warning(
+                "Leaving the GKLM client and its symmetric key in place. "
+                "Delete that client in GKLM when the cluster is decommissioned."
+            )
+            return
         self.update_kmip_env_vars()
 
         # Retrieve OSD and NooBaa keys for deletion and delete
