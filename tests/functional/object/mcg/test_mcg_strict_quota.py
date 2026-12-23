@@ -81,14 +81,8 @@ class StrictQuotaBuckets:
     """
     Factory for strict quota buckets and bucket classes.
 
-    Strict mode can only be enabled on an empty bucket, so every case needs its
-    own bucket and everything is removed again on teardown.
-
-    This custom factory is necessary because:
-    - Strict quota mode requires per-test bucket creation and destruction
-    - The standard bucket_factory expects buckets to persist and be reused
-    - We need fine-grained control over CLI vs YAML creation with quota parameters
-    - Full cleanup between tests is critical for quota accounting validation
+    Strict mode requires per-test bucket creation and destruction; every case
+    needs its own bucket with full cleanup for quota accounting validation.
     """
 
     def __init__(self, mcg_obj):
