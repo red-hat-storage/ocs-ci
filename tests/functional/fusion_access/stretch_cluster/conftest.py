@@ -2,15 +2,20 @@ import logging
 
 import pytest
 
-from ocs_ci.helpers.cnv_helpers import cal_md5sum_vm, run_fio
+from ocs_ci.helpers.cnv_helpers import (
+    cal_md5sum_vm,
+    create_volume_import_source,
+    run_fio,
+)
 from ocs_ci.helpers.fusion_access_helper import (
     create_baseline_file,
-    create_workload_from_template,
+    create_fusion_access_vm_pvc,
+    deploy_workload_and_wait,
     get_fusion_access_storageclass,
     get_workload_pod,
     verify_vm_fio_running,
-    wait_for_workload_pods,
 )
+from ocs_ci.helpers.helpers import wait_for_resource_state
 from ocs_ci.ocs import constants
 from ocs_ci.helpers.fusion_access_helper import discover_iscsi_luns
 from ocs_ci.ocs.node import wait_for_nodes_status
@@ -66,34 +71,55 @@ def setup_fusion_access_workloads(
         )
         log.info("Logwriter workload is running")
 
-        # busybox and file-uploader Deployments
-        create_workload_from_template(
+        # busybox and file-uploader Deployments, each one's PVC and pod are
+        # waited on before the next workload is created
+        deploy_workload_and_wait(
             template_path=constants.BUSYBOX_FUSION_PATH,
             namespace=namespace,
+            label=constants.BUSYBOX_FUSION_LABEL,
             sc_name=sc_name,
             teardown_factory=teardown_factory,
         )
-        create_workload_from_template(
+        log.info("Busybox workload is running")
+
+        deploy_workload_and_wait(
             template_path=constants.FILE_UPLOADER_FUSION_PATH,
             namespace=namespace,
+            label=constants.FILE_UPLOADER_FUSION_LABEL,
             sc_name=sc_name,
             teardown_factory=teardown_factory,
         )
-        wait_for_workload_pods(
-            labels=[
-                constants.BUSYBOX_FUSION_LABEL,
-                constants.FILE_UPLOADER_FUSION_LABEL,
-            ],
-            namespace=namespace,
-        )
-        log.info("Busybox and file-uploader workloads are running")
+        log.info("File-uploader workload is running")
 
         # VM on a standalone PVC backed by the Scale storage class, with a test
-        # file written into it and continuous fio I/O running
+        # file written into it and continuous fio I/O running.
+        # The PVC is created upfront on the Fusion Access VM storage class
+        # and passed in as 'existing_pvc_obj', since the Spectrum Scale CSI
+        # driver doesn't support the 'volumeMode: Block' PVC that
+        # 'cnv_workload' would otherwise create on its own.
+        volumeimportsource_obj = create_volume_import_source(
+            url=constants.CNV_CENTOS_SOURCE
+        )
+        teardown_factory(volumeimportsource_obj)
+        vm_pvc_obj = create_fusion_access_vm_pvc(
+            source_name=volumeimportsource_obj.name, namespace=namespace
+        )
+        log.info(f"Waiting for VM PVC {vm_pvc_obj.name} to reach Bound state")
+        wait_for_resource_state(vm_pvc_obj, state=constants.STATUS_BOUND, timeout=1200)
+        # 'VirtualMachine.delete()' only cleans up a PVC and VolumeImportSource
+        # it created itself, not ones handed to it through 'existing_pvc_obj',
+        # so it is registered here instead. This is deliberately done only
+        # once Bound: the generic teardown factory reads the PVC's backing PV
+        # reclaim policy before deleting it, which requires 'spec.volumeName'
+        # to be set, and would fail outside its own 'CommandFailed' handling
+        # for a PVC that never bound, aborting cleanup of every resource
+        # registered before it in the same teardown
+        teardown_factory(vm_pvc_obj)
+        log.info(f"VM PVC {vm_pvc_obj.name} is Bound, waiting for the VM to be running")
         vm_obj = cnv_workload(
             volume_interface=constants.VM_VOLUME_PVC,
             access_mode=constants.ACCESS_MODE_RWX,
-            storageclass=sc_name,
+            existing_pvc_obj=vm_pvc_obj,
             namespace=namespace,
         )
         vm_obj.run_ssh_cmd(command="mkdir /test && sudo chmod -R 777 /test")
