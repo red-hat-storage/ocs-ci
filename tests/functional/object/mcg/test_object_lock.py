@@ -17,6 +17,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     red_squad,
     runs_on_provider,
     mcg,
+    jira,
     polarion_id,
     skipif_external_mode,
     skipif_ibm_cloud_managed,
@@ -931,6 +932,7 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
     @tier2
     @skipif_external_mode
     @skipif_ibm_cloud_managed
+    @jira("DFBUGS-13728")
     @polarion_id("OCS-8511")
     def test_object_lock_multiuser_concurrency(self, principals, object_lock_bucket):
         """
