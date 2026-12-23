@@ -74,6 +74,7 @@ MMEXPORTFS_DISK_NAME_FIELD = 4
 # the reason, not the type, so both values have to be matched on the reason.
 LOCALDISK_IO_CONDITION = "LocalDiskIO"
 LOCALDISK_IO_WORKS = "LocalDiskIOWorks"
+LOCALDISK_IO_FAIL = "LocalDiskIOFail"
 
 # The values of the scale.spectrum.ibm.com/dr-state label are
 # constants.VGR_VALID_DR_STATES. Demotion of the old primary walks Unmounting ->
