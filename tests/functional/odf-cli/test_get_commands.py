@@ -4,7 +4,6 @@ import re
 import pytest
 
 from ocs_ci.ocs.resources.pod import get_mon_pods
-from ocs_ci.ocs.resources.storage_cluster import StorageCluster
 from ocs_ci.utility import version
 from ocs_ci.framework.testlib import (
     tier1,
@@ -106,8 +105,6 @@ class TestGetCommands:
     @pytest.fixture(autouse=True)
     def setup(self, odf_cli_setup):
         self.odf_cli_runner = odf_cli_setup
-        self.storage_cluster = StorageCluster()
-        self.sc_namespace = self.storage_cluster.namespace
 
     @pytest.mark.parametrize(
         "verbose",
