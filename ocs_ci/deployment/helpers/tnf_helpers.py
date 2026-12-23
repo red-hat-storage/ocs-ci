@@ -260,6 +260,7 @@ def configure_drbd(node_0_info, node_1_info, monitor_disk_node_0, monitor_disk_n
             logger.info(f"DRBD setup stderr:\n{stderr}")
         if result.returncode == 0:
             break
+        _log_kmm_build_failure()
         if attempt == 1:
             logger.warning(
                 f"DRBD setup script failed (exit code {result.returncode}), "
@@ -280,6 +281,50 @@ def configure_drbd(node_0_info, node_1_info, monitor_disk_node_0, monitor_disk_n
 
     logger.info("DRBD configuration completed successfully")
     return True
+
+
+def _log_kmm_build_failure():
+    """
+    Log KMM module state and the kmod build pod log.
+
+    The drbd-setup script only reports "DRBD modules failed to load", which
+    does not say why the build failed. Capture it into the run log while the
+    cluster is still reachable, since the hypervisor is often gone by the
+    time anyone investigates.
+    """
+    try:
+        result = exec_cmd(
+            f"oc get module,pods -n {constants.TNF_KMM_NAMESPACE}",
+            shell=True,
+            timeout=120,
+            ignore_error=True,
+        )
+        logger.info(f"KMM state:\n{result.stdout.decode().strip()}")
+
+        result = exec_cmd(
+            f"oc get pods -n {constants.TNF_KMM_NAMESPACE} "
+            "--no-headers -o custom-columns=:metadata.name",
+            shell=True,
+            timeout=120,
+            ignore_error=True,
+        )
+        build_pods = [
+            line.strip()
+            for line in result.stdout.decode().split("\n")
+            if "drbd-kmod-build" in line
+        ]
+        for pod in build_pods:
+            result = exec_cmd(
+                f"oc logs -n {constants.TNF_KMM_NAMESPACE} {pod} --tail=40",
+                shell=True,
+                timeout=120,
+                ignore_error=True,
+            )
+            logger.info(f"KMM build log ({pod}):\n{result.stdout.decode().strip()}")
+        if not build_pods:
+            logger.info("No drbd-kmod build pod found to collect logs from")
+    except Exception as e:
+        logger.warning(f"Could not collect KMM build diagnostics: {e}")
 
 
 def _validate_device_on_node(node_name, device_path):

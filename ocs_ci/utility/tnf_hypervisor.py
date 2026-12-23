@@ -534,6 +534,16 @@ class TNFHypervisor:
         )
         sg_id = response["GroupId"]
 
+        allowed_cidrs = config.DEPLOYMENT.get("allowed_source_cidrs")
+        if not allowed_cidrs:
+            allowed_cidrs = ["0.0.0.0/0"]
+            logger.warning(
+                "DEPLOYMENT['allowed_source_cidrs'] is not set, opening the "
+                "hypervisor security group to 0.0.0.0/0"
+            )
+        else:
+            logger.info(f"Restricting hypervisor access to: {allowed_cidrs}")
+
         ip_permissions = []
         for port_spec in constants.TNF_HYPERVISOR_SG_PORTS:
             rule = {
@@ -541,10 +551,8 @@ class TNFHypervisor:
                 "FromPort": port_spec["port"],
                 "ToPort": port_spec.get("to_port", port_spec["port"]),
                 "IpRanges": [
-                    {
-                        "CidrIp": "0.0.0.0/0",
-                        "Description": port_spec["description"],
-                    }
+                    {"CidrIp": cidr, "Description": port_spec["description"]}
+                    for cidr in allowed_cidrs
                 ],
             }
             ip_permissions.append(rule)
@@ -555,7 +563,9 @@ class TNFHypervisor:
                 "IpProtocol": "icmp",
                 "FromPort": -1,
                 "ToPort": -1,
-                "IpRanges": [{"CidrIp": "0.0.0.0/0", "Description": "ICMP"}],
+                "IpRanges": [
+                    {"CidrIp": cidr, "Description": "ICMP"} for cidr in allowed_cidrs
+                ],
             }
         )
 

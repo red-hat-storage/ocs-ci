@@ -806,6 +806,7 @@ TNF_DRBD_CONF_PATH = "/etc/drbd.conf"
 TNF_DRBD_DIR_PATH = "/etc/drbd.d"
 TNF_DRBD_CONFIGURE_CM = "drbd-configure"
 TNF_DRBD_SETUP_SCRIPT_CM = "rook-ceph-drbd-setup-script"
+TNF_KMM_NAMESPACE = "openshift-kmm"
 TNF_LOCALBLOCK_SC = "localblock"
 
 # TNF Hypervisor (AWS EC2 bare-metal for dev-scripts)
