@@ -81,7 +81,9 @@ class TestCephXKeyRotationNegative:
         )
 
         target_generation = rotator.kill_operator_during_mon_rotation(timeout=900)
-        rotator.recover_after_operator_crash_during_mon_rotation(timeout=1500)
+        # No explicit timeout: the helper derives one from Rook's ok-to-stop
+        # and mon failover timers, which a flat 1500s underran.
+        rotator.recover_after_operator_crash_during_mon_rotation()
         rotator.wait_for_rook_daemon_rotation(target_generation, timeout=1500)
         rotator.verify_auth_keys_changed(pre_auth_keys, entities=daemon_entities)
 
