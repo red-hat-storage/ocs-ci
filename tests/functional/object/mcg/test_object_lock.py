@@ -1021,7 +1021,7 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
                 bucket,
                 key,
                 versionid=version_id,
-                bypass_governance_retention=True,
+                BypassGovernanceRetention=True,
             )
         assert_s3_error(exc_info, ("AccessDenied",), "bypass delete of a held object")
         logger.info("admin-user removes the legal hold, user-a deletes the object")
@@ -1078,13 +1078,23 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
         with_bypass = [i % 2 == 0 for i in range(CONCURRENCY)]
         outcomes = run_s3_ops_in_parallel(
             [
-                partial(
-                    s3_delete_object,
-                    admin,
-                    bucket,
-                    key,
-                    versionid=version_id,
-                    bypass_governance_retention=bypass,
+                (
+                    partial(
+                        s3_delete_object,
+                        admin,
+                        bucket,
+                        key,
+                        versionid=version_id,
+                        BypassGovernanceRetention=True,
+                    )
+                    if bypass
+                    else partial(
+                        s3_delete_object,
+                        admin,
+                        bucket,
+                        key,
+                        versionid=version_id,
+                    )
                 )
                 for bypass in with_bypass
             ]

@@ -1756,9 +1756,7 @@ def s3_get_object(s3_obj, bucketname, object_key, versionid=""):
         return s3_obj.s3_client.get_object(Bucket=bucketname, Key=object_key)
 
 
-def s3_delete_object(
-    s3_obj, bucketname, object_key, versionid=None, bypass_governance_retention=False
-):
+def s3_delete_object(s3_obj, bucketname, object_key, versionid=None, **kwargs):
     """
     Simple Boto3 client based Delete object
 
@@ -1767,18 +1765,17 @@ def s3_delete_object(
         bucketname (str): Name of the bucket
         object_key (str): Unique object Identifier
         versionid (str): Unique version number of an object
-        bypass_governance_retention (bool): Bypass GOVERNANCE mode retention
+        **kwargs: Additional boto3 delete_object parameters, e.g.
+            BypassGovernanceRetention=True
 
     Returns:
         dict : Delete object response
 
     """
-    kwargs = {"Bucket": bucketname, "Key": object_key}
+    call_kwargs = {"Bucket": bucketname, "Key": object_key, **kwargs}
     if versionid:
-        kwargs["VersionId"] = versionid
-    if bypass_governance_retention:
-        kwargs["BypassGovernanceRetention"] = True
-    return s3_obj.s3_client.delete_object(**kwargs)
+        call_kwargs["VersionId"] = versionid
+    return s3_obj.s3_client.delete_object(**call_kwargs)
 
 
 def s3_restore_object(s3_obj, bucketname, object_key, days=1, tier="Bulk"):
