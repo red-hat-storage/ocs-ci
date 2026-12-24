@@ -233,7 +233,7 @@ def get_ocp_ga_version(channel):
 
     if nodes:
         versions = [node["version"] for node in nodes]
-        versions.sort()
+        versions.sort(key=Version)
         ga_version = versions[-1]
         log.debug("Found GA version: %s", ga_version)
         return ga_version
