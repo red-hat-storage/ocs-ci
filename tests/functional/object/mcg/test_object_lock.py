@@ -984,7 +984,7 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
         assert_s3_error(exc_info, ACCESS_DENIED_CODES, "user-b delete")
         logger.info("Verifying admin-user deletes the object with bypass")
         s3_delete_object(
-            admin, bucket, key, versionid=version_id, bypass_governance_retention=True
+            admin, bucket, key, versionid=version_id, BypassGovernanceRetention=True
         )
         assert_version_deleted(user_a, bucket, key, version_id)
 
