@@ -44,22 +44,28 @@ def validate_cr_table(output):
     assert "COMPONENT" in header_line, "COMPONENT column not found"
     assert "NAME" in header_line, "NAME column not found"
     assert "OBSERVED" in header_line, "OBSERVED column not found"
-    assert "STATUS" in header_line and "MESSAGE" in header_line, (
-        "STATUS MESSAGE column not found"
-    )
+    assert (
+        "STATUS" in header_line and "MESSAGE" in header_line
+    ), "STATUS MESSAGE column not found"
 
     comp_idx = header_line.find("COMPONENT")
     name_idx = header_line.find("NAME")
     obs_idx = header_line.find("OBSERVED")
-    status_msg_idx = header_line.find("STATUS")
+    status_idx = header_line.find("STATUS")
+    message_idx = header_line.find("MESSAGE")
 
     assert (
-        comp_idx >= 0 and name_idx >= 0 and obs_idx >= 0 and status_msg_idx >= 0
+        comp_idx >= 0
+        and name_idx >= 0
+        and obs_idx >= 0
+        and status_idx >= 0
+        and message_idx >= 0
     ), "Required columns not found at expected positions"
-    assert comp_idx < name_idx < obs_idx < status_msg_idx, (
+    assert comp_idx < name_idx < obs_idx < status_idx < message_idx, (
         f"Column order incorrect: COMPONENT@{comp_idx}, NAME@{name_idx}, "
-        f"OBSERVED@{obs_idx}, STATUS@{status_msg_idx}"
+        f"OBSERVED@{obs_idx}, STATUS@{status_idx}, MESSAGE@{message_idx}"
     )
+    status_msg_idx = status_idx
 
     row_count = 0
     in_table = False
