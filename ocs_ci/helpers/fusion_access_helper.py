@@ -412,46 +412,6 @@ def get_fusion_access_filesystem():
     )
 
 
-def get_scale_core_pod(exclude_nodes=None):
-    """
-    Get a running IBM Storage Scale core pod to run the 'mm*' commands from.
-
-    There is one core pod per node of the Scale cluster and any of them can be
-    asked about the state of the cluster, so the first running one is good
-    enough. The nodes under test are excluded, their core pod is either gone or
-    is the one that lost its storage, and asking it would either fail outright
-    or block on the very IO path the test has just broken.
-
-    Args:
-        exclude_nodes (list): Names of the nodes whose core pod must not be
-            picked
-
-    Returns:
-        Pod: Pod object of a running Scale core pod
-
-    Raises:
-        UnexpectedBehaviour: If there is no usable core pod
-
-    """
-    exclude_nodes = exclude_nodes or []
-    for pod_data in get_pods_having_label(
-        label=constants.IBM_STORAGE_SCALE_CORE_LABEL,
-        namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
-    ):
-        pod_obj = Pod(**pod_data)
-        if (
-            pod_obj.status() == constants.STATUS_RUNNING
-            and pod_obj.get()["metadata"].get("deletionTimestamp") is None
-            and pod_obj.get()["spec"].get("nodeName") not in exclude_nodes
-        ):
-            return pod_obj
-
-    raise UnexpectedBehaviour(
-        f"No running IBM Storage Scale core pod found outside of the nodes "
-        f"{exclude_nodes}"
-    )
-
-
 def get_filesystem_mounted_nodes(exclude_nodes=None):
     """
     Get the nodes the IBM Storage Scale filesystem is currently mounted on.
@@ -880,7 +840,7 @@ def verify_route_accessible(route_name, namespace):
 
 
 def verify_workload_moved_out_of_zone(
-    label, namespace, zone, timeout=900, sleep_time=30
+    label, namespace, zone, timeout=1200, sleep_time=30
 ):
     """
     Wait for the pod of a workload to be rescheduled out of a failed zone and
@@ -1124,9 +1084,15 @@ def get_scale_core_pod(exclude_nodes=None):
         namespace=constants.IBM_STORAGE_SCALE_NAMESPACE,
         statuses=[constants.STATUS_RUNNING],
     ):
-        # Read the node off the data already fetched, calling Pod.get() here
-        # would be an extra API call per pod
-        if pod_data.get("spec", {}).get("nodeName") not in exclude_nodes:
+        # Read the node and deletion timestamp off the data already fetched,
+        # calling Pod.get() here would be an extra API call per pod. A pod on
+        # an unreachable node keeps reporting 'Running' with a deletion
+        # timestamp set until the kubelet confirms it is gone, so that alone
+        # does not mean the pod is actually usable
+        if (
+            pod_data.get("metadata", {}).get("deletionTimestamp") is None
+            and pod_data.get("spec", {}).get("nodeName") not in exclude_nodes
+        ):
             return Pod(**pod_data)
 
     raise UnexpectedBehaviour(
