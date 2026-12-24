@@ -515,6 +515,9 @@ class TestHealthOverview(ManageTest):
         logger.info("Verifying health overview before silencing alerts")
         verify_health_overview_modal()
 
+        if health_score == 100:
+            pytest.skip("Health score is already 100%, no active alerts to silence")
+
         df_overview = PageNavigator().nav_storage_data_foundation_overview_page()
         infra_health_overview = df_overview.nav_health_view_checks()
         infra_health_overview.silence_all_alerts(silent_duration=1)
@@ -619,18 +622,24 @@ class TestHealthOverview(ManageTest):
             assert len(alerts) > 0, f"Alert {alert_name} is not in firing state"
             logger.info(f"Alert {alert_name} confirmed in firing state")
         self.update_alert_map(threading_lock)
-        logger.info("Silence all pre-existing alerts")
-        df_overview = PageNavigator().nav_storage_data_foundation_overview_page()
-        infra_health_overview = df_overview.nav_health_view_checks()
-        infra_health_overview.silence_all_alerts(silent_duration=1)
-        logger.info(
-            "Waiting for 90 sec for healthscore to update after silencing alerts"
-        )
-        time.sleep(90)
-        baseline_score = 100
-        assert (
-            baseline_score == self.get_health_score_ui()
-        ), "Full health score not recovered"
+        baseline_score = self.get_health_score_ui()
+        if baseline_score < 100:
+            logger.info("Silence all pre-existing alerts")
+            df_overview = PageNavigator().nav_storage_data_foundation_overview_page()
+            infra_health_overview = df_overview.nav_health_view_checks()
+            infra_health_overview.silence_all_alerts(silent_duration=1)
+            logger.info(
+                "Waiting for 90 sec for healthscore to update after silencing alerts"
+            )
+            time.sleep(90)
+            baseline_score = 100
+            assert (
+                baseline_score == self.get_health_score_ui()
+            ), "Full health score not recovered"
+        else:
+            logger.info(
+                "Health score is already 100%, skipping silencing pre-existing alerts"
+            )
         severity = SEVERITY_BY_CHECK.get(alert_name)
         PageNavigator().take_screenshot(f"severity_of_alert_{alert_name}")
         assert severity, f"Severity not defined for alert {alert_name}"
