@@ -31,10 +31,10 @@ def validate_cr_table(output):
     Raises:
         AssertionError: If validation fails
     """
-    combined = output.stdout.decode() + output.stderr.decode()
+    stdout = output.stdout.decode()
 
     header_line = None
-    for line in combined.split("\n"):
+    for line in stdout.split("\n"):
         if "COMPONENT" in line and "NAME" in line and "OBSERVED" in line:
             header_line = line
             break
@@ -70,7 +70,7 @@ def validate_cr_table(output):
     row_count = 0
     in_table = False
 
-    for line in combined.split("\n"):
+    for line in stdout.split("\n"):
         if line == header_line:
             in_table = True
             continue
@@ -112,6 +112,9 @@ class TestGetCommands:
     @polarion_id("OCS-6237")
     def test_get_health(self, verbose):
         output = self.odf_cli_runner.run_get_health(verbose=verbose)
+        log.info(f"=== ODF GET HEALTH OUTPUT (verbose={verbose}) ===")
+        log.info(f"STDOUT:\n{output.stdout.decode()}")
+        log.info(f"STDERR:\n{output.stderr.decode()}")
         if version.get_semantic_ocs_version_from_config() >= version.VERSION_4_23:
             self.validate_mon_pods(output)
             self.validate_mon_quorum_and_health(output)
@@ -176,9 +179,10 @@ class TestGetCommands:
             ), f"Invalid port number in endpoint: {endpoint}"
 
     def validate_mon_pods(self, output):
+        stdout = output.stdout.decode()
         mon_status = re.search(
             r"(\d+) mon pods running on (\d+) different nodes",
-            output.stderr.decode(),
+            stdout,
         )
         assert mon_status, "Mon distribution status not found in output"
         pod_count, node_count = int(mon_status.group(1)), int(mon_status.group(2))
@@ -188,13 +192,15 @@ class TestGetCommands:
         ), f"Mon pods should be on at least 3 different nodes, found {node_count}"
 
     def validate_mon_quorum_and_health(self, output):
-        health_ok = "HEALTH_OK" in output.stderr.decode()
+        stdout = output.stdout.decode()
+        health_ok = "HEALTH_OK" in stdout
         assert health_ok, "Ceph health is not OK"
 
     def validate_osd_pods(self, output):
+        stdout = output.stdout.decode()
         osd_status = re.search(
             r"(\d+) osd pods running on (\d+) different nodes",
-            output.stderr.decode(),
+            stdout,
         )
         assert osd_status, "OSD distribution status not found in output"
         pod_count, node_count = int(osd_status.group(1)), int(osd_status.group(2))
@@ -204,9 +210,10 @@ class TestGetCommands:
         ), f"OSD pods should be on at least 3 different nodes, found {node_count}"
 
     def validate_running_pods(self, output):
+        stdout = output.stdout.decode()
         pods_status = re.search(
             r"All (\d+) pods are Running/Succeeded",
-            output.stderr.decode(),
+            stdout,
         )
         assert pods_status, "Running pods status not found in output"
         pod_count = int(pods_status.group(1))
@@ -214,21 +221,20 @@ class TestGetCommands:
         log.info(f"Found {pod_count} running or succeeded pods")
 
     def validate_pg_status(self, output):
+        stdout = output.stdout.decode()
         pg_status = re.search(
-            r"PgState: (.*?), PgCount: (\d+)",
-            output.stderr.decode(),
+            r"(\d+) PGs in healthy state",
+            stdout,
         )
-        assert pg_status, "Placement group status not found in output"
-        pg_state, pg_count = pg_status.groups()
-        assert (
-            pg_state == "active+clean"
-        ), f"Expected PG state to be 'active+clean', found '{pg_state}'"
-        assert int(pg_count) > 0, f"Expected positive PG count, found {pg_count}"
+        assert pg_status, "PG status not found in output"
+        pg_count = int(pg_status.group(1))
+        assert pg_count > 0, f"Expected positive PG count, found {pg_count}"
 
     def validate_mgr_pods(self, output):
+        stdout = output.stdout.decode()
         mgr_status = re.search(
             r"(\d+) mgr pod\(s\) running",
-            output.stderr.decode(),
+            stdout,
         )
         assert mgr_status, "MGR status not found in output"
         mgr_count = int(mgr_status.group(1))
@@ -236,23 +242,25 @@ class TestGetCommands:
         log.info(f"Found {mgr_count} running MGR pods")
 
     def validate_cluster_capacity(self, output):
+        stdout = output.stdout.decode()
         capacity_match = re.search(
             r"Cluster capacity [\d.]+% used",
-            output.stderr.decode(),
+            stdout,
         )
         assert capacity_match, "Cluster capacity not found in output"
 
     def validate_node_pressure(self, output):
+        stdout = output.stdout.decode()
         assert (
-            "[OK] Node Resource Pressure [OK]" in output.stderr.decode()
+            "[OK] Node Resource Pressure [OK]" in stdout
         ), "Node resource pressure check did not pass"
 
     def validate_noobaa(self, output):
-        stderr = output.stderr.decode()
-        if "NooBaa Health" not in stderr:
+        stdout = output.stdout.decode()
+        if "NooBaa Health" not in stdout:
             log.info("NooBaa not present in health output, skipping validation")
             return
-        assert "[OK] NooBaa Health [OK]" in stderr, "NooBaa health check did not pass"
+        assert "[OK] NooBaa Health [OK]" in stdout, "NooBaa health check did not pass"
 
     # Legacy validators for odf-cli < 4.23
     def validate_mon_pods_legacy(self, output):
@@ -364,7 +372,7 @@ class TestGetCommands:
         Raises:
             AssertionError: If validation fails
         """
-        combined = output.stdout.decode() + output.stderr.decode()
+        stdout = output.stdout.decode()
 
         required_sections = [
             "Ceph Cluster Health",
@@ -383,12 +391,12 @@ class TestGetCommands:
         ]
 
         for section in required_sections:
-            self._assert_section_has_status(combined, section)
+            self._assert_section_has_status(stdout, section)
 
         for section in optional_sections:
             pattern = rf"^\[(?:OK|!!)\]\s+{re.escape(section)}"
-            if re.search(pattern, combined, re.MULTILINE):
-                self._assert_section_has_status(combined, section)
+            if re.search(pattern, stdout, re.MULTILINE):
+                self._assert_section_has_status(stdout, section)
 
     def _assert_section_has_status(self, output_text, section_name):
         """Assert that a health section has a non-empty Status value."""
@@ -402,7 +410,7 @@ class TestGetCommands:
         )
         end = search_from + next_match.start() if next_match else len(output_text)
 
-        section_text = output_text[match.start():end]
+        section_text = output_text[match.start() : end]
         status_match = re.search(r"^\s*Status:\s*(\S.*)$", section_text, re.MULTILINE)
         assert status_match, f"Status line not found in '{section_name}'"
 
