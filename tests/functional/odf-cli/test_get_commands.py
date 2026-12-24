@@ -21,10 +21,9 @@ def validate_cr_table(output):
     """Validate CR table in odf get health output (normal or verbose).
 
     Validates:
-    - Table presence: Header with COMPONENT, NAME, and OBSERVED columns
+    - Table presence: Header with COMPONENT, NAME, OBSERVED, STATUS MESSAGE columns
     - Column structure: Columns in correct order
-    - Row validity: Every data row parses correctly with non-empty component,
-      name, and observed status. Message can be empty, "-", or multi-word text.
+    - Row validity: Every data row has non-empty component, name, and observed.
 
     Args:
         output: CompletedProcess object from run_get_health()
@@ -34,38 +33,34 @@ def validate_cr_table(output):
     """
     combined = output.stdout.decode() + output.stderr.decode()
 
-    # Find header line
     header_line = None
     for line in combined.split("\n"):
-        if "COMPONENT" in line and "NAME" in line:
+        if "COMPONENT" in line and "NAME" in line and "OBSERVED" in line:
             header_line = line
             break
 
     assert header_line, "CR table header not found"
 
-    # Validate all required columns exist
     assert "COMPONENT" in header_line, "COMPONENT column not found"
     assert "NAME" in header_line, "NAME column not found"
     assert "OBSERVED" in header_line, "OBSERVED column not found"
-    assert "STATUS" in header_line, "STATUS column not found"
-    assert "MESSAGE" in header_line, "MESSAGE column not found"
+    assert "STATUS" in header_line and "MESSAGE" in header_line, (
+        "STATUS MESSAGE column not found"
+    )
 
-    # Validate columns are in correct order
     comp_idx = header_line.find("COMPONENT")
     name_idx = header_line.find("NAME")
     obs_idx = header_line.find("OBSERVED")
-    status_idx = header_line.find("STATUS")
+    status_msg_idx = header_line.find("STATUS")
 
     assert (
-        comp_idx >= 0 and name_idx >= 0 and obs_idx >= 0
+        comp_idx >= 0 and name_idx >= 0 and obs_idx >= 0 and status_msg_idx >= 0
     ), "Required columns not found at expected positions"
-    assert comp_idx < name_idx < obs_idx < status_idx, (
+    assert comp_idx < name_idx < obs_idx < status_msg_idx, (
         f"Column order incorrect: COMPONENT@{comp_idx}, NAME@{name_idx}, "
-        f"OBSERVED@{obs_idx}, STATUS@{status_idx}"
+        f"OBSERVED@{obs_idx}, STATUS@{status_msg_idx}"
     )
 
-    # Extract and validate CR rows
-    cr_parser = re.compile(r"([\w\s]+?)\s{2,}(\S+)\s{2,}(\w+)\s+(.*)")
     row_count = 0
     in_table = False
 
@@ -77,21 +72,16 @@ def validate_cr_table(output):
         if not in_table:
             continue
 
-        # Stop at blank or separator
         if not line.strip() or line.startswith("="):
             break
 
-        # Parse row
-        match = cr_parser.match(line)
-        assert match, f"CR row malformed: {line}"
+        component = line[comp_idx:name_idx].strip()
+        name = line[name_idx:obs_idx].strip()
+        observed = line[obs_idx:status_msg_idx].strip()
 
-        component = match.group(1).strip()
-        name = match.group(2)
-        observed = match.group(3)
-
-        assert component, f"Empty component: {line}"
-        assert name, f"Empty name: {line}"
-        assert observed, f"Empty observed: {line}"
+        assert component, f"Empty component in row: {line}"
+        assert name, f"Empty name in row: {line}"
+        assert observed, f"Empty observed in row: {line}"
 
         row_count += 1
 
