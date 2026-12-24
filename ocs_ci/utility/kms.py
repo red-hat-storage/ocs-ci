@@ -50,6 +50,7 @@ from ocs_ci.helpers.gklm_helper import (
     gklm_configuration_plan,
     gklm_auth_value,
     gklm_connection_name_ok,
+    gklm_secret_cert_matches,
     gklm_secret_name,
     reusable_gklm_secrets,
     saved_gklm_connection_name,
@@ -1809,8 +1810,8 @@ class KMIP(KMS):
         Deployment config ``KMS_SERVICE_NAME`` stays ``gklm``. This connection
         name is the csi-kms-connection-details key, the StorageClass
         encryptionKMSID, and the ``KMS_SERVICE_NAME`` value stored in both
-        KMS ConfigMaps. A retry reuses the name saved under data/gklm or
-        already stored on the cluster.
+        KMS ConfigMaps. A retry uses the connection already on the cluster.
+        The name saved under data/gklm is used only when the cluster has none.
 
         Returns:
             str: connection name
@@ -1819,13 +1820,13 @@ class KMIP(KMS):
         if cached:
             self.kmsid = cached
             return cached
-        saved = saved_gklm_connection_name()
-        if saved:
-            return self._remember_gklm_connection_name(saved)
         discovered = self._discover_gklm_connection_name()
         if discovered:
             write_gklm_text(constants.GKLM_CONNECTION_NAME_FILE, discovered)
             return self._remember_gklm_connection_name(discovered)
+        saved = saved_gklm_connection_name()
+        if saved:
+            return self._remember_gklm_connection_name(saved)
         name = build_gklm_connection_name()
         write_gklm_text(constants.GKLM_CONNECTION_NAME_FILE, name)
         logger.info(f"Using GKLM connection {name}")
@@ -1852,13 +1853,16 @@ class KMIP(KMS):
         Returns:
             str: connection name, or None when the cluster has none yet
         """
-        ocs_data = self._gklm_configmap_data(
-            constants.VAULT_KMS_CONNECTION_DETAILS_RESOURCE
+        ocs_data = (
+            self._gklm_configmap_data(constants.VAULT_KMS_CONNECTION_DETAILS_RESOURCE)
+            or {}
         )
         ocs_name = ocs_data.get("KMS_SERVICE_NAME")
         if gklm_connection_name_ok(ocs_name):
             return ocs_name
-        csi_data = self._gklm_configmap_data(constants.VAULT_KMS_CSI_CONNECTION_DETAILS)
+        csi_data = (
+            self._gklm_configmap_data(constants.VAULT_KMS_CSI_CONNECTION_DETAILS) or {}
+        )
         matches = [key for key in csi_data if gklm_connection_name_ok(key)]
         if len(matches) > 1:
             logger.warning(
@@ -1871,34 +1875,125 @@ class KMIP(KMS):
 
     def _gklm_configmap_data(self, name):
         """
-        Read one ConfigMap data map. A missing ConfigMap is an empty map.
+        Read one ConfigMap data map.
 
         Args:
             name (str): ConfigMap name
 
         Returns:
-            dict: ConfigMap data
+            dict: ConfigMap data, or None when the ConfigMap does not exist
 
         Raises:
             KMIPDeploymentError: the ConfigMap could not be read
         """
         namespace = config.ENV_DATA.get("cluster_namespace")
         if not namespace:
-            return {}
+            return None
         try:
-            raw = exec_cmd(
-                f"oc get configmap {name} -n {namespace} -o json",
-                timeout=180,
-            ).stdout.decode()
+            raw = self._oc_quiet(
+                ["get", "configmap", name, "-n", namespace, "-o", "json"]
+            )
         except CommandFailed as exc:
             message = str(exc).lower()
             if "notfound" in message or "not found" in message:
-                return {}
+                return None
             raise KMIPDeploymentError(
                 f"Failed to read ConfigMap {name} while selecting the GKLM "
                 "connection name"
             ) from exc
         return json.loads(raw).get("data") or {}
+
+    def _oc_quiet(self, args, timeout=180):
+        """
+        Run oc and return stdout without writing that stdout to the log.
+
+        Args:
+            args (list): arguments after ``oc``
+            timeout (int): seconds to wait
+
+        Returns:
+            str: command stdout
+
+        Raises:
+            CommandFailed: oc returned a non-zero status
+        """
+        env = os.environ.copy()
+        kubeconfig_path = config.RUN.get("kubeconfig")
+        if kubeconfig_path:
+            env["KUBECONFIG"] = kubeconfig_path
+        logger.debug(f"Executing command: oc {' '.join(args)}")
+        completed = subprocess.run(
+            ["oc", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+        if completed.returncode:
+            err = completed.stderr.decode(errors="replace")
+            raise CommandFailed(
+                f"Error during execution of command: oc {' '.join(args)}."
+                f"\nError is {err}"
+            )
+        return completed.stdout.decode()
+
+    def _patch_gklm_configmap_key(self, name, namespace, key, value):
+        """
+        Set one ConfigMap data key and leave every other key in place.
+
+        Args:
+            name (str): ConfigMap name
+            namespace (str): ConfigMap namespace
+            key (str): data key to add or replace
+            value (str): data value
+
+        Raises:
+            KMIPDeploymentError: the connection name is not a JSON pointer token,
+                or the patch failed
+        """
+        if any(char in key for char in "/~"):
+            raise KMIPDeploymentError(
+                f"GKLM connection name {key} cannot be used as a JSON patch path"
+            )
+        current = json.loads(
+            self._oc_quiet(["get", "configmap", name, "-n", namespace, "-o", "json"])
+        )
+        if current.get("data") is None:
+            operations = [{"op": "add", "path": "/data", "value": {key: value}}]
+        else:
+            operations = [{"op": "add", "path": f"/data/{key}", "value": value}]
+        try:
+            self._oc_quiet(
+                [
+                    "patch",
+                    "configmap",
+                    name,
+                    "-n",
+                    namespace,
+                    "--type",
+                    "json",
+                    "-p",
+                    json.dumps(operations),
+                ]
+            )
+        except CommandFailed as exc:
+            raise KMIPDeploymentError(
+                f"Failed to update {name} key {key} in {namespace}"
+            ) from exc
+
+    def gklm_csi_connection_exists(self, connection_name):
+        """
+        Return True when csi-kms-connection-details already has this connection.
+
+        Args:
+            connection_name (str): ConfigMap data key
+
+        Returns:
+            bool: True when the key is already present
+        """
+        data = self._gklm_configmap_data(constants.VAULT_KMS_CSI_CONNECTION_DETAILS)
+        return bool(data) and connection_name in data
 
     def _load_gklm_conf(self):
         """
@@ -2099,9 +2194,7 @@ class KMIP(KMS):
         """
         namespace = config.ENV_DATA["cluster_namespace"]
         try:
-            raw = exec_cmd(
-                f"oc get secrets -n {namespace} -o json", timeout=180
-            ).stdout.decode()
+            raw = self._oc_quiet(["get", "secrets", "-n", namespace, "-o", "json"])
         except CommandFailed as exc:
             raise KMIPDeploymentError(
                 f"Failed to list secrets in {namespace} while configuring GKLM"
@@ -2109,6 +2202,17 @@ class KMIP(KMS):
         found = reusable_gklm_secrets(
             json.loads(raw).get("items") or [], prefix, fields
         )
+        matched = []
+        for secret in found:
+            secret_name = secret["metadata"]["name"]
+            if gklm_secret_cert_matches(secret):
+                matched.append(secret)
+                continue
+            logger.warning(
+                f"GKLM secret {secret_name} certificate does not match its "
+                "private key. Leaving it in place"
+            )
+        found = matched
         if not found:
             return None
         if len(found) > 1:
@@ -2195,10 +2299,7 @@ class KMIP(KMS):
         namespace = resource["metadata"]["namespace"]
         try:
             self.apply_resource(resource, prefix=prefix)
-            raw = exec_cmd(
-                f"oc get {kind} {name} -n {namespace} -o json",
-                timeout=180,
-            ).stdout.decode()
+            raw = self._oc_quiet(["get", kind, name, "-n", namespace, "-o", "json"])
         except CommandFailed as exc:
             raise KMIPDeploymentError(
                 f"Failed to apply GKLM {kind} {name} in {namespace}"
@@ -2774,13 +2875,39 @@ class KMIP(KMS):
                 secret_name,
                 connection_name,
             )
-            applied = self._apply_gklm_resource(
-                connection_data,
-                "configmap",
-                constants.VAULT_KMS_CSI_CONNECTION_DETAILS,
-                "csikmsconn",
+            encoded = connection_data["data"][connection_name]
+            existing = self._gklm_configmap_data(
+                constants.VAULT_KMS_CSI_CONNECTION_DETAILS
             )
-            raw_connection = (applied.get("data") or {}).get(connection_name)
+            if existing is None:
+                applied = self._apply_gklm_resource(
+                    connection_data,
+                    "configmap",
+                    constants.VAULT_KMS_CSI_CONNECTION_DETAILS,
+                    "csikmsconn",
+                )
+                raw_connection = (applied.get("data") or {}).get(connection_name)
+            else:
+                self._patch_gklm_configmap_key(
+                    constants.VAULT_KMS_CSI_CONNECTION_DETAILS,
+                    namespace,
+                    connection_name,
+                    encoded,
+                )
+                refreshed = json.loads(
+                    self._oc_quiet(
+                        [
+                            "get",
+                            "configmap",
+                            constants.VAULT_KMS_CSI_CONNECTION_DETAILS,
+                            "-n",
+                            namespace,
+                            "-o",
+                            "json",
+                        ]
+                    )
+                )
+                raw_connection = (refreshed.get("data") or {}).get(connection_name)
             try:
                 parsed = json.loads(raw_connection or "")
             except ValueError as exc:

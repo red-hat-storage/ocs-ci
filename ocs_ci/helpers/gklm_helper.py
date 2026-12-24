@@ -776,6 +776,39 @@ def _openssl_modulus(command, path):
     return completed.stdout.strip()
 
 
+def gklm_secret_cert_matches(secret):
+    """
+    Return True when the secret's client certificate and private key are a pair.
+
+    A secret that fails this check is left in place and is not reused.
+
+    Args:
+        secret (dict): Kubernetes Secret
+
+    Returns:
+        bool: True when the moduli match
+    """
+    data = (secret or {}).get("data") or {}
+    try:
+        cert_pem = base64.b64decode(data["CLIENT_CERT"]).decode()
+        key_pem = base64.b64decode(data["CLIENT_KEY"]).decode()
+    except (KeyError, ValueError, UnicodeDecodeError):
+        return False
+    try:
+        cert_modulus = _pem_modulus(["openssl", "x509", "-noout", "-modulus"], cert_pem)
+        key_modulus = _pem_modulus(["openssl", "rsa", "-noout", "-modulus"], key_pem)
+    except KMIPOperationError:
+        return False
+    return cert_modulus == key_modulus
+
+
+def _pem_modulus(command, pem_text):
+    completed = subprocess.run(command, input=pem_text, capture_output=True, text=True)
+    if completed.returncode or not completed.stdout.strip():
+        raise KMIPOperationError("PEM data is not usable")
+    return completed.stdout.strip()
+
+
 def gklm_auth_value(key, default=None):
     """
     Read one value from ``config.AUTH['gklm']``.
@@ -959,13 +992,13 @@ class GKLM:
                 unique_identifier, active_name = self.create_encryption_key(
                     material.client_name
                 )
-                self.assert_client_owns_objects(material.client_name, login=False)
             material.unique_identifier = unique_identifier
             write_unique_identifier(
                 unique_identifier, constants.GKLM_UNIQUE_IDENTIFIER_FILE
             )
             if active_name:
                 material.new_active_key_id = active_name
+        self.assert_client_owns_objects(material.client_name)
         if not material.new_active_key_id:
             material.new_active_key_id = gklm_active_key_name()
         write_gklm_text(constants.GKLM_ACTIVE_KEY_FILE, material.new_active_key_id)

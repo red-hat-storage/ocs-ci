@@ -6682,6 +6682,7 @@ def pv_encryption_kmip_setup_factory(request):
 
     """
     kmip = KMS.KMIP()
+    gklm_owned = {"connection": False, "secret": False}
 
     def factory():
         """
@@ -6689,11 +6690,28 @@ def pv_encryption_kmip_setup_factory(request):
             object: KMIP (KMS) object
         """
         if kmip.is_gklm():
+            namespace = ocsci_config.ENV_DATA["cluster_namespace"]
             kmip.kmsid = kmip.gklm_connection_name()
-        else:
-            kmip.update_kmip_env_vars()
-            get_ksctl_cli()
-            kmip.kmsid = create_unique_resource_name("test", "kmip")
+            listed = kmip._oc_quiet(
+                [
+                    "get",
+                    "secrets",
+                    "-n",
+                    namespace,
+                    "-o",
+                    "jsonpath={.items[*].metadata.name}",
+                ]
+            )
+            kmip.kmip_secret_name = kmip.create_kmip_secret(type="csi")
+            gklm_owned["secret"] = kmip.kmip_secret_name not in set(listed.split())
+            if not kmip.gklm_csi_connection_exists(kmip.kmsid):
+                kmip.create_kmip_csi_kms_connection_details()
+                gklm_owned["connection"] = True
+                kmip.kmsid = kmip.gklm_connection_name()
+            return kmip
+        kmip.update_kmip_env_vars()
+        get_ksctl_cli()
+        kmip.kmsid = create_unique_resource_name("test", "kmip")
         kmip.kmip_secret_name = kmip.create_kmip_secret(type="csi")
 
         # If csi-kms-connection-details exists, edit the configmap to add new kmip config
@@ -6716,19 +6734,14 @@ def pv_encryption_kmip_setup_factory(request):
             ] = f"{kmip.kmip_endpoint}:{kmip.kmip_port}"
             vdict[kmip.kmsid]["KMIP_SECRET_NAME"] = kmip.kmip_secret_name
             vdict[kmip.kmsid]["TLS_SERVER_NAME"] = kmip.kmip_tls_server_name
-            if kmip.is_gklm():
-                vdict[kmip.kmsid]["USE_CRYPTO_RPC"] = "false"
             KMS.update_csi_kms_vault_connection_details(vdict)
 
         except CommandFailed as cfe:
             if "not found" not in str(cfe):
                 raise
             else:
-                if not kmip.is_gklm():
-                    kmip.kmsid = "1-kmip"
+                kmip.kmsid = "1-kmip"
                 kmip.create_kmip_csi_kms_connection_details()
-                if kmip.is_gklm():
-                    kmip.kmsid = kmip.gklm_connection_name()
 
         return kmip
 
@@ -6737,6 +6750,15 @@ def pv_encryption_kmip_setup_factory(request):
         Remove the kmip config from csi-kms-connection-details configMap
 
         """
+        if kmip.is_gklm():
+            if gklm_owned["connection"] and len(KMS.get_encryption_kmsid()) > 1:
+                KMS.remove_kmsid(kmip.kmsid)
+            if gklm_owned["secret"] and kmip.kmip_secret_name:
+                exec_cmd(
+                    f"oc delete secret {kmip.kmip_secret_name} -n"
+                    f" {ocsci_config.ENV_DATA['cluster_namespace']}"
+                )
+            return
         if len(KMS.get_encryption_kmsid()) > 1:
             KMS.remove_kmsid(kmip.kmsid)
         if kmip.kmip_secret_name:
@@ -6744,7 +6766,7 @@ def pv_encryption_kmip_setup_factory(request):
                 f"oc delete secret {kmip.kmip_secret_name} -n"
                 f" {ocsci_config.ENV_DATA['cluster_namespace']}"
             )
-        if kmip.kmip_key_identifier and not kmip.is_gklm():
+        if kmip.kmip_key_identifier:
             kmip.delete_ciphertrust_key(key_id=kmip.kmip_key_identifier)
 
     request.addfinalizer(finalizer)
