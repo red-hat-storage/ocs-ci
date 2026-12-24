@@ -905,6 +905,9 @@ class VMCloner(VirtualMachine):
             source_pvc_ns=self.source_ns,
             destination_ns=self.namespace,
         )
+        # CDI names the PVC backing a DataVolume after the DataVolume itself,
+        # so that name is what get_vm_pvc_obj() has to look up
+        self.pvc_name = self.dv_obj.name
         vm_data["spec"]["template"]["spec"]["volumes"][0]["dataVolume"] = {
             "name": self.dv_obj.name
         }
@@ -939,6 +942,9 @@ class VMCloner(VirtualMachine):
         vm_data["spec"]["dataVolumeTemplates"].append(
             {"metadata": metadata, "spec": storage_spec}
         )
+        # The PVC provisioned from a DataVolumeTemplate carries the template
+        # name, so that name is what get_vm_pvc_obj() has to look up
+        self.pvc_name = self.dvt_name
         vm_data["spec"]["template"]["spec"]["volumes"][0]["dataVolume"] = {
             "name": self.dvt_name
         }
