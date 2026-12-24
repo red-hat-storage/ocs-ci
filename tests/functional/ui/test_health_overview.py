@@ -704,6 +704,7 @@ class TestHealthOverview(ManageTest):
             self.wait_for_health_score_recovery(baseline_score)
         else:
             logger.info("Alert already present no need to trigger again")
+            df_overview = PageNavigator().nav_storage_data_foundation_overview_page()
             infra_health_overview = df_overview.nav_health_view_checks()
             infra_health_overview.unsilence_alert_by_name(alert_name)
             self.wait_for_health_score_change(expected_drop, baseline_score)
