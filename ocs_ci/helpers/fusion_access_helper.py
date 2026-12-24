@@ -403,12 +403,17 @@ def get_fusion_access_filesystem():
     """
     Get the name of the IBM Storage Scale filesystem backing the storage class
 
+    Falls back to deriving it from the storage class' 'volBackendFs' parameter
+    through :py:func:`get_scale_filesystem_name` rather than a hardcoded
+    default, the filesystem name is chosen at deployment time and does not
+    always match the constant
+
     Returns:
         str: Name of the filesystem
 
     """
-    return config.ENV_DATA.get(
-        "fusion_access_filesystem", constants.FUSION_ACCESS_FILESYSTEM
+    return (
+        config.ENV_DATA.get("fusion_access_filesystem") or get_scale_filesystem_name()
     )
 
 
@@ -468,6 +473,10 @@ def wait_for_filesystem_unmounted(node_names, timeout=900, sleep_time=30):
             nodes within the timeout
 
     """
+    # 'get_filesystem_mounted_nodes' only has the short daemon node name to
+    # read off 'mmlsmount', so the Kubernetes node names passed in here are
+    # shortened the same way before comparing the two
+    short_names = {name.split(".")[0] for name in node_names}
     logger.info(f"Waiting for the filesystem to be unmounted on {node_names}")
     try:
         for mounted_nodes in TimeoutSampler(
@@ -476,7 +485,7 @@ def wait_for_filesystem_unmounted(node_names, timeout=900, sleep_time=30):
             func=get_filesystem_mounted_nodes,
             exclude_nodes=node_names,
         ):
-            still_mounted = set(node_names) & mounted_nodes
+            still_mounted = short_names & mounted_nodes
             if not still_mounted:
                 logger.info(f"The filesystem is unmounted on {node_names}")
                 return
@@ -510,12 +519,15 @@ def wait_for_filesystem_mounted(node_names, timeout=900, sleep_time=30):
             within the timeout
 
     """
+    # See the matching comment in 'wait_for_filesystem_unmounted' for why the
+    # names are shortened before comparing against 'get_filesystem_mounted_nodes'
+    short_names = {name.split(".")[0] for name in node_names}
     logger.info(f"Waiting for the filesystem to be mounted again on {node_names}")
     try:
         for mounted_nodes in TimeoutSampler(
             timeout=timeout, sleep=sleep_time, func=get_filesystem_mounted_nodes
         ):
-            not_mounted = set(node_names) - mounted_nodes
+            not_mounted = short_names - mounted_nodes
             if not not_mounted:
                 logger.info(f"The filesystem is mounted again on {node_names}")
                 return
@@ -697,24 +709,47 @@ def wait_for_workload_pods(labels, namespace, expected_count=None, timeout=600):
 
     """
     for label in labels:
-        if expected_count is not None and not wait_for_pods_by_label_count(
-            label=label,
-            expected_count=expected_count,
-            namespace=namespace,
-            timeout=timeout,
-        ):
-            raise UnexpectedBehaviour(
-                f"Workload {label} did not reach {expected_count} pods within "
-                f"{timeout} seconds"
-            )
+        if expected_count is not None:
+            if not wait_for_pods_by_label_count(
+                label=label,
+                expected_count=expected_count,
+                namespace=namespace,
+                timeout=timeout,
+            ):
+                raise UnexpectedBehaviour(
+                    f"Workload {label} did not reach {expected_count} pods "
+                    f"within {timeout} seconds"
+                )
+            pod_names = [
+                pod_data["metadata"]["name"]
+                for pod_data in get_pods_having_label(label=label, namespace=namespace)
+            ]
+        else:
+            # No count given, just wait for at least one pod to exist. A pod
+            # freshly created through 'create_workload_from_template' is not
+            # immediate either, the Deployment controller takes a moment to
+            # create it, so this cannot be a single, unretried lookup
+            pod_names = []
+            try:
+                for pod_data_list in TimeoutSampler(
+                    timeout=timeout,
+                    sleep=10,
+                    func=get_pods_having_label,
+                    label=label,
+                    namespace=namespace,
+                ):
+                    if pod_data_list:
+                        pod_names = [
+                            pod_data["metadata"]["name"] for pod_data in pod_data_list
+                        ]
+                        break
+            except TimeoutExpiredError:
+                pass
 
-        pod_names = [
-            pod_data["metadata"]["name"]
-            for pod_data in get_pods_having_label(label=label, namespace=namespace)
-        ]
         if not pod_names:
             raise UnexpectedBehaviour(
-                f"No pods found with label {label} in namespace {namespace}"
+                f"No pods found with label {label} in namespace {namespace} "
+                f"within {timeout} seconds"
             )
         logger.info(
             f"Waiting for pod(s) {pod_names} of workload {label} to reach "

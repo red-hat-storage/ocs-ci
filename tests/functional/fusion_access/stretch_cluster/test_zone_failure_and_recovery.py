@@ -52,7 +52,7 @@ class TestFusionAccessZoneFailureAndRecovery:
         self,
         nodes,
         node_restart_teardown,
-        setup_fusion_access_workloads,
+        setup_fusion_access_workloads_no_vm,
         setup_stretch_cluster_project,
     ):
         """
@@ -85,7 +85,7 @@ class TestFusionAccessZoneFailureAndRecovery:
 
         """
         namespace = setup_stretch_cluster_project.namespace
-        sc_obj, md5sum_before = setup_fusion_access_workloads()
+        sc_obj, md5sum_before = setup_fusion_access_workloads_no_vm()
 
         # Note the logfiles created so far, used for the data loss check
         sc_obj.get_logfile_map(label=constants.LOGWRITER_RBD_LABEL)
@@ -119,7 +119,7 @@ class TestFusionAccessZoneFailureAndRecovery:
         # TODO: verify the VM is rescheduled on a node of the surviving zone,
         # reaches Running state and that the test file written into it before
         # the failure still matches. Blocked on the CNSA OFD lock regression,
-        # see the 'setup_fusion_access_workloads' fixture
+        # see the 'setup_fusion_access_workloads_no_vm' fixture
 
         # Step 4: start the zone nodes back up and wait for them to rejoin
         nodes.start_nodes(nodes=nodes_to_shutdown)
@@ -270,7 +270,7 @@ class TestFusionAccessZoneFailureAndRecovery:
         nodes,
         node_restart_teardown,
         reconnect_san_teardown,
-        setup_fusion_access_workloads,
+        setup_fusion_access_workloads_no_vm,
         setup_stretch_cluster_project,
     ):
         """
@@ -309,7 +309,7 @@ class TestFusionAccessZoneFailureAndRecovery:
 
         """
         namespace = setup_stretch_cluster_project.namespace
-        sc_obj, md5sum_before = setup_fusion_access_workloads()
+        sc_obj, md5sum_before = setup_fusion_access_workloads_no_vm()
 
         # Note the logfiles created so far, used for the data loss check
         sc_obj.get_logfile_map(label=constants.LOGWRITER_RBD_LABEL)
@@ -347,7 +347,7 @@ class TestFusionAccessZoneFailureAndRecovery:
         # TODO: verify the VM is rescheduled on a node of the surviving zone,
         # reaches Running state and that the test file written into it before
         # the failure still matches. Blocked on the CNSA OFD lock regression,
-        # see the 'setup_fusion_access_workloads' fixture
+        # see the 'setup_fusion_access_workloads_no_vm' fixture
 
         # Step 3: bring the zone back, both the nodes and their storage
         nodes.start_nodes(nodes=zone_nodes)
@@ -389,7 +389,7 @@ class TestFusionAccessZoneFailureAndRecovery:
     def test_san_storage_failure_and_recovery(
         self,
         reconnect_san_teardown,
-        setup_fusion_access_workloads,
+        setup_fusion_access_workloads_no_vm,
         setup_stretch_cluster_project,
     ):
         """
@@ -432,7 +432,7 @@ class TestFusionAccessZoneFailureAndRecovery:
 
         """
         namespace = setup_stretch_cluster_project.namespace
-        sc_obj, md5sum_before = setup_fusion_access_workloads()
+        sc_obj, md5sum_before = setup_fusion_access_workloads_no_vm()
 
         # Note the logfiles created so far, used for the data loss check
         sc_obj.get_logfile_map(label=constants.LOGWRITER_RBD_LABEL)
@@ -474,7 +474,7 @@ class TestFusionAccessZoneFailureAndRecovery:
         # TODO: verify the VM fails over to a node of the surviving zone,
         # reaches Running state and that the test file written into it before
         # the failure still matches. Blocked on the CNSA OFD lock regression,
-        # see the 'setup_fusion_access_workloads' fixture
+        # see the 'setup_fusion_access_workloads_no_vm' fixture
 
         # Step 4: give the storage back. The nodes never rebooted, so only the
         # iSCSI login is needed, no node restart
