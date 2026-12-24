@@ -123,6 +123,8 @@ class TestGetCommands:
             self.validate_node_pressure(output)
             self.validate_noobaa(output)
             validate_cr_table(output)
+            if verbose:
+                self.validate_verbose_health_details(output)
         else:
             self.validate_mon_pods_legacy(output)
             self.validate_mon_quorum_and_health_legacy(output)
@@ -349,3 +351,60 @@ class TestGetCommands:
             log.info("MGR pod check found in stderr")
         else:
             log.warning("MGR pod check not found in stderr")
+
+    def validate_verbose_health_details(self, output):
+        """Validate verbose health output has expected sections with Status values.
+
+        Checks that required health sections are present and each has a non-empty
+        Status line. Optional sections are skipped if absent.
+
+        Args:
+            output: CompletedProcess object from run_get_health(verbose=True)
+
+        Raises:
+            AssertionError: If validation fails
+        """
+        combined = output.stdout.decode() + output.stderr.decode()
+
+        required_sections = [
+            "Ceph Cluster Health",
+            "PG Status",
+            "Cluster Capacity",
+            "Mon Distribution",
+            "OSD Distribution",
+            "Pods Status",
+            "MGR Status",
+            "Node Resource Pressure",
+        ]
+
+        optional_sections = [
+            "Network MTU Config",
+            "NooBaa Health",
+        ]
+
+        for section in required_sections:
+            self._assert_section_has_status(combined, section)
+
+        for section in optional_sections:
+            pattern = rf"^\[(?:OK|!!)\]\s+{re.escape(section)}"
+            if re.search(pattern, combined, re.MULTILINE):
+                self._assert_section_has_status(combined, section)
+
+    def _assert_section_has_status(self, output_text, section_name):
+        """Assert that a health section has a non-empty Status value."""
+        pattern = rf"^\[(?:OK|!!)\]\s+{re.escape(section_name)}"
+        match = re.search(pattern, output_text, re.MULTILINE)
+        assert match, f"Health section '{section_name}' not found"
+
+        search_from = match.end()
+        next_match = re.search(
+            r"^\[(?:OK|!!)\]\s+|^========", output_text[search_from:], re.MULTILINE
+        )
+        end = search_from + next_match.start() if next_match else len(output_text)
+
+        section_text = output_text[match.start():end]
+        status_match = re.search(r"^\s*Status:\s*(\S.*)$", section_text, re.MULTILINE)
+        assert status_match, f"Status line not found in '{section_name}'"
+
+        status_value = status_match.group(1).strip()
+        assert len(status_value) > 0, f"Empty status in '{section_name}'"
