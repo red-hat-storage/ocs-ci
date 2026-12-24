@@ -157,6 +157,7 @@ class VSPHERENode(object):
         self.vmnode.exec_cmd(
             "sudo cp /var/lib/kubelet/config.json /etc/ostree/auth.json"
         )
+        self.vmnode.exec_cmd("sudo rpm-ostree cancel")
         cmd = f"sudo rpm-ostree rebase ostree-unverified-registry:{image_ref}"
         return self.vmnode.exec_cmd(cmd)
 
