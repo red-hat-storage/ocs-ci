@@ -4,7 +4,7 @@ import logging
 import re
 
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import UnexpectedBehaviour
+from ocs_ci.ocs.exceptions import CommandFailed, UnexpectedBehaviour
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.pod import (
     get_deployments_having_label,
@@ -15,6 +15,33 @@ from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import TimeoutSampler
 
 log = logging.getLogger(__name__)
+
+# Budget for Rook's mon recovery after the operator is killed mid-rotation.
+# This is a fixed sequence of waits rather than one reconcile, so it is
+# derived from Rook's own timers instead of guessed at:
+#
+#   ok-to-stop   Rook walks mon deployments in name order and calls
+#                ``ceph mon ok-to-stop`` before updating each one. While
+#                quorum is already short a member that correctly returns
+#                EBUSY, and Rook retries for ten minutes before logging
+#                ``attempting to continue after failing to start mon "x"``
+#                and moving on. Every mon ahead of the broken one in name
+#                order costs that full budget.
+#   failover     Once the out-of-quorum mon is seen, Rook waits
+#                ROOK_MON_FAILOVER_TIMEOUT_MINUTES (10 by default) before
+#                replacing it.
+#   healthcheck  That grace is only re-evaluated when the mon health check
+#                goroutine next runs, which lags by its own interval while
+#                the reconcile is busy, so allow one extra period.
+#   start        Schedule the replacement mon and let it join quorum.
+#   margin       Those timers are nominal and the observed run already ran
+#                191s over the modelled failover window, so do not sit one
+#                sample away from the limit.
+MON_OK_TO_STOP_RETRY_BUDGET = 600
+MON_FAILOVER_GRACE = 600
+MON_HEALTHCHECK_GAP = 600
+MON_REPLACEMENT_START = 300
+MON_RECOVERY_MARGIN = 600
 
 
 class CephXMONHelper:
@@ -132,12 +159,23 @@ class CephXMONHelper:
 
         Prefer this over ``ceph mon stat`` when quorum may already be broken:
         Ceph CLI against the tools pod hangs without mon majority.
+
+        ``status()`` re-queries each pod by name, so a pod listed a moment
+        earlier can already be gone: this is polled precisely while mon
+        deployments are scaled to zero. A vanished pod is not Running, so
+        NotFound is counted as such rather than aborting the poll.
         """
-        running = [
-            mon_pod
-            for mon_pod in get_mon_pods(namespace=self.namespace)
-            if mon_pod.status() == constants.STATUS_RUNNING
-        ]
+        running = []
+        for mon_pod in get_mon_pods(namespace=self.namespace):
+            try:
+                status = mon_pod.status()
+            except CommandFailed as exc:
+                if "NotFound" not in str(exc):
+                    raise
+                log.debug(f"mon pod {mon_pod.name} disappeared while polling")
+                continue
+            if status == constants.STATUS_RUNNING:
+                running.append(mon_pod)
         log.info(
             f"Running mon pods ({len(running)}): "
             f"{[mon_pod.name for mon_pod in running]}"
@@ -346,18 +384,68 @@ class CephXMONHelper:
             "killing rook-ceph-operator"
         )
 
-    def recover_after_operator_crash_during_mon_rotation(self, timeout=1500):
+    def mon_quorum_recovery_timeout(self, mon_count=None):
+        """
+        Seconds to allow for mon quorum to come back after an operator crash.
+
+        Rook does not simply restart the broken mon. It retries ``ok-to-stop``
+        against every mon ahead of it in name order, each for a ten-minute
+        budget, then holds a ten-minute failover grace before replacing it.
+        See the module constants for the breakdown.
+
+        Args:
+            mon_count (int): Number of mon deployments. Queried when omitted.
+
+        Returns:
+            int: Timeout in seconds.
+
+        """
+        if mon_count is None:
+            mon_count = len(self.get_mon_deployment_names())
+        return (
+            max(mon_count - 1, 0) * MON_OK_TO_STOP_RETRY_BUDGET
+            + MON_FAILOVER_GRACE
+            + MON_HEALTHCHECK_GAP
+            + MON_REPLACEMENT_START
+            + MON_RECOVERY_MARGIN
+        )
+
+    def recover_after_operator_crash_during_mon_rotation(
+        self, timeout=None, settle_timeout=1500
+    ):
         """
         Wait for operator and cluster recovery after a mid-mon-rotation crash.
 
         Does not gate on operator log patterns; callers should verify daemon
         key rotation separately via status generation and auth key comparison.
+
+        Args:
+            timeout (int): Seconds to wait for mon quorum. Defaults to
+                :meth:`mon_quorum_recovery_timeout`, which is derived from
+                Rook's own ok-to-stop and failover timers. A flat 1500s used
+                to be the default and was too short: on build 76400
+                (release-4.16, 3 mons) the operator was killed at 07:27:13 and
+                quorum returned at 08:12:02, 44m49s later. The wait expired at
+                08:03:50 -- 8m12s before Rook finished -- and reported a
+                product stall that had not happened.
+            settle_timeout (int): Seconds to wait for the cluster to go Ready
+                and PGs to go active+clean once quorum is back. Recovery from
+                there is ordinary reconcile work and does not need the mon
+                budget.
+
         """
         self.wait_for_rook_ceph_operator_ready()
         self.assert_mon_pods_not_crashlooping()
         from ocs_ci.helpers.ceph_helpers import wait_for_mons_in_quorum
 
-        wait_for_mons_in_quorum(len(self.get_mon_deployment_names()), timeout=timeout)
-        self.wait_for_cluster_ready(timeout=timeout)
-        self.wait_for_pgs_active_clean(timeout=timeout)
+        mon_count = len(self.get_mon_deployment_names())
+        quorum_timeout = timeout or self.mon_quorum_recovery_timeout(mon_count)
+        log.info(
+            f"Waiting up to {quorum_timeout}s for {mon_count} mons to regain "
+            "quorum after the operator crash (covers Rook's per-mon "
+            "ok-to-stop retries and the mon failover grace)"
+        )
+        wait_for_mons_in_quorum(mon_count, timeout=quorum_timeout)
+        self.wait_for_cluster_ready(timeout=settle_timeout)
+        self.wait_for_pgs_active_clean(timeout=settle_timeout)
         self.verify_mon_secrets_match_ceph_auth()
