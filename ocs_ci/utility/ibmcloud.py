@@ -115,7 +115,8 @@ def set_region(region=None):
 
 def get_region(cluster_path):
     """
-    Get region from metadata.json in given cluster_path
+    Get region from metadata.json in given cluster_path. If metadata.json
+    doesn't exist, fall back to querying the live cluster.
 
     Args:
         cluster_path: path to cluster install directory
@@ -125,6 +126,11 @@ def get_region(cluster_path):
 
     """
     metadata_file = os.path.join(cluster_path, "metadata.json")
+    if not os.path.exists(metadata_file):
+        logger.info(
+            f"{metadata_file} doesn't exist, getting region from the cluster instead"
+        )
+        return get_ibmcloud_cluster_region()
     with open(metadata_file) as f:
         metadata = json.load(f)
     ibm_cloud_managed = (
