@@ -106,7 +106,10 @@ from ocs_ci.ocs.resources import pvc
 from ocs_ci.ocs.resources.bucket_logging_manager import BucketLoggingManager
 from ocs_ci.ocs.resources.bucket_policy import gen_bucket_policy
 from ocs_ci.ocs.resources.keda import KEDA
-from ocs_ci.ocs.resources.mcg_replication_policy import AwsLogBasedReplicationPolicy
+from ocs_ci.ocs.resources.mcg_replication_policy import (
+    AwsLogBasedReplicationPolicy,
+    NoobaaLogBasedReplicationPolicy,
+)
 from ocs_ci.ocs.resources.mockup_bucket_logger import MockupBucketLogger
 from ocs_ci.ocs.scale_lib import FioPodScale
 from ocs_ci.ocs import utils
@@ -134,6 +137,7 @@ from ocs_ci.ocs.resources.cloud_uls import (
 )
 from ocs_ci.ocs.node import check_nodes_specs
 from ocs_ci.ocs.resources.mcg import MCG
+from ocs_ci.ocs.resources.mcg_params import NbToNbLogReplicationSetup
 from ocs_ci.ocs.resources.objectbucket import BUCKET_MAP, OBC
 from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.resources.pod import (
@@ -13361,3 +13365,135 @@ def skip_on_hci_provider_client():
         and config.hci_client_exist()
     ):
         pytest.skip("Test will not run on Fusion HCI provider and Client clusters")
+
+
+@pytest.fixture()
+def nb_log_based_replication_setup(
+    request,
+    mcg_obj_session,
+    awscli_pod_session,
+    bucket_factory,
+    add_env_vars_to_noobaa_core_class,
+    enable_guaranteed_bucket_logging,
+):
+    """
+    A factory fixture for setting up NooBaa-to-NooBaa log-based replication.
+
+    On setup it enables guaranteed bucket logging and reduces the replicator,
+    log-replicator and log-uploader delays, so the setup propagates quickly.
+
+    The source data bucket, the logs bucket and the wrapping source bucket are all
+    OBCs, and therefore owned by the operator account. This is required: both
+    put_bucket_logging and the log-based replication policy check that the logs
+    bucket, the data bucket and the source bucket share a single owner.
+
+    The fixture is function-scoped because it builds on the function-scoped
+    bucket_factory, which deletes everything the setup creates. The fixture's own
+    finalizer runs before bucket_factory's and removes bucket logging from the data
+    buckets, so they aren't deleted while they still point at the logs bucket.
+
+    Returns:
+        Callable: A factory that creates an independent setup per call, and can be
+            called more than once per test.
+
+    """
+    enable_guaranteed_bucket_logging()
+    one_minute_in_ms = 60 * 1000
+    add_env_vars_to_noobaa_core_class(
+        [
+            (constants.BUCKET_LOG_UPLOADER_DELAY_PARAM, one_minute_in_ms),
+            (constants.BUCKET_REPLICATOR_DELAY_PARAM, one_minute_in_ms),
+            (constants.BUCKET_LOG_REPLICATOR_DELAY_PARAM, one_minute_in_ms),
+        ]
+    )
+
+    blm = BucketLoggingManager(mcg_obj_session, awscli_pod_session)
+    logged_source_buckets = []
+
+    def factory(
+        source_bucketclass_dict=None,
+        logs_bucketclass_dict=None,
+        target_bucketclass_dict=None,
+        sync_deletions=True,
+        logs_prefix="src-logs/",
+    ):
+        """
+        Create a NooBaa-to-NooBaa log-based replication setup: a source data bucket,
+        a bucket that wraps it via a self-ref-mcg namespacestore, a logs bucket and a
+        target bucket, with bucket logging on the data bucket and a NooBaa log-based
+        replication policy on the wrapping bucket.
+
+        Args:
+            source_bucketclass_dict (dict|None): A bucketclass dict (as accepted by
+                bucket_factory) for the source data bucket. The only hard requirement
+                is that it is an OBC, so it is operator-owned and its owner matches the
+                logs and wrapping buckets; the backing type (backingstore or
+                namespacestore) is not constrained by the ownership checks, though only
+                backingstore-backed data buckets have been exercised so far. When None,
+                a plain CLI OBC on the default backingstore is used.
+            logs_bucketclass_dict (dict|None): A bucketclass dict for the logs bucket,
+                which must be a backingstore-backed OBC. When None, a plain CLI OBC on
+                the default backingstore is used.
+            target_bucketclass_dict (dict|None): A bucketclass dict for the target
+                bucket. When None, an OC bucket on the default bucketclass is used.
+            sync_deletions (bool): Whether to enable deletion-sync on the replication rule.
+            logs_prefix (str): Prefix of the log objects, used both in the bucket
+                logging config and in the replication policy.
+
+        Returns:
+            NbToNbLogReplicationSetup: The created setup.
+
+        """
+        data_bucket = (
+            bucket_factory(interface="CLI")[0]
+            if source_bucketclass_dict is None
+            else bucket_factory(bucketclass=source_bucketclass_dict)[0]
+        )
+        logs_bucket = (
+            bucket_factory(interface="CLI")[0]
+            if logs_bucketclass_dict is None
+            else bucket_factory(bucketclass=logs_bucketclass_dict)[0]
+        )
+        target_bucket = (
+            bucket_factory(interface="OC")[0]
+            if target_bucketclass_dict is None
+            else bucket_factory(bucketclass=target_bucketclass_dict)[0]
+        )
+
+        # Enable bucket logging on the data bucket - the one that receives the
+        # writes - pointing it at the logs bucket.
+        blm.put_bucket_logging(data_bucket.name, logs_bucket.name, prefix=logs_prefix)
+        logged_source_buckets.append(data_bucket.name)
+
+        # The replication policy is set on the wrapping bucket, which is created over
+        # a self-ref-mcg namespacestore that targets the data bucket.
+        replication_policy = NoobaaLogBasedReplicationPolicy(
+            destination_bucket=target_bucket.name,
+            sync_deletions=sync_deletions,
+            logs_bucket=logs_bucket.name,
+            logs_location_prefix=logs_prefix,
+        )
+        source_ns_bucket = bucket_factory(
+            bucketclass={
+                "interface": "OC",
+                "namespace_policy_dict": {
+                    "type": "Single",
+                    "namespacestore_dict": {
+                        constants.SELF_REF_MCG_PLATFORM: [(1, data_bucket.name)]
+                    },
+                },
+            },
+            replication_policy=replication_policy,
+        )[0]
+
+        return NbToNbLogReplicationSetup(
+            data_bucket.name, source_ns_bucket, logs_bucket, target_bucket
+        )
+
+    def finalizer():
+        for source_bucket_name in logged_source_buckets:
+            blm.remove_bucket_logging(source_bucket_name)
+
+    request.addfinalizer(finalizer)
+
+    return factory
