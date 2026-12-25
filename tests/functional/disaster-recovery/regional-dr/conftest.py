@@ -221,7 +221,9 @@ def cnv_custom_storage_class(
         4. Create a new DRPolicy on the ACM hub by cloning the existing policy's
            spec with a new name
         5. Wait for the new DRPolicy to reach Validated status
-        6. Wait for the new DRPolicy's peerClasses to include the custom SC
+        6. Wait for the new DRPolicy's peerClasses entry for the custom SC to be
+           grouping-ready (grouping=true and a non-empty groupreplicationID),
+           so the VRG is built from a grouping-capable peerClass
 
     Teardown flow:
         1. Delete the custom DRPolicy from ACM hub
@@ -427,8 +429,17 @@ def cnv_custom_storage_class(
                 break
 
         log.test_step(
-            f"Wait for DRPolicy {dr_policy_name} peerClasses" f" to include {sc_name}"
+            f"Wait for DRPolicy {dr_policy_name} peerClasses entry for {sc_name}"
+            " to be grouping-ready"
         )
+        # Waiting only for the SC name to appear in peerClasses is not a
+        # sufficient gate. Ramen first publishes the entry with just a
+        # replicationID, and only marks it grouping:true once ocs-client-operator
+        # has created the VolumeGroupReplicationClass for the custom pool. A VRG
+        # built from the earlier non-grouping entry never gets a
+        # VolumeGroupReplication, so workload deployment verification times out
+        # waiting for one. Gate on the grouping fields the workload actually
+        # needs, not on name presence.
         for sample in TimeoutSampler(600, 10, drpolicy_ocp.get, dr_policy_name):
             peer_classes = (
                 sample.get("status", {}).get("async", {}).get("peerClasses", [])
@@ -437,11 +448,25 @@ def cnv_custom_storage_class(
             log.info(
                 f"DRPolicy {dr_policy_name}" f" peerClasses SCs: {sc_names_in_policy}"
             )
-            if sc_name in sc_names_in_policy:
+            custom_pc = next(
+                (pc for pc in peer_classes if pc.get("storageClassName") == sc_name),
+                None,
+            )
+            if not custom_pc:
+                continue
+            group_replication_id = custom_pc.get("groupreplicationID")
+            if custom_pc.get("grouping", False) and group_replication_id:
                 log.info(
-                    f"DRPolicy {dr_policy_name}" f" peerClasses now includes {sc_name}"
+                    f"DRPolicy {dr_policy_name} peerClass for {sc_name} is"
+                    f" grouping-ready with groupreplicationID"
+                    f" {group_replication_id}"
                 )
                 break
+            log.info(
+                f"DRPolicy {dr_policy_name} peerClass for {sc_name} not yet"
+                f" grouping-ready (grouping={custom_pc.get('grouping', False)},"
+                f" groupreplicationID={group_replication_id}); waiting"
+            )
 
         log.test_step(
             "Validate groupreplicationID values across default and custom SCs"
