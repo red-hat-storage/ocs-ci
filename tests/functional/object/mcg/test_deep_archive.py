@@ -43,13 +43,15 @@ class TestDeepArchive(MCGTest):
     @pytest.fixture(scope="class", autouse=True)
     def enable_archive_config(
         self,
-        add_env_vars_to_noobaa_core_class,
+        add_env_vars_to_noobaa_config_class,
         add_env_vars_to_noobaa_endpoint_class,
     ):
         """
         Configure NooBaa for archive testing
 
-        On core:
+        On the shared noobaa-config ConfigMap (loaded by every NooBaa pod,
+        including the noobaa-bg-workers pod that runs the RestoreWorker from
+        ODF 5.1):
         NSFS_GLACIER_ENABLED - enables Glacier storage class in RestoreWorker
         ARCHIVE_TARGET_BUCKET_CHECK_ENABLED - bypasses IBM Deep Archive validation on the archive NSS
         RESTORE_WORKER_EMPTY_DELAY - reduces the RestoreWorker polling interval from 15min to 30s
@@ -58,11 +60,12 @@ class TestDeepArchive(MCGTest):
             (used while no archive-policy bucket exists yet; without this the worker can stay
             asleep for up to an hour and the first restore never completes in time)
 
-        On endpoint:
+        On endpoint (patched directly, as the S3 data path env is not sourced
+        from the noobaa-config ConfigMap):
         NSFS_GLACIER_ENABLED - enables Glacier storage class for S3 data path (PutObject, RestoreObject)
 
         """
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config_class(
             [
                 (constants.NSFS_GLACIER_ENABLED, "true"),
                 (constants.ARCHIVE_TARGET_BUCKET_CHECK_ENABLED, "false"),

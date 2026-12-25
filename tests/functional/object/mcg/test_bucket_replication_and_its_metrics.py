@@ -38,17 +38,23 @@ class TestReplicationAndItsMetrics(MCGTest):
     """
 
     @pytest.fixture(scope="class", autouse=True)
-    def reduce_replication_delay_setup(self, add_env_vars_to_noobaa_core_class):
+    def reduce_replication_delay_setup(self, add_env_vars_to_noobaa_config_class):
         """
         A fixture to reduce the replication delay to one minute.
+
+        From ODF 5.1 the replication scanner runs in the noobaa-bg-workers pod,
+        not noobaa-core. Setting the delay on the shared noobaa-config ConfigMap
+        reaches every NooBaa pod, so it applies wherever the scanner runs.
+
         Args:
-            new_delay_in_milliseconds (function): A function to add env vars to the noobaa-core pod
+            add_env_vars_to_noobaa_config_class (function): A function to add env vars to the
+                noobaa-config configmap
         """
         new_delay_in_milliseconds = 60 * 1000
         new_env_var_tuples = [
             (constants.BUCKET_REPLICATOR_DELAY_PARAM, new_delay_in_milliseconds),
         ]
-        add_env_vars_to_noobaa_core_class(new_env_var_tuples)
+        add_env_vars_to_noobaa_config_class(new_env_var_tuples)
 
     @tier2
     @polarion_id("OCS-6916")
