@@ -158,6 +158,8 @@ class ROSAOCP(BaseOCPDeployment):
 
         """
         try:
+            rosa.login()
+            ocm.login()
             aws = AWSUtil()
             rosa_hcp = config.ENV_DATA.get("platform") == constants.ROSA_HCP_PLATFORM
             oidc_config_id = (
