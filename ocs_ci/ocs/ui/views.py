@@ -2103,6 +2103,78 @@ acm_configuration_5_0 = {
         "button[data-test-id='modal-initiate-action']",
         By.CSS_SELECTOR,
     ),
+    # Create ApplicationSet - Pull model wizard
+    "create-application-btn": (
+        "//button[@id='application-create']",
+        By.XPATH,
+    ),
+    "create-appset-pull-model": (
+        "//button[@id='create-argo-pull-model']",
+        By.XPATH,
+    ),
+    "appset-wizard-name-input": (
+        "//input[@id='ApplicationSet.metadata.name;id=name']",
+        By.XPATH,
+    ),
+    "appset-wizard-argo-server-dropdown": (
+        "//input[@aria-label='Select the Argo server']",
+        By.XPATH,
+    ),
+    "appset-wizard-dropdown-option": (
+        "//button[contains(@class,'c-menu__item')][contains(.,'{}')]",
+        By.XPATH,
+    ),
+    "appset-wizard-submit-btn": (
+        "//button[span[normalize-space()='Submit']]",
+        By.XPATH,
+    ),
+    "appset-wizard-git-source": (
+        "//div[contains(@class,'c-card') and contains(@class,'m-selectable')]"
+        "[.//text()[normalize-space()='Use a Git repository']]",
+        By.XPATH,
+    ),
+    "appset-wizard-git-url-input": (
+        "//input[@placeholder='Enter or select a Git URL']",
+        By.XPATH,
+    ),
+    "appset-wizard-git-revision-input": (
+        "//input[@placeholder='Enter or select a tracking revision']",
+        By.XPATH,
+    ),
+    "appset-wizard-git-path-input": (
+        "//input[@placeholder='Enter or select a repository path']",
+        By.XPATH,
+    ),
+    "appset-wizard-remote-namespace-input": (
+        "//input[@id='ApplicationSet.spec.template.spec.destination.namespace;id=destination']",
+        By.XPATH,
+    ),
+    "appset-wizard-cluster-set-dropdown": (
+        "//input[@placeholder='Select the cluster sets']",
+        By.XPATH,
+    ),
+    "appset-wizard-cluster-set-option": (
+        "//button[@role='option' and contains(@class,'c-menu__item')][contains(.,'{}')]",
+        By.XPATH,
+    ),
+    "appset-wizard-label-dropdown": (
+        "(//span[normalize-space()='Label expressions']/following::button"
+        "[contains(@class,'c-menu-toggle')])[1]",
+        By.XPATH,
+    ),
+    "appset-wizard-operator-dropdown": (
+        "(//span[normalize-space()='Label expressions']/following::button"
+        "[contains(@class,'c-menu-toggle')])[2]",
+        By.XPATH,
+    ),
+    "appset-wizard-values-input": (
+        "//input[@placeholder='Select the values']",
+        By.XPATH,
+    ),
+    "appset-wizard-label-option": (
+        "//button[@role='option' and @id='{}']",
+        By.XPATH,
+    ),
 }
 
 add_capacity = {
