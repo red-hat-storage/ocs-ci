@@ -169,6 +169,159 @@ class DRPC(OCP):
         )
         return last_kubeobject_protection_time
 
+    def get_dryrun_annotation(self):
+        """
+        Return the current value of the test-failover-dryrun annotation on this
+        DRPC, or None if the annotation is absent.
+
+        Returns:
+            str | None: "true" when dryRun is active, None when the annotation
+                        has been removed (i.e. after revert/promote completes).
+        """
+        annotations = self.get().get("metadata", {}).get("annotations", {}) or {}
+        return annotations.get(constants.DRPC_TEST_FAILOVER_DRYRUN_ANNOTATION)
+
+    def get_pre_dryrun_state(self):
+        """
+        Read the last-action and last-app-deployment-cluster annotations that
+        describe this DRPC's current DR state.
+
+        These must be captured BEFORE a dryRun failover is triggered. While a
+        dryRun is in progress Ramen reports both annotations as empty, so a
+        read taken at abort time yields the "Deployed" rollback patch even for
+        a workload that was actually FailedOver or Relocated — which aborts
+        into a real DR action instead of a rollback.
+
+        Returns:
+            tuple: (last_action, last_app_deployment_cluster). Both are str and
+                may be empty, which legitimately means the Deployed state.
+
+        """
+        annotations = self.get().get("metadata", {}).get("annotations", {}) or {}
+        last_action = annotations.get(constants.DRPC_LAST_ACTION_ANNOTATION, "")
+        last_app_deployment_cluster = annotations.get(
+            constants.DRPC_LAST_APP_DEPLOYMENT_CLUSTER_ANNOTATION, ""
+        )
+        logger.info(
+            f"DRPC '{self.resource_name}': last-action={last_action!r}, "
+            f"last-app-deployment-cluster={last_app_deployment_cluster!r}"
+        )
+        return last_action, last_app_deployment_cluster
+
+    def log_drpc_spec_fields(self, context=""):
+        """
+        Read back and log the DRPC spec fields that drive a DR action, so a
+        patch can be confirmed to have landed as intended.
+
+        Args:
+            context (str): Short description of the patch just applied, used
+                to label the log line (e.g. "after dryRun trigger")
+
+        Returns:
+            dict: action, failoverCluster, preferredCluster and dryRun as
+                currently set on the DRPC. A field absent from the spec is
+                reported as None.
+
+        """
+        spec = self.get().get("spec", {}) or {}
+        fields = {
+            "action": spec.get("action"),
+            "failoverCluster": spec.get("failoverCluster"),
+            "preferredCluster": spec.get("preferredCluster"),
+            "dryRun": spec.get("dryRun"),
+        }
+        logger.info(
+            f"DRPC '{self.resource_name}' spec {context}: "
+            f"action={fields['action']!r}, "
+            f"failoverCluster={fields['failoverCluster']!r}, "
+            f"preferredCluster={fields['preferredCluster']!r}, "
+            f"dryRun={fields['dryRun']!r}"
+        )
+        return fields
+
+    def get_abort_dryrun_patch(
+        self, last_action=None, last_app_deployment_cluster=None
+    ):
+        """
+        Build and return the correct DRPC merge-patch string to abort a dryRun
+        failover, based on the last-action and last-app-deployment-cluster
+        annotations recorded on this DRPC before dryRun was triggered.
+
+        Abort rules (from the dryRun design spec §5.5):
+          - last-action = ""  / absent (Deployed state):
+                {"spec":{"action":null,"failoverCluster":null,"dryRun":false}}
+          - last-action = "Failover":
+                {"spec":{"action":"Failover",
+                         "failoverCluster":"<last-app-deployment-cluster>",
+                         "dryRun":false}}
+          - last-action = "Relocate":
+                {"spec":{"action":"Relocate",
+                         "preferredCluster":"<last-app-deployment-cluster>",
+                         "dryRun":false}}
+
+        Args:
+            last_action (str): Value of the last-action annotation captured
+                before dryRun was triggered. When None, the annotation is read
+                from the DRPC now, which is only correct while no dryRun is in
+                progress (see get_pre_dryrun_state).
+            last_app_deployment_cluster (str): Value of the last-app-deployment-cluster
+                annotation captured before dryRun was triggered.
+
+        Returns:
+            str: JSON merge-patch string ready to pass to drpc_obj.patch()
+
+        Raises:
+            AssertionError: If last-action names a DR action but no
+                last-app-deployment-cluster is available to roll back to
+
+        """
+        if last_action is None or last_app_deployment_cluster is None:
+            last_action, last_app_deployment_cluster = self.get_pre_dryrun_state()
+        else:
+            logger.info(
+                f"DRPC '{self.resource_name}': using captured "
+                f"last-action={last_action!r}, "
+                f"last-app-deployment-cluster={last_app_deployment_cluster!r}"
+            )
+        assert last_app_deployment_cluster or last_action not in (
+            constants.ACTION_FAILOVER,
+            constants.ACTION_RELOCATE,
+        ), (
+            f"DRPC '{self.resource_name}': last-action={last_action!r} but "
+            f"last-app-deployment-cluster is empty — cannot build an abort "
+            f"patch without knowing which cluster to roll back to"
+        )
+        if last_action == constants.ACTION_FAILOVER:
+            logger.info(
+                f"DRPC '{self.resource_name}': FailedOver pre-state — rolling back "
+                f"with action={constants.ACTION_FAILOVER!r}, "
+                f"failoverCluster={last_app_deployment_cluster!r}"
+            )
+            return (
+                f'{{"spec":{{"action":"{constants.ACTION_FAILOVER}",'
+                f'"failoverCluster":"{last_app_deployment_cluster}",'
+                f'"dryRun":false}}}}'
+            )
+        elif last_action == constants.ACTION_RELOCATE:
+            logger.info(
+                f"DRPC '{self.resource_name}': Relocated pre-state — rolling back "
+                f"with action={constants.ACTION_RELOCATE!r}, "
+                f"preferredCluster={last_app_deployment_cluster!r}"
+            )
+            return (
+                f'{{"spec":{{"action":"{constants.ACTION_RELOCATE}",'
+                f'"preferredCluster":"{last_app_deployment_cluster}",'
+                f'"dryRun":false}}}}'
+            )
+        else:
+            # Deployed state — clear action and failoverCluster entirely
+            logger.info(
+                f"DRPC '{self.resource_name}': Deployed pre-state "
+                f"(last-action={last_action!r}) — rolling back with "
+                f"action=null, failoverCluster=null"
+            )
+            return '{"spec":{"action":null,"failoverCluster":null,"dryRun":false}}'
+
 
 def get_drpc_name(namespace, switch_ctx=None):
     """
