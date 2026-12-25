@@ -1092,6 +1092,9 @@ NOOBAA_BG_WORKERS_CONTAINER = "bg-workers"
 NOOBAA_CORE_CONTAINER = "core"
 NOOBAA_DB_POSTGRES_CONTAINER = "postgres"
 
+# Noobaa operator secret, holds the auth token used for mgmt RPC calls
+NOOBAA_OPERATOR_SECRET = "noobaa-operator"
+
 # Noobaa db secret
 NOOBAA_DB_SECRET = "noobaa-db-pg-cluster-app"
 # CNPG (CloudNativePG) metadata DB that NooBaa is wired to.
