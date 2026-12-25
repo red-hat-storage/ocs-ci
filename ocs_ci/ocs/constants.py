@@ -3079,6 +3079,8 @@ FLEXY_ENV_FILE_UPDATED_PATH = os.path.join(
 )
 REGISTRY_SVC = "registry.ci.openshift.org/ocp/release"
 REGISTRY_SVC_V5 = "registry.ci.openshift.org/ocp/release-5"
+# CI registry hosting the nightly builds, those images are not signed
+CI_RELEASE_REGISTRY = "registry.ci.openshift.org"
 # GA release repo on quay. Unlike the CI registry (which splits 4.x -> release
 # and 5.x -> release-5), quay hosts both 4.x and 5.x GA payloads in this single
 # repo, tagged with the version + arch suffix (e.g. 4.18.56-x86_64, 5.0.1-x86_64).
