@@ -2363,6 +2363,25 @@ def exec_ceph_osd_tree_with_retry():
     return ct_pod.exec_ceph_cmd(ceph_cmd="ceph osd tree")
 
 
+def verify_osd_under_node_in_osd_tree(osd_id, node_name):
+    """
+    Verify that the OSD is located under the node in the ceph osd tree.
+
+    Args:
+        osd_id (int): The OSD ID
+        node_name (str): The expected node name
+
+    Raises:
+        AssertionError: If the OSD is not found under the node in the ceph osd tree
+
+    """
+    tree_nodes = exec_ceph_osd_tree_with_retry()["nodes"]
+    assert any(
+        tree_node["name"] == node_name and osd_id in tree_node.get("children", [])
+        for tree_node in tree_nodes
+    ), f"OSD {osd_id} not found under node {node_name} in ceph osd tree"
+
+
 def check_ceph_osd_tree():
     """
     Checks whether an OSD tree is created/modified correctly.

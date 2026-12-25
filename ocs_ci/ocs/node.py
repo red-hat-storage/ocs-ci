@@ -2747,6 +2747,21 @@ def get_node_internal_ip(node_obj):
     return None
 
 
+def get_node_boot_id(node_name):
+    """
+    Get the current bootID of a node. The bootID changes when the node reboots.
+
+    Args:
+        node_name (str): The node name
+
+    Returns:
+        str: The node bootID
+
+    """
+    node_data = OCP(kind=constants.NODE).get(node_name)
+    return node_data["status"]["nodeInfo"]["bootID"]
+
+
 def check_node_ip_equal_to_associated_pods_ips(node_obj):
     """
     Check that the node ip is equal to the pods ips associated with the node.
