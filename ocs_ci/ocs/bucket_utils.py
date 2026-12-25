@@ -4867,3 +4867,182 @@ def wait_for_mcg_namespacestore_not_in_use(
         if not in_use:
             logger.info(f"Namespacestore '{namespacestore_name}' is no longer IN_USE")
             return
+
+
+def get_bucket_id(bucket_name):
+    """
+    Get the NooBaa internal id of a bucket.
+
+    Args:
+        bucket_name (str): Name of the bucket
+
+    Returns:
+        str: The bucket id
+
+    Raises:
+        UnexpectedBehaviour: If the bucket is not found
+
+    """
+    rows = exec_nb_db_query(
+        f"SELECT _id FROM buckets WHERE data->>'name'='{bucket_name}' "
+        "AND data->>'deleted' IS NULL"
+    )
+    if not rows or not rows[0].strip():
+        raise UnexpectedBehaviour(f"No live bucket named {bucket_name} was found")
+    return rows[0].strip()
+
+
+def get_bucket_quota_mode(bucket_name):
+    """
+    Get the quota enforcement mode of a bucket.
+
+    Args:
+        bucket_name (str): Name of the bucket
+
+    Returns:
+        str: constants.QUOTA_MODE_STRICT, or None when the bucket has no mode set,
+            which means the default asynchronous enforcement
+
+    """
+    rows = exec_nb_db_query(
+        f"SELECT data->'quota'->>'mode' FROM buckets "
+        f"WHERE data->>'name'='{bucket_name}' AND data->>'deleted' IS NULL"
+    )
+    mode = rows[0].strip() if rows else ""
+    return mode or None
+
+
+def get_quota_usage(bucket_name, bucket_id=None):
+    """
+    Read the live strict quota counter of a bucket from the quotausages table.
+
+    The counter is sharded, and a single shard may legitimately hold a negative
+    value, so only the sum is meaningful. Callers must never assert on a shard.
+
+    Args:
+        bucket_name (str): Name of the bucket
+        bucket_id (str): The bucket id, to save a query when it is already known
+
+    Returns:
+        tuple: (used_bytes, used_objects), both 0 when the bucket has no rows
+
+    """
+    bucket_id = bucket_id or get_bucket_id(bucket_name)
+    rows = exec_nb_db_query(
+        "SELECT COALESCE(SUM(used_bytes), 0), COALESCE(SUM(used_objects), 0) "
+        f"FROM quotausages WHERE scope_type='{constants.QUOTA_SCOPE_BUCKET}' "
+        f"AND scope_id='{bucket_id}'"
+    )
+    used_bytes, used_objects = rows[0].split("|")
+    return int(used_bytes), int(used_objects)
+
+
+def get_quota_usage_shards(bucket_name, bucket_id=None):
+    """
+    Read the per-shard strict quota rows of a bucket, for failure messages.
+
+    Args:
+        bucket_name (str): Name of the bucket
+        bucket_id (str): The bucket id, to save a query when it is already known
+
+    Returns:
+        list of str: One "shard | used_bytes | used_objects" row per shard
+
+    """
+    bucket_id = bucket_id or get_bucket_id(bucket_name)
+    return exec_nb_db_query(
+        "SELECT shard, used_bytes, used_objects FROM quotausages "
+        f"WHERE scope_type='{constants.QUOTA_SCOPE_BUCKET}' "
+        f"AND scope_id='{bucket_id}' ORDER BY shard"
+    )
+
+
+def verify_quota_usage(bucket_name, expected_bytes, expected_objects, bucket_id=None):
+    """
+    Assert that the live quota counter holds the expected totals.
+
+    Args:
+        bucket_name (str): Name of the bucket
+        expected_bytes (int): Expected summed used_bytes
+        expected_objects (int): Expected summed used_objects
+        bucket_id (str): The bucket id, to save a query when it is already known
+
+    Raises:
+        AssertionError: If either total differs from the expectation
+
+    """
+    bucket_id = bucket_id or get_bucket_id(bucket_name)
+    used_bytes, used_objects = get_quota_usage(bucket_name, bucket_id)
+    assert (used_bytes, used_objects) == (expected_bytes, expected_objects), (
+        f"Quota counter of {bucket_name} is {used_bytes}|{used_objects}, "
+        f"expected {expected_bytes}|{expected_objects}. "
+        f"Per shard: {get_quota_usage_shards(bucket_name, bucket_id)}"
+    )
+
+
+def verify_quota_counter_matches_bucket(s3_obj, bucket_name, bucket_id=None):
+    """
+    Assert that the live quota counter matches what the bucket really holds.
+
+    Every version counts as an object and a delete marker counts as an object
+    with no bytes, so the bucket is listed with all of its versions.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucket_name (str): Name of the bucket
+        bucket_id (str): The bucket id, to save a query when it is already known
+
+    Raises:
+        AssertionError: If the counter and the bucket disagree
+
+    """
+    versions, delete_markers = [], []
+    paginator = s3_obj.s3_client.get_paginator("list_object_versions")
+    for page in paginator.paginate(Bucket=bucket_name):
+        versions.extend(page.get("Versions", []))
+        delete_markers.extend(page.get("DeleteMarkers", []))
+
+    expected_bytes = sum(version["Size"] for version in versions)
+    expected_objects = len(versions) + len(delete_markers)
+    logger.info(
+        f"Auditing {bucket_name}: {expected_bytes} bytes in {len(versions)} versions "
+        f"and {len(delete_markers)} delete markers"
+    )
+    verify_quota_usage(bucket_name, expected_bytes, expected_objects, bucket_id)
+
+
+def put_object_expect_quota_exceeded(s3_obj, bucket_name, object_key, data):
+    """
+    Upload an object that the strict quota must refuse.
+
+    s3_put_object retries on ClientError, which both hides the refusal and costs
+    a minute per call, so the boto3 client is driven directly here.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucket_name (str): Name of the bucket
+        object_key (str): Unique object identifier
+        data (bytes|str): Content to attempt to write
+
+    Raises:
+        AssertionError: If the upload succeeds, or is refused with the wrong
+            status or error code. A strict bucket must never answer with the
+            asynchronous quota's 409 ObjectQuotaExceeded.
+
+    """
+    try:
+        s3_obj.s3_client.put_object(Bucket=bucket_name, Key=object_key, Body=data)
+    except boto3exception.ClientError as client_error:
+        response = client_error.response
+        status = response["ResponseMetadata"]["HTTPStatusCode"]
+        code = response["Error"]["Code"]
+        assert (status, code) == (403, constants.S3_ERROR_QUOTA_EXCEEDED), (
+            f"Upload of {object_key} to {bucket_name} was refused with "
+            f"{status} {code}, expected 403 {constants.S3_ERROR_QUOTA_EXCEEDED}"
+        )
+        logger.info(f"Upload of {object_key} was refused with 403 {code}, as expected")
+        return
+    assert False, (
+        f"Upload of {object_key} to {bucket_name} succeeded, but the strict quota "
+        "should have refused it"
+    )
