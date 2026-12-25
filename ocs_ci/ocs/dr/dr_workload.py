@@ -40,7 +40,6 @@ from ocs_ci.ocs.resources.drpc import DRPC
 
 from ocs_ci.ocs.utils import (
     get_primary_cluster_config,
-    get_active_acm_index,
     get_non_acm_cluster_config,
     get_non_acm_cluster_and_non_provider_cluster_config,
 )
@@ -97,9 +96,7 @@ class BusyBox(DRWorkload):
         workload_repo_branch = config.ENV_DATA["dr_workload_repo_branch"]
         workload_repo_login = config.ENV_DATA.get("dr_workload_repo_login")
         if workload_repo_login:
-            workload_repo_login = config.clusters[get_active_acm_index()].AUTH[
-                "ibm_hci"
-            ]["github_token"]
+            workload_repo_login = dr_helpers.get_workload_repo_clone_token()
         super().__init__(
             "busybox", workload_repo_url, workload_repo_branch, workload_repo_login
         )
@@ -330,9 +327,7 @@ class BusyBox(DRWorkload):
                     "apps.open-cluster-management.io/serving-channel"
                 ] = "true"
                 sub_app_private_repo_secret["data"]["accessToken"] = base64.b64encode(
-                    config.clusters[get_active_acm_index()]
-                    .AUTH["ibm_hci"]["github_token"]
-                    .encode()
+                    dr_helpers.get_workload_repo_token().encode()
                 ).decode()
             subscription_app_yaml_data = templating.load_yaml(
                 self.subscription_app_file
@@ -792,9 +787,7 @@ class BusyBox_AppSet(DRWorkload):
         workload_repo_branch = config.ENV_DATA["dr_workload_repo_branch"]
         workload_repo_login = config.ENV_DATA.get("dr_workload_repo_login")
         if workload_repo_login:
-            workload_repo_login = config.clusters[get_active_acm_index()].AUTH[
-                "ibm_hci"
-            ]["github_token"]
+            workload_repo_login = dr_helpers.get_workload_repo_clone_token()
         super().__init__(
             "busybox", workload_repo_url, workload_repo_branch, workload_repo_login
         )
@@ -1166,9 +1159,7 @@ class CnvWorkload(DRWorkload):
         workload_repo_branch = config.ENV_DATA["dr_workload_repo_branch"]
         workload_repo_login = config.ENV_DATA.get("dr_workload_repo_login")
         if workload_repo_login:
-            workload_repo_login = config.clusters[get_active_acm_index()].AUTH[
-                "ibm_hci"
-            ]["github_token"]
+            workload_repo_login = dr_helpers.get_workload_repo_clone_token()
         super().__init__(
             "cnv", workload_repo_url, workload_repo_branch, workload_repo_login
         )
@@ -1309,9 +1300,7 @@ class CnvWorkload(DRWorkload):
                     "apps.open-cluster-management.io/serving-channel"
                 ] = "true"
                 cnv_sub_private_repo_secret["data"]["accessToken"] = base64.b64encode(
-                    config.clusters[get_active_acm_index()]
-                    .AUTH["ibm_hci"]["github_token"]
-                    .encode()
+                    dr_helpers.get_workload_repo_token().encode()
                 ).decode()
                 channel_yaml_data_load.append(cnv_sub_private_repo_secret)
             templating.dump_data_to_temp_yaml(
@@ -1676,9 +1665,7 @@ class BusyboxDiscoveredApps(DRWorkload):
         workload_repo_branch = config.ENV_DATA["dr_workload_repo_branch"]
         workload_repo_login = config.ENV_DATA.get("dr_workload_repo_login")
         if workload_repo_login:
-            workload_repo_login = config.clusters[get_active_acm_index()].AUTH[
-                "ibm_hci"
-            ]["github_token"]
+            workload_repo_login = dr_helpers.get_workload_repo_clone_token()
         super().__init__(
             "busybox", workload_repo_url, workload_repo_branch, workload_repo_login
         )
@@ -2163,9 +2150,7 @@ class CnvWorkloadDiscoveredApps(DRWorkload):
         workload_repo_branch = config.ENV_DATA["dr_workload_repo_branch"]
         workload_repo_login = config.ENV_DATA.get("dr_workload_repo_login")
         if workload_repo_login:
-            workload_repo_login = config.clusters[get_active_acm_index()].AUTH[
-                "ibm_hci"
-            ]["github_token"]
+            workload_repo_login = dr_helpers.get_workload_repo_clone_token()
         super().__init__(
             "cnv", workload_repo_url, workload_repo_branch, workload_repo_login
         )

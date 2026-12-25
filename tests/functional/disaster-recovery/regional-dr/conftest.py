@@ -22,8 +22,9 @@ from ocs_ci.utility.utils import (
 )
 from ocs_ci.helpers.dr_helpers import (
     apply_itms_to_managed_clusters,
-    create_gitops_private_repo_secret,
+    ensure_gitops_private_repo_secret,
     generate_rdr_mirror_images,
+    refresh_private_repo_sub_secrets,
 )
 from ocs_ci.ocs.exceptions import (
     CommandFailed,
@@ -179,21 +180,19 @@ def check_gitops_secret_offline_mode():
     if config.MULTICLUSTER.get("multicluster_mode") != constants.RDR_MODE:
         return
     if config.ENV_DATA.get("dr_workload_repo_login"):
-        original_index = config.cur_index
-        try:
-            for cluster_index in range(config.nclusters):
-                config.switch_ctx(cluster_index)
-                try:
-                    OCP(
-                        kind=constants.SECRET,
-                        namespace=constants.GITOPS_NAMESPACE,
-                        resource_name=constants.GITOPS_PRIVATE_REPO_SECRET,
-                    ).get()
-                except (CommandFailed, FileNotFoundError):
-                    log.info("Secret not found creating New one")
-                    create_gitops_private_repo_secret()
-        finally:
-            config.switch_ctx(original_index)
+        ensure_gitops_private_repo_secret()
+
+
+@pytest.fixture(autouse=True)
+def refresh_sub_private_repo_secrets():
+    """
+    Replace the expired GitHub App token in the ACM subscription private repo
+    secrets before every test, as the installation token is valid for 1 hour only
+    """
+    if config.MULTICLUSTER.get("multicluster_mode") != constants.RDR_MODE:
+        return
+    if config.ENV_DATA.get("dr_workload_repo_login"):
+        refresh_private_repo_sub_secrets()
 
 
 @pytest.fixture()

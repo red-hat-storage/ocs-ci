@@ -69,6 +69,7 @@ from ocs_ci.ocs.exceptions import (
     ClusterNotInSTSModeException,
 )
 from ocs_ci.utility import version as version_module
+from ocs_ci.utility.github_app import get_github_app_token
 from ocs_ci.utility.flexy import load_cluster_info
 from ocs_ci.utility.retry import retry
 from ocs_ci.utility.jira import JiraHelper
@@ -4290,6 +4291,34 @@ def clone_repo(
             exec_cmd(f"git sparse-checkout set {sparse_paths}", cwd=location)
     else:
         log.info("Repository already cloned at %s, skipping clone", location)
+        if clone_token:
+            # The origin URL stored by the first clone holds a token that may have
+            # expired (e.g. GitHub App tokens are valid for 1 hour). Refresh it
+            # only if the checkout belongs to the requested repository.
+            origin_url = (
+                exec_cmd("git remote get-url origin", cwd=location)
+                .stdout.decode()
+                .strip()
+            )
+            origin_url = re.sub(r"^(https?://)[^@/]+@", r"\1", origin_url)
+
+            def _normalize(repo_url):
+                repo_url = repo_url.rstrip("/")
+                return repo_url[:-4] if repo_url.endswith(".git") else repo_url
+
+            if _normalize(origin_url) == _normalize(url):
+                log.info("Updating the origin credentials of the cloned repository")
+                authed_url = url.replace("https://", f"https://{clone_token}@")
+                exec_cmd(
+                    f"git remote set-url origin {authed_url}",
+                    secrets=[clone_token],
+                    cwd=location,
+                )
+            else:
+                log.warning(
+                    f"The repository at {location} has origin {origin_url}, "
+                    f"which is not the requested {url}, origin is not updated"
+                )
         log.info("Fetching latest changes from repository")
         exec_cmd("git fetch --all", cwd=location, timeout=timeout)
     log.info("Checking out repository to specific branch: %s", branch)
@@ -7939,16 +7968,18 @@ def genereate_cred_file_rack():
         rack_config_url = github_config.get(
             "rack_config_url",
         )
-        github_token = github_config.get("github_token")
+        github_app_auth = config.AUTH.get("ibm_github")
 
-        # Prepare headers with authentication token if available
+        # Prepare headers with GitHub App installation token if available
         headers = {}
-        if github_token:
+        if github_app_auth:
+            github_token = get_github_app_token(rack_config_url, github_app_auth)
             headers["Authorization"] = f"token {github_token}"
-            log.info("Using GitHub personal access token for authentication")
+            log.info("Using GitHub App installation token for authentication")
         else:
             log.warning(
-                "No GitHub token found in auth.yaml, attempting unauthenticated request"
+                "No GitHub App configuration (ibm_github) found in auth.yaml, "
+                "attempting unauthenticated request"
             )
 
         response = requests.get(rack_config_url, headers=headers, timeout=30)
