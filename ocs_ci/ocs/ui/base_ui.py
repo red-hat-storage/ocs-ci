@@ -36,7 +36,7 @@ from ocs_ci.ocs.exceptions import (
     NotSupportedProxyConfiguration,
 )
 from ocs_ci.ocs.ocp import get_ocp_url
-from ocs_ci.ocs.ui.views import locators_for_current_ocp_version
+from ocs_ci.ocs.ui.views import locators_for_current_ocp_version, login as login_view
 from ocs_ci.utility.templating import Templating
 from ocs_ci.utility.retry import retry
 from ocs_ci.utility import version
@@ -1172,7 +1172,12 @@ def login_ui(console_url=None, username=None, password=None, otp_secret=None, **
     password_el.send_keys(password)
 
     logger.info("Username and password filled in, clicking Log in")
-    confirm_login_el = wait_for_element_to_be_clickable(login_loc["click_login"], 60)
+    # ROSA HCP uses the standard login button, not the 4.19+ co-login-button
+    if config.ENV_DATA.get("platform", "").lower() == constants.ROSA_HCP_PLATFORM:
+        click_login_locator = login_view["click_login"]
+    else:
+        click_login_locator = login_loc["click_login"]
+    confirm_login_el = wait_for_element_to_be_clickable(click_login_locator, 60)
     confirm_login_el.click()
 
     hci_platform_conf = (
