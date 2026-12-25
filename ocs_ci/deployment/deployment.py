@@ -212,6 +212,8 @@ from ocs_ci.utility.utils import (
     ceph_health_check_multi_storagecluster_external,
     get_acm_version,
     get_acm_mce_build_tag,
+    get_art_fbc_catsrc_image,
+    is_acm_mce_art_fbc_flow,
     get_infra_id,
     apply_oadp_workaround,
     mute_mon_netsplit,
@@ -3426,15 +3428,20 @@ class Deployment(object):
         acm_konflux_catsrc_yaml_data = templating.load_yaml(
             constants.ACM_CATALOGSOURCE_YAML
         )
-        if not config.ENV_DATA.get("acm_unreleased_image"):
-            acm_image_tag = get_acm_mce_build_tag(
-                constants.ACM_CATSRC_IMAGE, config.ENV_DATA.get("acm_version")
+        if is_acm_mce_art_fbc_flow():
+            acm_konflux_catsrc_yaml_data["spec"]["image"] = get_art_fbc_catsrc_image(
+                "acm"
             )
         else:
-            acm_image_tag = config.ENV_DATA.get("acm_unreleased_image")
-        acm_konflux_catsrc_yaml_data["spec"][
-            "image"
-        ] = f"{constants.ACM_CATSRC_IMAGE}:{acm_image_tag}"
+            if not config.ENV_DATA.get("acm_unreleased_image"):
+                acm_image_tag = get_acm_mce_build_tag(
+                    constants.ACM_CATSRC_IMAGE, config.ENV_DATA.get("acm_version")
+                )
+            else:
+                acm_image_tag = config.ENV_DATA.get("acm_unreleased_image")
+            acm_konflux_catsrc_yaml_data["spec"][
+                "image"
+            ] = f"{constants.ACM_CATSRC_IMAGE}:{acm_image_tag}"
 
         acm_konflux_catsrc_yaml_data_manifest = tempfile.NamedTemporaryFile(
             mode="w+",

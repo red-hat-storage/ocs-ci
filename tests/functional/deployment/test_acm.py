@@ -1,13 +1,17 @@
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.acm.acm import import_clusters_with_acm
 from ocs_ci.ocs.ocp import OCP
-from ocs_ci.framework.pytest_customization.marks import purple_squad
+from ocs_ci.framework.pytest_customization.marks import polarion_id, purple_squad
 from ocs_ci.framework.testlib import acm_import
 from ocs_ci.framework import config
 import logging
 
 from ocs_ci.utility import version
-from ocs_ci.utility.utils import run_cmd, wait_for_machineconfigpool_status
+from ocs_ci.utility.utils import (
+    is_acm_mce_art_fbc_flow,
+    run_cmd,
+    wait_for_machineconfigpool_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 @purple_squad
 @acm_import
+@polarion_id("OCS-0000")
 def test_acm_import():
     def apply_idms(cluster):
         index = cluster.MULTICLUSTER["multicluster_index"]
@@ -48,7 +53,11 @@ def test_acm_import():
             logger.info(f"[{cluster_name}] Waiting for MachineConfigPool to be updated")
             wait_for_machineconfigpool_status(node_type="all")
 
-    if version.compare_versions(f"{config.ENV_DATA.get('acm_version')} >= 2.14"):
+    if is_acm_mce_art_fbc_flow():
+        # acm-art-mirror IDMS (instead of acm-idms) is applied on all ACM and imported
+        # clusters by import_clusters_with_acm()
+        logger.info("ART FBC flow is used, skipping creation of acm-idms")
+    elif version.compare_versions(f"{config.ENV_DATA.get('acm_version')} >= 2.14"):
         clusters_applied_idms = []
         # Step 1: Apply IDMS to all clusters
         for cluster in config.clusters:

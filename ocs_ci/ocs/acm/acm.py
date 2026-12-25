@@ -66,6 +66,9 @@ from ocs_ci.utility import templating
 from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.helpers.helpers import create_project
 from ocs_ci.utility.decorators import switch_to_orig_index_at_last
+from ocs_ci.utility.multicluster import (
+    apply_acm_art_fbc_idms_to_acm_and_imported_clusters,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1448,6 +1451,9 @@ def import_clusters_with_acm():
             clusters = clusters + ((cluster_name, kubeconfig_of_cluster),)
 
     verify_running_acm()
+    apply_acm_art_fbc_idms_to_acm_and_imported_clusters(
+        [cluster_name for cluster_name, _ in clusters]
+    )
     if config.DEPLOYMENT.get("ui_acm_import"):
         login_to_acm()
         acm_nav = AcmAddClusters()
@@ -1607,6 +1613,11 @@ def import_recovery_clusters_with_acm():
     cluster_name_recoevry = clusters_env.get(f"cluster_name_{recovery_index}")
     clusters = ((cluster_name_recoevry, kubeconfig_recovery),)
     verify_running_acm()
+    # Only the recovery cluster is needed, the ACM hubs were already handled by the
+    # initial import and must not block the recovery after the old primary is detached
+    apply_acm_art_fbc_idms_to_acm_and_imported_clusters(
+        [cluster_name_recoevry], include_acm_hubs=False
+    )
 
     import_clusters_via_cli(clusters)
 
