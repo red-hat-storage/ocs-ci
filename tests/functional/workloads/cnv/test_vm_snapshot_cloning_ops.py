@@ -39,9 +39,6 @@ class TestVmSnapshotClone(E2ETest):
                     pytest.mark.polarion_id(
                         "OCS-6326"
                     ),  # Polarion ID for expansion before clone
-                    pytest.mark.jira(
-                        "CNV-55558", run=False
-                    ),  # Skip if JIRA issue is open
                 ],
             ),
             pytest.param(
@@ -51,9 +48,6 @@ class TestVmSnapshotClone(E2ETest):
                     pytest.mark.polarion_id(
                         "OCS-6326"
                     ),  # Polarion ID for expansion after clone
-                    pytest.mark.jira(
-                        "CNV-55558", run=False
-                    ),  # Skip if JIRA issue is open
                 ],
             ),
         ],
@@ -168,7 +162,6 @@ class TestVmSnapshotClone(E2ETest):
                     pytest.mark.polarion_id(
                         "OCS-6305"
                     ),  # Polarion ID for expansion before snapshot
-                    pytest.mark.jira("CNV-55558", run=False),
                 ],
             ),
             pytest.param(
@@ -178,7 +171,6 @@ class TestVmSnapshotClone(E2ETest):
                     pytest.mark.polarion_id(
                         "OCS-6305"
                     ),  # Polarion ID for expansion after restore
-                    pytest.mark.jira("CNV-55558", run=False),
                 ],
             ),
         ],
