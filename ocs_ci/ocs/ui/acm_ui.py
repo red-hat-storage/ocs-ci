@@ -183,6 +183,7 @@ class AcmPageNavigator(BaseUI):
         log.info("Navigate into Governance Page")
         self.do_click(locator=self.acm_page_nav["Credentials"])
 
+    @retry(StaleElementReferenceException, tries=3, delay=5, backoff=1)
     def navigate_data_services(self):
         """
         Navigate to Data Services page on ACM UI, supported for ACM version 2.9 and above
@@ -198,10 +199,9 @@ class AcmPageNavigator(BaseUI):
         )
         if find_element:
             log.info("Data Services page found")
-            element = self.driver.find_element(
-                By.XPATH, "//button[normalize-space()='Data Services']"
-            )
-            if element.get_attribute("aria-expanded") == "false":
+            # Locator-based expand check avoids holding a WebElement that can go
+            # stale after refresh_page(); click only when collapsed.
+            if not self.is_expanded(self.acm_page_nav["data-services"]):
                 self.do_click(
                     locator=self.acm_page_nav["data-services"],
                     avoid_stale=True,
