@@ -499,6 +499,8 @@ NON_MS_CLUSTER_TYPE = "non_ms"
 # HCI cluster types
 # Generally HCI_CLIENT is used for hosted cluster as client cluster and EXT_CLIENT for non hosted client cluster
 HCI_CLIENT = "hci_client"
+HCP_AGENT = "hcp_agent"
+HOSTED_CLIENT_CLUSTER_TYPES = (HCI_CLIENT, HCP_AGENT)
 EXT_CLIENT = "ext_client"
 HCI_PROVIDER = "provider"
 # hosted cluster types
