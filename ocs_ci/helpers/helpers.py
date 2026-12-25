@@ -241,6 +241,145 @@ def create_scc(scc_name=None, scc_dict=None, scc_dict_path=None):
     return scc_obj
 
 
+_CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane"
+
+
+def _schedulable_worker_nodes(nodes):
+    """
+    Return nodes a normal workload pod can land on.
+
+    Dedicated workers are used when any exist. On a compact cluster every
+    worker is also a control-plane node, so those nodes are used instead.
+
+    Args:
+        nodes (list): Node dicts, typically from ``oc get nodes``.
+
+    Returns:
+        list: Node dicts that must be schedulable for a workload pod
+    """
+    dedicated = []
+    compact = []
+    for node_item in nodes or []:
+        labels = node_item.get("metadata", {}).get("labels", {})
+        if constants.WORKER_LABEL not in labels:
+            continue
+        if constants.MASTER_LABEL in labels or _CONTROL_PLANE_LABEL in labels:
+            compact.append(node_item)
+        else:
+            dedicated.append(node_item)
+    return dedicated or compact
+
+
+def _node_has_ocs_storage_taint(node_item):
+    """
+    Return True when the node has the OCS storage NoSchedule taint.
+
+    Args:
+        node_item (dict): Node resource
+
+    Returns:
+        bool: True if ``node.ocs.openshift.io/storage=true:NoSchedule`` is set
+    """
+    for taint in (node_item.get("spec") or {}).get("taints") or []:
+        if (
+            taint.get("key") == constants.TOLERATION_KEY
+            and taint.get("effect", "NoSchedule") == "NoSchedule"
+            and str(taint.get("value", "")) == "true"
+        ):
+            return True
+    return False
+
+
+def all_schedulable_workers_have_ocs_storage_taint(nodes):
+    """
+    Return True when every schedulable worker carries the OCS storage taint.
+
+    Args:
+        nodes (list): Node dicts
+
+    Returns:
+        bool: True when a pod without the storage toleration cannot be scheduled
+    """
+    workers = _schedulable_worker_nodes(nodes)
+    if not workers:
+        return False
+    return all(_node_has_ocs_storage_taint(node_item) for node_item in workers)
+
+
+def ensure_ocs_storage_toleration(pod_spec):
+    """
+    Add the OCS storage toleration to a pod spec when it is missing.
+
+    Args:
+        pod_spec (dict): Pod spec, or a Deployment pod template spec
+
+    Returns:
+        bool: True if the toleration was added, False if it was already present
+    """
+    tolerations = pod_spec.setdefault("tolerations", [])
+    if any(tol.get("key") == constants.TOLERATION_KEY for tol in tolerations):
+        return False
+    tolerations.append(
+        {
+            "key": constants.TOLERATION_KEY,
+            "operator": "Equal",
+            "value": "true",
+            "effect": "NoSchedule",
+        }
+    )
+    return True
+
+
+def cluster_requires_ocs_storage_toleration():
+    """
+    Return True when workload pods must tolerate the OCS storage taint.
+
+    Compact clusters, and any cluster where ODF tainted every worker, leave
+    no schedulable node for a pod that does not tolerate
+    ``node.ocs.openshift.io/storage=true:NoSchedule``.
+
+    Returns:
+        bool: True if the toleration should be added to new workload pods
+    """
+    from ocs_ci.utility.utils import should_probe_cluster
+
+    if not should_probe_cluster():
+        return False
+    try:
+        nodes = node.get_nodes_having_label(constants.WORKER_LABEL) or []
+    except Exception as exc:
+        logger.warning(
+            "Could not list worker nodes to decide OCS storage toleration; "
+            f"creating the pod without it: {exc}"
+        )
+        return False
+    return all_schedulable_workers_have_ocs_storage_taint(nodes)
+
+
+def apply_ocs_storage_toleration_if_needed(pod_data, deployment=False):
+    """
+    Tolerate the OCS storage taint when every schedulable worker has it.
+
+    Args:
+        pod_data (dict): Pod or Deployment manifest about to be created
+        deployment (bool): True when ``pod_data`` is a Deployment whose pod
+            spec lives under ``spec.template.spec``
+
+    Returns:
+        bool: True if the toleration was added
+    """
+    if not cluster_requires_ocs_storage_toleration():
+        return False
+    pod_spec = pod_data["spec"]["template"]["spec"] if deployment else pod_data["spec"]
+    added = ensure_ocs_storage_toleration(pod_spec)
+    if added:
+        logger.info(
+            f"Added {constants.TOLERATION_KEY}=true:NoSchedule toleration "
+            "because every schedulable worker has the OCS storage taint"
+        )
+    return added
+
+
 def create_pod(
     interface_type=None,
     pvc_name=None,
@@ -433,6 +572,8 @@ def create_pod(
             pod_data["spec"]["template"]["spec"]["nodeSelector"] = node_selector
         else:
             pod_data["spec"]["nodeSelector"] = node_selector
+
+    apply_ocs_storage_toleration_if_needed(pod_data, deployment=deployment)
 
     if sa_name and deployment:
         pod_data["spec"]["template"]["spec"]["serviceAccountName"] = sa_name
