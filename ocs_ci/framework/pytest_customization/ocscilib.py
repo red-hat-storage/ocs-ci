@@ -281,7 +281,7 @@ def pytest_addoption(parser):
         dest="fdf_upgrade_registry",
         help=(
             "FDF upgrade registry for pre-release catalog image "
-            "(e.g. cp.stg.icr.io/cp/df)"
+            "(e.g. preprod.icr.io/cp/df)"
         ),
     )
     parser.addoption(

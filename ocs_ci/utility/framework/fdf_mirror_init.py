@@ -111,7 +111,7 @@ class FDFMirrorInitializer(BaseInitializer):
         parser.add_argument(
             "--catalog-image",
             required=True,
-            help="FDF catalog image to mirror (e.g., cp.stg.icr.io/cp/df/isf-data-foundation-catalog:v4.20)",
+            help="FDF catalog image to mirror (e.g., preprod.icr.io/cp/df/isf-data-foundation-catalog:v4.20)",
         )
         parser.add_argument(
             "--mirror-registry",

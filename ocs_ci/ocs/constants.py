@@ -4501,9 +4501,6 @@ MC_WORKAROUND_SSD = os.path.join(
 # Fusion Data Foundation
 FDF_TEMPLATE_DIR = os.path.join(TEMPLATE_DIR, "fusion-data-foundation")
 FDF_IMAGE_TAG_MIRROR_SET = os.path.join(FDF_TEMPLATE_DIR, "image-tag-mirror-set.yaml")
-FDF_IMAGE_DIGEST_MIRROR_SET = os.path.join(
-    FDF_TEMPLATE_DIR, "image-digest-mirror-set.yaml"
-)
 FDF_SERVICE_CR = os.path.join(FDF_TEMPLATE_DIR, "data-foundation-instance.yaml")
 FDF_IMAGESET_CONFIG = os.path.join(FDF_TEMPLATE_DIR, "fdf-imageset-config.yaml")
 FDF_REGISTRIES_CONF_TEMPLATE = os.path.join(
