@@ -24,6 +24,7 @@ from ocs_ci.ocs import constants, ocp
 from ocs_ci.ocs.cluster import is_hci_cluster
 from ocs_ci.ocs.defaults import RBD_NAME
 from ocs_ci.ocs.exceptions import (
+    ConfigurationError,
     TimeoutExpiredError,
     UnexpectedBehaviour,
     NotFoundError,
@@ -4373,6 +4374,55 @@ def create_multiclusterservice_dr():
     validate_serviceexport()
 
 
+def ensure_fdf_catalog_deployment_config():
+    """
+    Make sure DEPLOYMENT has ``fdf_image_tag`` and ``fdf_pre_release_registry``.
+
+    These values are normally loaded from ``ocs_ci/framework/conf/fdf_version/``
+    by the ``deploy-fdf`` entrypoint (``--fdf-version``). A ``run-ci`` based DR
+    deployment does not go through it, so on the ACM hub they are unset and the
+    ImageDigestMirrorSet extraction runs against ``None/<catalog>:None``.
+
+    Missing values are taken from the ``fdf-<major>.<minor>.yaml`` file matching
+    ``ENV_DATA.ocs_version``. Values that are already set are never overridden.
+
+    Raises:
+        ConfigurationError: If the values are missing and cannot be resolved
+
+    """
+    required_keys = ("fdf_image_tag", "fdf_pre_release_registry")
+    if all(config.DEPLOYMENT.get(key) for key in required_keys):
+        return
+
+    ocs_version = str(config.ENV_DATA.get("ocs_version", ""))
+    major_minor = ".".join(ocs_version.split(".")[:2])
+    version_config_file = os.path.join(
+        constants.FDF_VERSION_CONF_DIR, f"fdf-{major_minor}.yaml"
+    )
+    if not os.path.exists(version_config_file):
+        raise ConfigurationError(
+            "DEPLOYMENT.fdf_image_tag and DEPLOYMENT.fdf_pre_release_registry are not set and "
+            f"FDF version config file {version_config_file} (from ENV_DATA.ocs_version "
+            f"'{ocs_version}') does not exist"
+        )
+
+    with open(version_config_file) as version_config:
+        fdf_deployment_config = yaml.safe_load(version_config).get("DEPLOYMENT", {})
+    for key in required_keys:
+        if not config.DEPLOYMENT.get(key) and fdf_deployment_config.get(key):
+            config.DEPLOYMENT[key] = fdf_deployment_config[key]
+            logger.info(
+                f"DEPLOYMENT.{key} not set, using '{fdf_deployment_config[key]}' "
+                f"from {version_config_file}"
+            )
+
+    missing = [key for key in required_keys if not config.DEPLOYMENT.get(key)]
+    if missing:
+        raise ConfigurationError(
+            f"DEPLOYMENT.{', DEPLOYMENT.'.join(missing)} not set and not found in {version_config_file}"
+        )
+
+
 def setup_fdf_catsrc_for_hub():
     """
     Create or verify the FDF CatalogSource (isf-data-foundation-catalog) on the
@@ -4389,6 +4439,7 @@ def setup_fdf_catsrc_for_hub():
     """
     logger.info("Creating FDF specific resource")
 
+    ensure_fdf_catalog_deployment_config()
     fdf = FusionDataFoundationDeployment()
     fdf.create_image_tag_mirror_set()
     fdf.create_image_digest_mirror_set()
@@ -4437,6 +4488,202 @@ def setup_fdf_catsrc_for_hub():
 
     logger.info("Waiting for CatalogSource to be READY")
     fdf_catalog_source.wait_for_state("READY")
+
+
+def get_hub_mco_token_exchange_image():
+    """
+    Read the odf-multicluster-operator image that the ACM hub's ODF Multicluster
+    Orchestrator CSV pins. This is the image odfmo stamps into the
+    token-exchange-agent Deployment of the 'tokenexchange' ManagedClusterAddOn on
+    every spoke, so it is the image the spokes must be able to pull.
+
+    Must be called with the ACM hub as the current config context.
+
+    Returns:
+        str: full image reference, or None if it could not be determined
+
+    """
+    csv_obj = ocp.OCP(
+        kind=constants.CLUSTER_SERVICE_VERSION,
+        namespace=constants.OPENSHIFT_OPERATORS,
+    )
+    for csv in csv_obj.get().get("items", []):
+        if not csv["metadata"]["name"].startswith(
+            constants.ACM_ODF_MULTICLUSTER_ORCHESTRATOR_RESOURCE
+        ):
+            continue
+        for related_image in csv["spec"].get("relatedImages", []):
+            if related_image.get("name") == "odf-multicluster-operator":
+                return related_image.get("image")
+    return None
+
+
+def _get_management_cluster_index(hosted_cluster_name):
+    """
+    Find the config index of the management (provider) cluster that hosts the
+    given HostedCluster, by probing every provider context for the resource.
+
+    Args:
+        hosted_cluster_name (str): name of the HostedCluster
+
+    Returns:
+        int: config index of the management cluster, or None if not found
+
+    """
+    from ocs_ci.deployment.helpers.hypershift_base import get_hosted_cluster_namespace
+
+    for index in config.get_provider_cluster_indexes():
+        with config.RunWithConfigContext(index):
+            hosted_cluster_obj = ocp.OCP(
+                kind=constants.HOSTED_CLUSTERS,
+                resource_name=hosted_cluster_name,
+                namespace=get_hosted_cluster_namespace(hosted_cluster_name),
+            )
+            try:
+                if hosted_cluster_obj.is_exist():
+                    return index
+            except CommandFailed:
+                continue
+    return None
+
+
+def _get_fdf_multicluster_operator_mirrors(image_content_sources):
+    """
+    Pull the FDF mirror list for the odf-multicluster-operator image out of an
+    existing imageContentSources list.
+
+    Args:
+        image_content_sources (list): HostedCluster spec.imageContentSources
+
+    Returns:
+        list: mirror repositories, most specific first (empty if not found)
+
+    """
+    for entry in image_content_sources:
+        source = entry.get("source", "")
+        if not source.endswith("/odf-multicluster-operator"):
+            continue
+        mirrors = list(entry.get("mirrors", []))
+        # Keep the FDF source itself as a last-resort mirror.
+        if source not in mirrors:
+            mirrors.append(source)
+        return mirrors
+    return []
+
+
+def ensure_hosted_dr_cluster_mco_mirror(cluster_names):
+    """
+    Make sure hosted (HCP / ODF client) managed clusters can pull the
+    token-exchange-agent image pinned by the ACM hub's Multicluster Orchestrator.
+
+    When the hub orchestrator was installed from the downstream 'redhat-operators'
+    catalog it pins a registry.redhat.io/odf4/... digest. An FDF managed cluster
+    has no mirror for that repository, so the token-exchange-agent lands in
+    ImagePullBackOff, the 'tokenexchange' addon never becomes Available, the
+    onboarding-token secret is never created on the hub, StorageClusterPeer
+    creation fails and the MirrorPeer never reaches Ready.
+
+    On a HyperShift guest this cannot be fixed by applying an ImageDigestMirrorSet
+    inside the cluster: HyperShift owns the single guest IDMS named 'cluster' and
+    regenerates it from HostedCluster.spec.imageContentSources, overwriting
+    anything applied by hand. The mirror therefore has to be added to the
+    HostedCluster on the management (provider) cluster, which is what this does.
+
+    The mirror target is derived from the FDF entry already present in
+    spec.imageContentSources (source icr.io/cpopen/odf-multicluster-operator), so
+    no registry host is hardcoded here.
+
+    Note: patching spec.imageContentSources triggers a NodePool rollout of the
+    guest workers, so this must run before the MirrorPeer is created.
+
+    Must be called with the ACM hub as the current config context.
+
+    Args:
+        cluster_names (list): names of the managed clusters taking part in DR.
+            Non-hosted entries are ignored.
+
+    """
+    from ocs_ci.deployment.helpers.hypershift_base import get_hosted_cluster_namespace
+
+    hub_image = get_hub_mco_token_exchange_image()
+    if not hub_image:
+        logger.warning(
+            "Could not determine the odf-multicluster-operator image from the hub "
+            "orchestrator CSV; skipping HostedCluster mirror configuration"
+        )
+        return
+    hub_repo = hub_image.split("@")[0].split(":")[0]
+    logger.info(f"Hub orchestrator pins token-exchange image repo: {hub_repo}")
+
+    if constants.REGISTRY_REDHAT_IO not in hub_repo:
+        logger.info(
+            f"Token-exchange image repo '{hub_repo}' is not a downstream "
+            f"{constants.REGISTRY_REDHAT_IO} repository; no HostedCluster mirror "
+            "needed"
+        )
+        return
+
+    hosted_cluster_names = []
+    for cluster_name in cluster_names:
+        try:
+            index = config.get_cluster_index_by_name(cluster_name)
+        except Exception:
+            logger.warning(f"No config context found for cluster '{cluster_name}'")
+            continue
+        if config.clusters[index].MULTICLUSTER.get("is_hosted", False):
+            hosted_cluster_names.append(cluster_name)
+
+    if not hosted_cluster_names:
+        logger.info("No hosted managed clusters in the DR pair; nothing to mirror")
+        return
+
+    for hosted_cluster_name in hosted_cluster_names:
+        mgmt_index = _get_management_cluster_index(hosted_cluster_name)
+        if mgmt_index is None:
+            logger.warning(
+                f"Could not locate the management cluster hosting "
+                f"'{hosted_cluster_name}'; skipping its mirror configuration"
+            )
+            continue
+
+        with config.RunWithConfigContext(mgmt_index):
+            hosted_cluster_obj = ocp.OCP(
+                kind=constants.HOSTED_CLUSTERS,
+                namespace=get_hosted_cluster_namespace(hosted_cluster_name),
+            )
+            hosted_cluster = hosted_cluster_obj.get(hosted_cluster_name)
+            image_content_sources = (
+                hosted_cluster.get("spec", {}).get("imageContentSources") or []
+            )
+
+            if any(entry.get("source") == hub_repo for entry in image_content_sources):
+                logger.info(
+                    f"HostedCluster '{hosted_cluster_name}' already mirrors "
+                    f"'{hub_repo}'; nothing to do"
+                )
+                continue
+
+            mirrors = _get_fdf_multicluster_operator_mirrors(image_content_sources)
+            if not mirrors:
+                logger.warning(
+                    f"No FDF odf-multicluster-operator entry found in the "
+                    f"imageContentSources of HostedCluster '{hosted_cluster_name}'; "
+                    f"cannot derive a mirror for '{hub_repo}'"
+                )
+                continue
+
+            combined = list(image_content_sources) + [
+                {"mirrors": mirrors, "source": hub_repo}
+            ]
+            logger.info(
+                f"Patching HostedCluster '{hosted_cluster_name}' with mirror "
+                f"{hub_repo} -> {mirrors} (this triggers a NodePool rollout)"
+            )
+            patch_body = json.dumps({"spec": {"imageContentSources": combined}})
+            hosted_cluster_obj.exec_oc_cmd(
+                f"patch {constants.HOSTED_CLUSTERS} {hosted_cluster_name} "
+                f"--type=merge -p '{patch_body}'"
+            )
 
 
 def validate_protection_label(kind, namespace, protection_name=None):

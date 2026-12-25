@@ -73,6 +73,7 @@ from ocs_ci.helpers.dr_helpers import (
     create_ingress_cert_dr,
     create_multiclusterservice_dr,
     setup_fdf_catsrc_for_hub,
+    ensure_hosted_dr_cluster_mco_mirror,
 )
 from ocs_ci.ocs import constants, ocp, defaults, registry
 from ocs_ci.ocs.cluster import (
@@ -132,6 +133,7 @@ from ocs_ci.ocs.resources.packagemanifest import (
     PackageManifest,
 )
 from ocs_ci.ocs.resources.pod import (
+    Pod,
     get_all_pods,
     validate_pods_are_respinned_and_running_state,
     get_pods_having_label,
@@ -4296,6 +4298,115 @@ class MultiClusterDROperatorsDeploy(object):
         dr_ramen_configmap_yaml.flush()
         run_cmd(f"oc apply -f {dr_ramen_configmap_yaml.name}")
 
+    def patch_ramen_drcluster_operator_catsrc(self):
+        """
+        Point the managed-cluster (spoke) DR cluster operator Subscription at the
+        Fusion Data Foundation catalog source.
+
+        The hub ConfigMap 'ramen-hub-operator-config' is created by the
+        odr-hub-operator CSV with drClusterOperator.catalogSourceName hardcoded to
+        'redhat-operators' and clusterServiceVersionName carrying the '-rhodf'
+        suffix. Ramen copies both values verbatim into the odr-cluster-operator
+        Subscription that it pushes to every managed cluster via a ManifestWork.
+
+        On an FDF deployment that subscription can never resolve:
+          * the managed clusters have no 'redhat-operators' CatalogSource at all
+            (this is always true for HCP/ODF client clusters), and
+          * the FDF catalog ships the same CSVs *without* the '-rhodf' suffix.
+
+        The result is a Subscription stuck in ResolutionFailed, no
+        odr-cluster-operator on the spokes, and a MirrorPeer that never goes Ready.
+
+        Must be called on the ACM hub *before* configure_mirror_peer(): the
+        Subscription ManifestWork is pushed within a couple of seconds of DRCluster
+        creation, so patching afterwards loses the race.
+
+        """
+
+        def _get_ramen_configmap():
+            try:
+                return self.meta_obj.get_ramen_resource()
+            except (CommandFailed, KeyError, TypeError):
+                return None
+
+        configmap_obj = None
+        for sample in TimeoutSampler(timeout=900, sleep=20, func=_get_ramen_configmap):
+            if sample:
+                configmap_obj = sample
+                break
+
+        config_map_data = configmap_obj.data
+        ramen_config = yaml.safe_load(
+            config_map_data["data"][constants.DR_RAMEN_CONFIG_MANAGER_KEY]
+        )
+        dr_cluster_operator = ramen_config.get("drClusterOperator")
+        if not dr_cluster_operator:
+            logger.warning(
+                f"'drClusterOperator' section not found in "
+                f"{constants.DR_RAMEN_HUB_OPERATOR_CONFIG}, nothing to patch"
+            )
+            return
+
+        old_catsrc = dr_cluster_operator.get("catalogSourceName")
+        old_csv = dr_cluster_operator.get("clusterServiceVersionName", "")
+        new_csv = (
+            old_csv[: -len(constants.RHODF_CSV_SUFFIX)]
+            if old_csv.endswith(constants.RHODF_CSV_SUFFIX)
+            else old_csv
+        )
+        if (
+            old_catsrc == constants.FDF_CATALOG_NAME
+            and new_csv == old_csv
+            and dr_cluster_operator.get("catalogSourceNamespaceName")
+            == constants.MARKETPLACE_NAMESPACE
+        ):
+            logger.info(
+                f"{constants.DR_RAMEN_HUB_OPERATOR_CONFIG} already points at "
+                f"{constants.FDF_CATALOG_NAME}, skipping patch"
+            )
+            return
+
+        dr_cluster_operator["catalogSourceName"] = constants.FDF_CATALOG_NAME
+        dr_cluster_operator["catalogSourceNamespaceName"] = (
+            constants.MARKETPLACE_NAMESPACE
+        )
+        dr_cluster_operator["clusterServiceVersionName"] = new_csv
+        ramen_config["drClusterOperator"] = dr_cluster_operator
+        logger.info(
+            f"Patching {constants.DR_RAMEN_HUB_OPERATOR_CONFIG} drClusterOperator: "
+            f"catalogSourceName {old_catsrc} -> {constants.FDF_CATALOG_NAME}, "
+            f"clusterServiceVersionName {old_csv} -> {new_csv}"
+        )
+        config_map_data["data"][constants.DR_RAMEN_CONFIG_MANAGER_KEY] = yaml.dump(
+            ramen_config
+        )
+        self.update_config_map_commit(config_map_data, prefix="ramen_drcluster_catsrc")
+
+        # ramen-hub-operator loads this ConfigMap as its config file at startup,
+        # so it has to be restarted for the new values to be used.
+        ramen_hub_pods = get_pods_having_label(
+            label=constants.RAMEN_HUB_OPERATOR_APP_LABEL,
+            namespace=constants.OPENSHIFT_OPERATORS,
+        )
+        if ramen_hub_pods:
+            logger.info(
+                "Restarting ramen-hub-operator pods to reload the patched config"
+            )
+            delete_pods(
+                [
+                    Pod(**pod_data)
+                    for pod_data in ramen_hub_pods
+                    if pod_data.get("metadata", {}).get("name")
+                ]
+            )
+        else:
+            logger.warning(
+                f"No pods found with label "
+                f"{constants.RAMEN_HUB_OPERATOR_APP_LABEL} in "
+                f"{constants.OPENSHIFT_OPERATORS}; ramen-hub-operator was not "
+                f"restarted and may keep using the old drClusterOperator config"
+            )
+
     def verify_dr_hub_operator(self):
         # ODF HUB operator only on ACM HUB
         package_manifest = PackageManifest(
@@ -5684,6 +5795,17 @@ class RDRMultiClusterDROperatorsDeploy(MultiClusterDROperatorsDeploy):
             # Enable MCO console plugin
             enable_mco_console_plugin()
         config.switch_acm_ctx()
+        if config.ENV_DATA.get("setup_fdf_catsrc_for_hub"):
+            # Must run before configure_mirror_peer(): the odr-cluster-operator
+            # Subscription ManifestWork is pushed to the spokes seconds after
+            # DRCluster creation.
+            self.patch_ramen_drcluster_operator_catsrc()
+            # Must also run before configure_mirror_peer(): creating the MirrorPeer
+            # is what makes odfmo deploy the tokenexchange addon (and therefore
+            # pull the token-exchange-agent image) on each managed cluster.
+            dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
+            if dr_cluster_relations:
+                ensure_hosted_dr_cluster_mco_mirror(dr_cluster_relations[0])
         odf_running_version = version.get_semantic_ocs_version_from_config()
         if odf_running_version >= version.VERSION_4_19:
             # create service exporter
@@ -6112,6 +6234,15 @@ class MDRMultiClusterDROperatorsDeploy(MultiClusterDROperatorsDeploy):
             )
             # Enable MCO console plugin
             enable_mco_console_plugin()
+        if config.ENV_DATA.get("setup_fdf_catsrc_for_hub"):
+            # Must run before configure_mirror_peer(): the odr-cluster-operator
+            # Subscription ManifestWork is pushed to the spokes seconds after
+            # DRCluster creation. Patched on every ACM (active and passive), and
+            # in a separate loop so it also runs when the MCO was already present
+            # and the loop above took the 'continue' branch.
+            for i in acm_indexes:
+                config.switch_ctx(i)
+                self.patch_ramen_drcluster_operator_catsrc()
         # Configure mirror peer
         config.switch_acm_ctx()
         self.configure_mirror_peer()
