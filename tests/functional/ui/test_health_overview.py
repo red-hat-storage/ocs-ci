@@ -150,19 +150,22 @@ class TestHealthOverview(ManageTest):
         """
         Teardown fixture to un-silence all alerts after the test completes.
         This fixture only runs when explicitly added to a test.
+        Cleanup happens only if the test sets ``self.alerts_silenced = True``
+        after (or right before) silencing alerts, so silences created
+        elsewhere are never removed.
 
         Usage:
             def test_example(self, unsilence_alerts_teardown):
                 # Test code that silences alerts
-                pass
+                self.alerts_silenced = True
                 # After test completes, alerts will be un-silenced automatically
         """
         # Setup phase (before test runs)
         yield  # Test runs here
 
         # Teardown phase (after test completes)
-        if not getattr(self, "alerts_silenced", True):
-            logger.info("Teardown: Alerts already unsilenced, skipping cleanup")
+        if not getattr(self, "alerts_silenced", False):
+            logger.info("Teardown: Test did not silence alerts, skipping cleanup")
             return
         logger.info("Teardown: Un-silencing all alerts")
         try:
@@ -515,8 +518,12 @@ class TestHealthOverview(ManageTest):
         logger.info("Verifying health overview before silencing alerts")
         verify_health_overview_modal()
 
+        if health_score == 100:
+            pytest.skip("Health score is already 100%, no active alerts to silence")
+
         df_overview = PageNavigator().nav_storage_data_foundation_overview_page()
         infra_health_overview = df_overview.nav_health_view_checks()
+        self.alerts_silenced = True
         infra_health_overview.silence_all_alerts(silent_duration=1)
 
         infra_health_overview.navigate_overview_via_breadcrumbs()
@@ -607,6 +614,7 @@ class TestHealthOverview(ManageTest):
         7. Verify health score is recovered
         """
         self.rule = None
+        self.alerts_silenced = False
         ocp = OCP(namespace=config.ENV_DATA.get("cluster_namespace"))
         self.mon_scaling = False
         if alert_name == constants.ALERT_ODF_CORE_POD_RESTART:
@@ -619,18 +627,20 @@ class TestHealthOverview(ManageTest):
             assert len(alerts) > 0, f"Alert {alert_name} is not in firing state"
             logger.info(f"Alert {alert_name} confirmed in firing state")
         self.update_alert_map(threading_lock)
-        logger.info("Silence all pre-existing alerts")
-        df_overview = PageNavigator().nav_storage_data_foundation_overview_page()
-        infra_health_overview = df_overview.nav_health_view_checks()
-        infra_health_overview.silence_all_alerts(silent_duration=1)
-        logger.info(
-            "Waiting for 90 sec for healthscore to update after silencing alerts"
-        )
-        time.sleep(90)
-        baseline_score = 100
-        assert (
-            baseline_score == self.get_health_score_ui()
-        ), "Full health score not recovered"
+        baseline_score = self.get_health_score_ui()
+        if baseline_score < 100:
+            logger.info("Silence all pre-existing alerts")
+            df_overview = PageNavigator().nav_storage_data_foundation_overview_page()
+            infra_health_overview = df_overview.nav_health_view_checks()
+            self.alerts_silenced = True
+            infra_health_overview.silence_all_alerts(silent_duration=1)
+            logger.info("Waiting for healthscore to update after silencing alerts")
+            baseline_score = 100
+            self.wait_for_health_score_recovery(baseline_score)
+        else:
+            logger.info(
+                "Health score is already 100%, skipping silencing pre-existing alerts"
+            )
         severity = SEVERITY_BY_CHECK.get(alert_name)
         PageNavigator().take_screenshot(f"severity_of_alert_{alert_name}")
         assert severity, f"Severity not defined for alert {alert_name}"
@@ -695,6 +705,13 @@ class TestHealthOverview(ManageTest):
             self.wait_for_health_score_recovery(baseline_score)
         else:
             logger.info("Alert already present no need to trigger again")
+            logger.assertion("This test silenced the pre-existing alerts")
+            assert self.alerts_silenced, (
+                f"Alert {alert_name} is firing but health score was already 100% "
+                "and this test did not silence it; refusing to unsilence "
+                "alerts not silenced by this test"
+            )
+            df_overview = PageNavigator().nav_storage_data_foundation_overview_page()
             infra_health_overview = df_overview.nav_health_view_checks()
             infra_health_overview.unsilence_alert_by_name(alert_name)
             self.wait_for_health_score_change(expected_drop, baseline_score)
@@ -844,6 +861,7 @@ class TestHealthOverview(ManageTest):
                 )
                 infra_health_overview.click_last_24_hours_alerts()
 
+            self.alerts_silenced = True
             infra_health_overview.disable_alert_by_name(alert)
             current_score = self.verify_health_score_after_alert_change(
                 alert, idx, current_score
