@@ -3637,6 +3637,27 @@ VAULT_PRIVKEY_PEM = os.path.join(DATA_DIR, "vault-privkey.pem")
 VAULT_KMS_PROVIDER = "vault"
 HPCS_KMS_PROVIDER = "hpcs"
 KMIP_KMS_PROVIDER = "kmip"
+GKLM_KMS_PROFIDER = "gklm"
+GKLM_ADMIN_PORT = 9443
+GKLM_DEFAULT_USER = "sklmadmin"
+GKLM_KEY_PREFIX = "odf"
+GKLM_CERT_VALIDITY_DAYS = 1095
+GKLM_CLIENT_ANNOTATION = "gklm.ocs.openshift.io/client-name"
+GKLM_DATA_DIR = os.path.join(DATA_DIR, "gklm")
+GKLM_CA_CERT_PEM = os.path.join(GKLM_DATA_DIR, "gklm_ca.pem")
+GKLM_CLIENT_CERT_PEM = os.path.join(GKLM_DATA_DIR, "client_cert.pem")
+GKLM_CLIENT_KEY_PEM = os.path.join(GKLM_DATA_DIR, "clientkey.pem")
+GKLM_UNIQUE_IDENTIFIER_FILE = os.path.join(GKLM_DATA_DIR, "unique_identifier.txt")
+GKLM_CSI_UNIQUE_IDENTIFIER_FILE = os.path.join(
+    GKLM_DATA_DIR, "csi_unique_identifier.txt"
+)
+GKLM_CLIENT_NAME_FILE = os.path.join(GKLM_DATA_DIR, "client_name.txt")
+GKLM_ACTIVE_KEY_FILE = os.path.join(GKLM_DATA_DIR, "new_active_key_id.txt")
+GKLM_CONNECTION_PREFIX = "gklm-conn-"
+GKLM_CONNECTION_NAME_FILE = os.path.join(GKLM_DATA_DIR, "connection_name.txt")
+GKLM_KMIP_PORT = 5696
+GKLM_OCS_SECRET_PREFIX = "gklm-kmip-ocs-"
+GKLM_CSI_SECRET_PREFIX = "gklm-kmip-csi-"
 VAULT_NOOBAA_ROOT_SECRET_PATH = "NOOBAA_ROOT_SECRET_PATH"
 VAULT_KMS_CSI_CONNECTION_DETAILS = "csi-kms-connection-details"
 VAULT_KMS_CSI_TOKEN = "ceph-csi-kms-token"
