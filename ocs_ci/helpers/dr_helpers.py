@@ -3873,7 +3873,6 @@ def verify_cluster_data_protected_status(
         workload_placement_name (str): Placement name
         drpc_name (str): DRPC resource name for the application
     """
-
     if workload_type == constants.APPLICATION_SET:
         namespace = constants.GITOPS_CLUSTER_NAMESPACE
         drpc_obj = DRPC(
@@ -3897,6 +3896,30 @@ def mdr_post_failover_check(namespace, timeout=1200):
         timeout (int): time in seconds to wait for resource deletion
 
     """
+
+    def _check_vm_terminating_or_deleted(ocp_obj, resource_name):
+        try:
+            status = ocp_obj.get_resource(resource_name, "STATUS")
+            return status == constants.STATUS_TERMINATING
+        except CommandFailed as e:
+            if "notfound" in str(e).lower():
+                return True
+            raise
+
+    vm_obj = ocp.OCP(kind=constants.VIRTUAL_MACHINE, namespace=namespace)
+    vm_items = vm_obj.get().get("items", [])
+    for vm_item in vm_items:
+        vm_name = vm_item["metadata"]["name"]
+        logger.info(
+            f"Waiting for VirtualMachine {vm_name} in namespace {namespace} "
+            f"to reach {constants.STATUS_TERMINATING} or be deleted"
+        )
+        for sample in TimeoutSampler(
+            timeout, 3, _check_vm_terminating_or_deleted, vm_obj, vm_name
+        ):
+            if sample:
+                break
+
     logger.info("Waiting for all pods to be deleted")
     all_pods = get_all_pods(namespace=namespace)
     for pod_obj in all_pods:
