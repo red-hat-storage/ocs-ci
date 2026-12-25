@@ -6,9 +6,16 @@ MULTICLUSTER:
 DEPLOYMENT:
   # Selects the DR flow only. The DR layer needs the Scale StorageClasses to
   # exist, it does not care which operator put them there, so this conf does
-  # not install the storage stack. Layer fusion_access_deployment.yaml and
-  # fusion_access_storage_deployment.yaml on top when the run has to build the
-  # Scale side through the Fusion Access for SAN operator.
+  # not install the storage stack. Layer fusion_access_storage_deployment.yaml
+  # on top when the run has to build the Scale side as well, and
+  # ibm_storage_scale_deployment.yaml with it to install CNSA from the FDF
+  # catalog rather than the Fusion Access operator.
+  #
+  # Do not layer fusion_access_deployment.yaml here. That key selects the
+  # premigration Fusion Access path, which installs the operator on the current
+  # context and then drives the storage cluster console wizard; Metro-DR builds
+  # the same CRDs itself, per managed cluster, from
+  # Deployment.do_deploy_fusion_access_mdr().
   fusion_access: true
 ENV_DATA:
   dr_metadata_store: "awss3"
