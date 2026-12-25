@@ -7528,6 +7528,86 @@ def nsfs_bucket_factory_fixture(
     return nsfs_bucket_factory_implementation
 
 
+@pytest.fixture(scope="function")
+def s3_bucket_on_store_factory(
+    request,
+    backingstore_factory,
+    mcg_obj_session,
+    bucket_factory,
+):
+    """
+    Create a non-OBC S3 bucket that is placed on a specific store.
+
+    S3 CreateBucket has no placement parameter - NooBaa builds the bucket's tier from
+    the creating account's default_resource. So the factory creates a dedicated account
+    whose default_resource is the store, and creates the bucket with that account's
+    credentials.
+
+    Stores are always created with the "oc" method. The "cli" backingstore deletion flow
+    does not tolerate a store that the test already deleted, which breaks teardown.
+
+    Returns:
+        func: Factory method - each call creates a store (or reuses a given one),
+            an account and a bucket
+
+    """
+
+    def _create(uls_dict=None, store=None, account_name=None, **account_kwargs):
+        """
+        Exactly one of uls_dict and store must be provided.
+
+        Args:
+            uls_dict (dict): Backingstore definition, as accepted by backingstore_factory
+                i.e. {"pv": [(1, 20, constants.DEFAULT_STORAGECLASS_RBD)]}
+            store (object): An existing store object having a 'name' attribute
+            account_name (str): Name of the account to create. Generated when None
+            **account_kwargs: Passed as is to the MCG account factory
+
+        Returns:
+            dict: store (the store used), account_name (str), creds (dict, the account's S3
+                credentials), s3_resource (boto3 S3 resource of the account) and
+                bucket (the created bucket object)
+
+        """
+        if (uls_dict is None) == (store is None):
+            raise ValueError("Provide exactly one of uls_dict or store")
+        if uls_dict:
+            store = backingstore_factory("oc", uls_dict)[0]
+
+        # The account's deletion is registered here rather than at fixture setup, so it
+        # always runs before the stores' deletion, whatever the order in which the test
+        # requests its fixtures. Finalizers run in reverse order of registration
+        account_name = account_name or helpers.create_unique_resource_name(
+            resource_description="account", resource_type="mcg"
+        )
+        creds = mcg_account_factory_fixture(request, mcg_obj_session)(
+            name=account_name, default_resource=store.name, **account_kwargs
+        )
+        s3_resource = boto3.resource(
+            "s3",
+            verify=False,
+            endpoint_url=creds["endpoint"],
+            aws_access_key_id=creds["access_key_id"],
+            aws_secret_access_key=creds["access_key"],
+        )
+        # The new account needs a moment to propagate through the system
+        bucket = retry(ClientError, tries=5, delay=10)(bucket_factory)(
+            interface="s3", s3resource=s3_resource
+        )[0]
+        # Registered after the account's deletion, so the bucket is deleted first -
+        # NooBaa does not delete an account that still owns buckets
+        request.addfinalizer(bucket.delete)
+        return {
+            "store": store,
+            "account_name": account_name,
+            "creds": creds,
+            "s3_resource": s3_resource,
+            "bucket": bucket,
+        }
+
+    return _create
+
+
 @pytest.fixture(scope="class")
 def revert_noobaa_endpoint_scc_class(request):
     """
