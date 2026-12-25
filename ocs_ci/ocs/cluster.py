@@ -2657,7 +2657,7 @@ class CephClusterExternal(CephCluster):
     def namespace(self):
         return self._namespace
 
-    @retry(IndexError, 10, 3, 1)
+    @retry(IndexError, 20, 10, 1)
     def wait_for_cluster_cr(self):
         """
         we have to wait for cluster cr to appear else
