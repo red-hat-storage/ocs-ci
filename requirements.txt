@@ -1,2 +1,4 @@
--e git+https://github.com/red-hat-storage/ocp-network-split.git#egg=ocp-network-split
+# Non-editable: uv rejects `-e git+...` (editable is local paths only).
+# pip accepts this form too. Local package stays editable via `-e .` below.
+git+https://github.com/red-hat-storage/ocp-network-split.git#egg=ocp-network-split
 -e .
