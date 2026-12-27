@@ -3458,7 +3458,8 @@ def change_objects_creation_date_in_noobaa_db(
         f"WHERE data->>'name' = '{bucket_name}')"
     )
     if object_keys:
-        psql_query += f" AND data->>'key' = ANY(ARRAY{object_keys})"
+        escaped_keys = ", ".join("'" + k.replace("'", "''") + "'" for k in object_keys)
+        psql_query += f" AND data->>'key' = ANY(ARRAY[{escaped_keys}])"
     psql_query += ";"
     exec_nb_db_query(psql_query)
 
@@ -3500,7 +3501,8 @@ def remove_object_lock_from_objects_in_bucket(bucket_name, object_keys=[]):
         f"WHERE data->>'name' = '{bucket_name}')"
     )
     if object_keys:
-        psql_query += f" AND data->>'key' = ANY(ARRAY{object_keys})"
+        escaped_keys = ", ".join("'" + k.replace("'", "''") + "'" for k in object_keys)
+        psql_query += f" AND data->>'key' = ANY(ARRAY[{escaped_keys}])"
     psql_query += ";"
     exec_nb_db_query(psql_query)
 
@@ -4957,6 +4959,9 @@ def trigger_storage_class_transition(bucket_name, object_keys=[], prefix="", day
     if prefix and not prefix.endswith("/"):
         prefix += "/"
 
+    if prefix and not object_keys:
+        raise ValueError("object_keys is required when prefix is set")
+
     object_keys = [prefix + key for key in object_keys]
     seconds_to_backdate = (days + 2) * 24 * 60 * 60
     change_objects_creation_date_in_noobaa_db(
@@ -5062,6 +5067,7 @@ def expire_objects_restore(bucket_name, object_keys=[]):
         "AND data ? 'restore_status'"
     )
     if object_keys:
-        psql_query += f" AND data->>'key' = ANY(ARRAY{object_keys})"
+        escaped_keys = ", ".join("'" + k.replace("'", "''") + "'" for k in object_keys)
+        psql_query += f" AND data->>'key' = ANY(ARRAY[{escaped_keys}])"
     psql_query += ";"
     exec_nb_db_query(psql_query)
