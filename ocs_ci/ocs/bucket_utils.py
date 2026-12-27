@@ -4926,3 +4926,142 @@ def wait_for_mcg_namespacestore_not_in_use(
         if not in_use:
             logger.info(f"Namespacestore '{namespacestore_name}' is no longer IN_USE")
             return
+
+
+def trigger_storage_class_transition(bucket_name, object_keys=[], prefix="", days=1):
+    """
+    Trigger a storage class transition of objects in a bucket by backdating their
+    creation date in the noobaa-db, making them immediately eligible for the
+    bucket's transition rule.
+
+    Note that this is a workaround for the fact that the shortest lifecycle
+    transition span is 1 day, which is too long for the tests to wait. The
+    lifecycle worker rounds an object's creation time up to the next UTC midnight
+    before adding the rule's Days, so the creation date is set days + 2 in the
+    past to guarantee eligibility across the midnight boundary.
+
+    Args:
+        bucket_name (str): The name of the bucket where the objects reside
+        object_keys (list): A list of object keys to transition
+            Note: If object_keys is empty, all objects in the bucket will be transitioned.
+        prefix (str): The prefix of the objects to transition
+        days (int): The number of days set in the bucket's transition rule
+
+    """
+    logger.info(
+        f"Triggering storage class transition of objects in bucket {bucket_name} "
+        f"by changing their creation date"
+    )
+
+    # Ensure prefix ends with a slash
+    if prefix and not prefix.endswith("/"):
+        prefix += "/"
+
+    object_keys = [prefix + key for key in object_keys]
+    seconds_to_backdate = (days + 2) * 24 * 60 * 60
+    change_objects_creation_date_in_noobaa_db(
+        bucket_name, object_keys, time.time() - seconds_to_backdate
+    )
+
+
+def wait_for_storage_class_transition(
+    s3_obj,
+    bucket_name,
+    object_keys,
+    target_storage_class,
+    prefix="",
+    timeout=600,
+    sleep=30,
+):
+    """
+    Wait for objects in a bucket to transition to the target storage class.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucket_name (str): The name of the bucket where the objects reside
+        object_keys (list): A list of object keys to wait on
+        target_storage_class (str): The storage class the objects are expected to
+            transition to, e.g. "DEEP_ARCHIVE"
+        prefix (str): The prefix of the objects to wait on
+        timeout (int): Timeout in seconds
+        sleep (int): Sleep interval in seconds between checks
+
+    Raises:
+        AssertionError: If not all objects transitioned within the timeout
+
+    """
+    # Ensure prefix ends with a slash
+    if prefix and not prefix.endswith("/"):
+        prefix += "/"
+    full_object_keys = [prefix + key for key in object_keys]
+
+    logger.info(
+        f"Waiting for objects {full_object_keys} in bucket {bucket_name} to "
+        f"transition to {target_storage_class} (timeout: {timeout}s)"
+    )
+
+    def _check_all_objects_transitioned():
+        for object_key in full_object_keys:
+            storage_class = s3_head_object(s3_obj, bucket_name, object_key).get(
+                "StorageClass"
+            )
+            logger.debug(
+                f"Object {object_key} storage class is {storage_class!r}, "
+                f"waiting for {target_storage_class!r}"
+            )
+            if storage_class != target_storage_class:
+                return False
+        return True
+
+    sampler = TimeoutSampler(
+        timeout=timeout,
+        sleep=sleep,
+        func=_check_all_objects_transitioned,
+    )
+    assert sampler.wait_for_func_status(result=True), (
+        f"Objects {full_object_keys} in bucket {bucket_name} did not transition "
+        f"to {target_storage_class} within {timeout} seconds"
+    )
+    logger.info(
+        f"Objects {full_object_keys} in bucket {bucket_name} transitioned to "
+        f"{target_storage_class}"
+    )
+
+
+def expire_objects_restore(bucket_name, object_keys=[]):
+    """
+    Expire the restore window of restored archive objects by backdating their
+    restore_status.expiry_time in the noobaa-db.
+
+    Note that this is a workaround for the fact that the shortest restore window
+    is 1 day, which is too long for the tests to wait. Backdating the expiry makes
+    the objects eligible for the ObjectsReclaimer, which purges the temporary
+    STANDARD restore copy and reverts them to archive-only.
+
+    Args:
+        bucket_name (str): The name of the bucket where the objects reside
+        object_keys (list): A list of object keys whose restore window to expire
+            Note:
+                If object_keys is empty, all restored objects in the bucket will
+                be affected.
+
+    """
+    logger.info(
+        f"Expiring the restore window of objects in bucket {bucket_name} "
+        f"by backdating their restore expiry"
+    )
+    past_expiry = "2000-01-01T00:00:00.000Z"
+    psql_query = (
+        "UPDATE objectmds "
+        "SET data = jsonb_set(data, '{restore_status,expiry_time}', "
+        f"to_jsonb('{past_expiry}'::text)) "
+        "WHERE data->>'bucket' IN ( "
+        "SELECT _id "
+        "FROM buckets "
+        f"WHERE data->>'name' = '{bucket_name}') "
+        "AND data ? 'restore_status'"
+    )
+    if object_keys:
+        psql_query += f" AND data->>'key' = ANY(ARRAY{object_keys})"
+    psql_query += ";"
+    exec_nb_db_query(psql_query)
