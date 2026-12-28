@@ -108,13 +108,15 @@ def bucket_class_factory(
                       **Very important** ttl field is in ms not seconds!!
 
                 - archive_policy (str): The name of an existing archive NamespaceStore
-                  to use as the deepArchiveResource. Supported only with the 'oc' interface.
+                  to use as the deepArchiveResource. Supported only with the 'oc' and
+                  'cli' interfaces, and on the 'cli' interface only over backingstores.
 
                 - archive_nss_dict (dict): A namespace store factory dictionary used to
                   create the archive NamespaceStore. The created store's name becomes the
                   archive_policy. For the archive platform, each entry is a tuple of
                   (amount, target_bucket, account_name). Supported only with the 'oc'
-                  interface.
+                  and 'cli' interfaces. The archive NamespaceStore is created using the
+                  same interface as the bucketclass.
 
         Returns:
             BucketClass: A Bucket Class object.
@@ -151,10 +153,10 @@ def bucket_class_factory(
 
             if (
                 archive_policy or "archive_nss_dict" in bucket_class_dict
-            ) and interface.lower() != "oc":
+            ) and interface.lower() not in ("oc", "cli"):
                 raise RuntimeError(
                     "archive_policy and archive_nss_dict are supported only with "
-                    f"the 'oc' interface, got: {interface}"
+                    f"the 'oc' and 'cli' interfaces, got: {interface}"
                 )
 
             if "archive_nss_dict" in bucket_class_dict:
@@ -282,6 +284,7 @@ def bucket_class_factory(
                     backingstores,
                     placement_policy,
                     replication_policy,
+                    archive_policy,
                 )
             else:
                 mcg_obj.cli_create_bucketclass_over_namespacestores(

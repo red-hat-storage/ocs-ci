@@ -8,6 +8,7 @@ import pytest
 
 from ocs_ci.framework.pytest_customization.marks import (
     tier1,
+    tier2,
     red_squad,
     runs_on_provider,
     mcg,
@@ -97,6 +98,10 @@ class TestDeepArchive(MCGTest):
         """
         Create an archive OBC backed by an NSFS archive target.
 
+        The archive NamespaceStore, the BucketClass and the OBC are all created
+        using the interface passed via indirect parametrization (OC | CLI),
+        defaulting to OC.
+
         A finalizer tears the archive bucket down before its backing account
         and archive NamespaceStore.
 
@@ -104,6 +109,9 @@ class TestDeepArchive(MCGTest):
             tuple: (OBC, NSFS) - the archive bucket and its NSFS backend
 
         """
+        interface = getattr(
+            request, "param", "OC"
+        )  # passed via optional indirect param
         nsfs_obj = NSFS()
         nsfs_bucket_factory(nsfs_obj)
         logger.info(
@@ -113,9 +121,9 @@ class TestDeepArchive(MCGTest):
 
         bucket = bucket_factory(
             1,
-            "OC",
+            interface,
             bucketclass={
-                "interface": "OC",
+                "interface": interface,
                 "archive_nss_dict": {
                     constants.ARCHIVE_PLATFORM: [
                         (1, nsfs_obj.bucket_name, nsfs_obj.account_name)
@@ -146,10 +154,20 @@ class TestDeepArchive(MCGTest):
         return obc, nsfs_obj
 
     @tier1
-    @pytest.mark.polarion_id("OCS-8226")
+    @pytest.mark.parametrize(
+        argnames="archive_bucket",
+        argvalues=[
+            pytest.param("OC", marks=[tier1, pytest.mark.polarion_id("OCS-8226")]),
+            pytest.param("CLI", marks=[tier2, pytest.mark.polarion_id("OCS-8512")]),
+        ],
+        indirect=True,
+    )
     def test_deep_archive_write_restore_delete(self, archive_bucket):
         """
         Test direct archive write, restore, and delete
+
+        Runs with the archive NamespaceStore, BucketClass and OBC created via
+        either OC (YAML) or the NooBaa CLI.
 
         1. Put object with DEEP_ARCHIVE storage class
         2. Put a standard object to the bucket

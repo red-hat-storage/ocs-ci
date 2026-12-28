@@ -225,8 +225,20 @@ def cli_create_namespacestore(
             pvc_size (int): Size in Gi of the PVC that will host the namespace filesystem
             sub_path (str): The path to a sub directory inside the PVC FS which the NSS will use as the root directory
             fs_backend (str): The file system backend type - CEPH_FS | GPFS | NFSv4. Defaults to None.
+            For the archive platform (constants.ARCHIVE_PLATFORM) the tuple is instead
+            (amount, target_bucket, account_name): the number of namespacestores to
+            create, the existing MCG bucket to use as the archive target, and the MCG
+            account whose noobaa-account-<name> secret grants access to it.
 
     """
+    if platform.lower() == constants.ARCHIVE_PLATFORM and (
+        not nss_tup or len(nss_tup) < 3 or not nss_tup[2]
+    ):
+        raise ValueError(
+            f"Archive namespacestore tuple must be "
+            f"(amount, target_bucket, account_name), got: {nss_tup}"
+        )
+
     nss_creation_cmd = "namespacestore create "
     NSS_MAPPING = {
         constants.AWS_PLATFORM: lambda: (
@@ -284,6 +296,13 @@ def cli_create_namespacestore(
             f"--pvc-name {uls_name} "
             + (f"--sub-path {nss_tup[2]}" if nss_tup[2] else "")
             + (f"--fs-backend {nss_tup[3]} " if nss_tup[3] else "")
+        ),
+        constants.ARCHIVE_PLATFORM: lambda: (
+            f"s3-compatible {nss_name} "
+            f"--endpoint {mcg_obj.s3_internal_endpoint} "
+            f"--secret-name noobaa-account-{nss_tup[2]} "
+            f"--target-bucket {uls_name} "
+            "--archive"
         ),
     }
     nss_creation_cmd += NSS_MAPPING[platform.lower()]()
