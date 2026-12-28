@@ -1851,6 +1851,76 @@ def nsfs_simulate_archive_restore(nsfs_obj, object_key, days):
     logger.info(f"Simulated restore completion on NSFS file: {result}")
 
 
+def nsfs_list_archive_files(nsfs_obj):
+    """
+    List the data files stored on an NSFS archive target.
+
+    NooBaa stores the data of archived objects under noobaa_storage/ on the NSFS
+    bucket that backs the archive NamespaceStore. The files are listed through a
+    noobaa-endpoint pod, which mounts the PVC at /nsfs/<nss_name>/<bucket_name>.
+
+    Args:
+        nsfs_obj (NSFS): The NSFS object with nss and bucket_name attributes
+
+    Returns:
+        list: The paths of the data files under noobaa_storage/
+
+    """
+    base_path = f"/nsfs/{nsfs_obj.nss.name}/{nsfs_obj.bucket_name}/noobaa_storage"
+    script = (
+        "import os\n"
+        f"for root, _, files in os.walk({base_path!r}):\n"
+        "    for name in files:\n"
+        "        print(os.path.join(root, name))\n"
+    )
+    # Pick a Running endpoint pod to avoid Terminating or not-yet-Ready pods
+    endpoint_pod = Pod(
+        **get_pods_having_label(
+            label=constants.NOOBAA_ENDPOINT_POD_LABEL,
+            namespace=config.ENV_DATA["cluster_namespace"],
+            statuses=[constants.STATUS_RUNNING],
+        )[0]
+    )
+    output = endpoint_pod.exec_cmd_on_pod(
+        f"python3 -c {shlex.quote(script)}", out_yaml_format=False
+    )
+    return output.split()
+
+
+def wait_for_nsfs_archive_file_count(nsfs_obj, expected_count, timeout=300, sleep=10):
+    """
+    Wait for the number of data files on an NSFS archive target to reach a value.
+    Used to wait for the reclaim of archived data, which is done by background workers.
+
+    Args:
+        nsfs_obj (NSFS): The NSFS object with nss and bucket_name attributes
+        expected_count (int): The expected number of data files
+        timeout (int): The maximum time in seconds to wait
+        sleep (int): The time in seconds to wait between checks
+
+    Returns:
+        list: The paths of the data files once the expected count is reached
+
+    Raises:
+        UnexpectedBehaviour: If the expected count was not reached in time
+
+    """
+    files = []
+    try:
+        for files in TimeoutSampler(timeout, sleep, nsfs_list_archive_files, nsfs_obj):
+            logger.info(
+                f"Archive data files on {nsfs_obj.bucket_name}: "
+                f"{len(files)}, expected {expected_count}"
+            )
+            if len(files) == expected_count:
+                return files
+    except TimeoutExpiredError:
+        raise UnexpectedBehaviour(
+            f"Expected {expected_count} archive data files on {nsfs_obj.bucket_name} "
+            f"after {timeout} seconds, found {len(files)}: {files}"
+        )
+
+
 def s3_put_object_tagging(s3_obj, bucketname, object_key, tags):
     """
     Boto3 client based object tagging

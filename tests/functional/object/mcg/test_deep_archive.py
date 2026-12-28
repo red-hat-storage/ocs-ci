@@ -24,9 +24,12 @@ from ocs_ci.ocs.bucket_utils import (
     s3_get_object,
     s3_head_object,
     s3_delete_object,
+    s3_delete_objects,
     s3_list_objects_v2,
+    nsfs_list_archive_files,
     trigger_storage_class_transition,
     wait_for_mcg_namespacestore_not_in_use,
+    wait_for_nsfs_archive_file_count,
     wait_for_storage_class_transition,
 )
 from ocs_ci.ocs.resources.mcg_lifecycle_policies import (
@@ -74,6 +77,8 @@ class TestDeepArchive(MCGTest):
         BUCKET_RECLAIMER_EMPTY_DELAY, OBJECT_RECLAIMER_EMPTY_DELAY - reduce the idle sleep of the
             bucket and object reclaimers from 30s to 5s, which speeds up the archive bucket
             teardown (archive copies are reclaimed by these workers after the OBC is deleted)
+        RECLAIM_GRACE - reduces the time a deleted object is left alone by the object reclaimer
+            from 5min to 10s, so that the archive copies of deleted objects are removed promptly
 
         """
         lifecycle_interval_in_ms = 2 * 60 * 1000
@@ -93,6 +98,7 @@ class TestDeepArchive(MCGTest):
                 (constants.LIFECYCLE_SCHED_MINUTES, lifecycle_schedule_minutes),
                 (constants.BUCKET_RECLAIMER_INTERVAL, 5 * 1000),
                 (constants.OBJECT_RECLAIMER_INTERVAL, 5 * 1000),
+                (constants.RECLAIM_GRACE, 10 * 1000),
             ]
         )
 
@@ -658,3 +664,95 @@ class TestDeepArchive(MCGTest):
                 archive_data,
                 StorageClass=deep_archive,
             )
+
+    @tier2
+    @pytest.mark.polarion_id("OCS-8514")
+    def test_deep_archive_batch_delete_and_obc_reclaim(self, archive_bucket):
+        """
+        Test batch deletion of mixed objects and reclaim of archived data on OBC deletion
+
+        1. On an archive-enabled bucket, put several standard objects and several
+           archived objects
+        2. Delete a mix of standard and archived objects in a single batch
+           DeleteObjects call
+        3. List the bucket - expect only the non-deleted objects remain
+        4. Check the archive storage - expect reclaimed data for the deleted
+           archived objects
+        5. Delete the OBC
+        6. Check the archive storage - expect all remaining archived data is reclaimed
+
+        """
+        obc, nsfs_obj = archive_bucket
+        # The bucket object is needed to delete the OBC; archive_bucket registers it
+        bucket = self.created_archive_buckets[0]
+        standard_keys = [f"standard-object-{i}" for i in range(3)]
+        archive_keys = [f"archive-object-{i}" for i in range(3)]
+        deleted_keys = standard_keys[:2] + archive_keys[:2]
+        remaining_keys = standard_keys[2:] + archive_keys[2:]
+        deep_archive = "DEEP_ARCHIVE"
+
+        # 1. Put several standard objects and several archived objects
+        logger.test_step("Put standard and archived objects to the bucket")
+        for key in standard_keys:
+            s3_put_object(obc, obc.bucket_name, key, f"standard data of {key}")
+        for key in archive_keys:
+            s3_put_object(
+                obc,
+                obc.bucket_name,
+                key,
+                f"archived data of {key}",
+                StorageClass=deep_archive,
+            )
+        listed_archive_files = nsfs_list_archive_files(nsfs_obj)
+        logger.assertion(
+            f"Archive data files: expected={len(archive_keys)}, "
+            f"actual={len(listed_archive_files)}"
+        )
+        assert len(listed_archive_files) == len(
+            archive_keys
+        ), f"Expected {len(archive_keys)} archive data files, found: {listed_archive_files}"
+
+        # 2. Delete a mix of standard and archived objects in a single batch call
+        logger.test_step(f"Batch delete {deleted_keys} in a single DeleteObjects call")
+        delete_resp = s3_delete_objects(
+            obc, obc.bucket_name, [{"Key": key} for key in deleted_keys]
+        )
+        deleted_resp_keys = [obj["Key"] for obj in delete_resp.get("Deleted", [])]
+        logger.assertion(
+            f"Deleted: expected={sorted(deleted_keys)}, "
+            f"actual={sorted(deleted_resp_keys)}, errors={delete_resp.get('Errors')}"
+        )
+        assert not delete_resp.get(
+            "Errors"
+        ), f"Batch delete returned errors: {delete_resp['Errors']}"
+        assert sorted(deleted_resp_keys) == sorted(
+            deleted_keys
+        ), f"Expected {sorted(deleted_keys)} deleted, got {sorted(deleted_resp_keys)}"
+
+        # 3. List the bucket - expect only the non-deleted objects remain
+        logger.test_step("Verify only the non-deleted objects remain in the listing")
+        list_resp = s3_list_objects_v2(obc, obc.bucket_name)
+        listed_keys = [obj["Key"] for obj in list_resp.get("Contents", [])]
+        logger.assertion(
+            f"Listed keys: expected={sorted(remaining_keys)}, actual={sorted(listed_keys)}"
+        )
+        assert sorted(listed_keys) == sorted(
+            remaining_keys
+        ), f"Expected {sorted(remaining_keys)} in listing, got {sorted(listed_keys)}"
+
+        # 4. Check the archive storage - expect reclaimed data for deleted archived objects
+        logger.test_step(
+            "Verify archive data of the deleted archived objects is reclaimed"
+        )
+        remaining_archive_count = len(archive_keys) - 2
+        wait_for_nsfs_archive_file_count(nsfs_obj, remaining_archive_count)
+
+        # 5. Delete the OBC
+        logger.test_step("Delete the OBC")
+        bucket.delete(verify=True)
+        # The OBC is already gone, so the archive_teardown fixture must skip it
+        self.created_archive_buckets.remove(bucket)
+
+        # 6. Check the archive storage - expect all remaining archived data is reclaimed
+        logger.test_step("Verify all archive data is reclaimed after OBC deletion")
+        wait_for_nsfs_archive_file_count(nsfs_obj, 0)
