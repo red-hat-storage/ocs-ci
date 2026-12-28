@@ -43,19 +43,24 @@ class TestReplicationWithVersioning(MCGTest):
     """
 
     @pytest.fixture(autouse=True, scope="class")
-    def reduce_replication_delay_setup(self, add_env_vars_to_noobaa_core_class):
+    def reduce_replication_delay_setup(self, add_env_vars_to_noobaa_config_class):
         """
         Reduce the replication delay to one minute
 
+        From ODF 5.1 the replication scanners run in the noobaa-bg-workers pod,
+        not noobaa-core. Setting the delay on the shared noobaa-config ConfigMap
+        reaches every NooBaa pod, so it applies wherever the scanners run.
+
         Args:
-            new_delay_in_miliseconds (function): A function to add env vars to the noobaa-core pod
+            add_env_vars_to_noobaa_config_class (function): A function to add env vars to the
+                noobaa-config configmap
         """
         new_delay_in_miliseconds = 60 * 1000
         new_env_var_tuples = [
             (constants.BUCKET_REPLICATOR_DELAY_PARAM, new_delay_in_miliseconds),
             (constants.BUCKET_LOG_REPLICATOR_DELAY_PARAM, new_delay_in_miliseconds),
         ]
-        add_env_vars_to_noobaa_core_class(new_env_var_tuples)
+        add_env_vars_to_noobaa_config_class(new_env_var_tuples)
 
     @pytest.fixture()
     def make_buckets_with_versioning(self, bucket_factory, mcg_obj, awscli_pod_session):
@@ -249,11 +254,13 @@ class TestReplicationWithVersioning(MCGTest):
         )
 
         # Increase the replication delay to avoid race condition issues
-        # where non-latest versions get replicated in between writes
+        # where non-latest versions get replicated in between writes. Set it on
+        # the shared noobaa-config ConfigMap so it reaches the bg-workers pod
+        # that runs the replication scanner from ODF 5.1.
         longer_interval_in_miliseconds = 3 * 60 * 1000
         OCP().exec_oc_cmd(
             (
-                f"set env statefulset/{constants.NOOBAA_CORE_STATEFULSET} "
+                f"set data configmap/{constants.NOOBAA_CONFIGMAP} "
                 f"{constants.BUCKET_REPLICATOR_DELAY_PARAM}={longer_interval_in_miliseconds} "
                 f"{constants.BUCKET_LOG_REPLICATOR_DELAY_PARAM}={longer_interval_in_miliseconds} "
             )

@@ -51,13 +51,20 @@ class TestObjectExpiration(MCGTest):
     # NOTE: This is a workaround for the fact that the lifecycle background worker
     # runs every 8 hours by default, which is too long for the tests to wait
     @pytest.fixture(scope="class", autouse=True)
-    def reduce_expiration_interval(self, add_env_vars_to_noobaa_core_class):
+    def reduce_expiration_interval(
+        self,
+        add_env_vars_to_noobaa_config_class,
+    ):
         """
-        Reduce the interval in which the lifecycle background worker is running
+        Reduce the interval in which the lifecycle background worker is running.
 
+        From ODF 5.1 the lifecycle worker runs in the dedicated
+        noobaa-bg-workers pod, not noobaa-core. Setting the knob on the shared
+        noobaa-config ConfigMap reaches every NooBaa pod (including the
+        bg-workers), so it applies regardless of which pod hosts the worker.
         """
         new_interval_in_miliseconds = 2 * 60 * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config_class(
             [
                 (constants.LIFECYCLE_INTERVAL_PARAM, new_interval_in_miliseconds),
                 (constants.LIFECYCLE_SCHED_MINUTES, new_interval_in_miliseconds),

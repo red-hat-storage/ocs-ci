@@ -10497,27 +10497,31 @@ def setup_logwriter_rbd_workload(
 
 
 @pytest.fixture(scope="session")
-def reduce_expiration_interval_session(add_env_vars_to_noobaa_core_session):
+def reduce_expiration_interval_session(add_env_vars_to_noobaa_config_session):
     """
     Session scoped fixture to reduce the object expiration interval check
 
     """
-    return reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_session)
+    return reduce_expiration_interval_factory(add_env_vars_to_noobaa_config_session)
 
 
 @pytest.fixture()
-def reduce_expiration_interval(add_env_vars_to_noobaa_core_class):
+def reduce_expiration_interval(add_env_vars_to_noobaa_config_class):
     """
     Function scoped fixture to reduce the object expiration interval check
 
     """
-    return reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_class)
+    return reduce_expiration_interval_factory(add_env_vars_to_noobaa_config_class)
 
 
-def reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_class):
+def reduce_expiration_interval_factory(add_env_vars_to_noobaa_config):
     """
     Reduce the interval in which the lifecycle
     background worker is running
+
+    From ODF 5.1 the lifecycle worker runs in the noobaa-bg-workers pod, not
+    noobaa-core. Setting the knob on the shared noobaa-config ConfigMap reaches
+    every NooBaa pod, so it applies wherever the worker runs.
 
     """
 
@@ -10528,7 +10532,7 @@ def reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_class):
 
         """
         new_intervals_in_miliseconds = 60 * interval * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config(
             [(constants.LIFECYCLE_INTERVAL_PARAM, new_intervals_in_miliseconds)]
         )
 
@@ -10536,27 +10540,31 @@ def reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_class):
 
 
 @pytest.fixture(scope="session")
-def change_lifecycle_schedule_min_session(add_env_vars_to_noobaa_core_session):
+def change_lifecycle_schedule_min_session(add_env_vars_to_noobaa_config_session):
     """
     Session scoped fixture to change the lifecycle schedule minute
 
     """
-    return change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_session)
+    return change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_config_session)
 
 
 @pytest.fixture()
-def change_lifecycle_schedule_min(add_env_vars_to_noobaa_core_class):
+def change_lifecycle_schedule_min(add_env_vars_to_noobaa_config_class):
     """
     Function scoped fixture to change the lifecycle schedule minute
 
     """
-    return change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_class)
+    return change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_config_class)
 
 
-def change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_class):
+def change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_config):
     """
     Change the lifecycle schedule minute. i.e, that is delay between
     the each run when lifecycle expiration is identfied.
+
+    From ODF 5.1 the lifecycle worker runs in the noobaa-bg-workers pod, not
+    noobaa-core. Setting the knob on the shared noobaa-config ConfigMap reaches
+    every NooBaa pod, so it applies wherever the worker runs.
 
     """
 
@@ -10567,7 +10575,7 @@ def change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_class):
 
         """
         new_interval_in_milliseconds = 60 * interval * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config(
             [(constants.LIFECYCLE_SCHED_MINUTES, new_interval_in_milliseconds)]
         )
 
@@ -10576,11 +10584,15 @@ def change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_class):
 
 @pytest.fixture()
 def change_lifecycle_batch_size(
-    add_env_vars_to_noobaa_core_class, add_env_vars_to_noobaa_endpoint_class
+    add_env_vars_to_noobaa_config_class, add_env_vars_to_noobaa_endpoint_class
 ):
     """
     Change the batch size for the object lifecycle
     by modifying the environment variable LIFECYCLE_BATCH_SIZE
+
+    The lifecycle worker runs in the noobaa-bg-workers pod from ODF 5.1; the
+    shared noobaa-config ConfigMap reaches it. The endpoint is patched directly
+    as its env is not sourced from that ConfigMap.
 
     """
 
@@ -10590,7 +10602,7 @@ def change_lifecycle_batch_size(
             new_lifecycle_batch_size (int): New value for the lifecycle batch size
 
         """
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config_class(
             [(constants.LIFECYCLE_BATCH_SIZE_PARAM, new_lifecycle_batch_size)]
         )
 
@@ -10602,9 +10614,13 @@ def change_lifecycle_batch_size(
 
 
 @pytest.fixture()
-def reduce_replication_delay(add_env_vars_to_noobaa_core_class):
+def reduce_replication_delay(add_env_vars_to_noobaa_config_class):
     """
     Fixture to reduce the replication cycle delay
+
+    From ODF 5.1 the replication scanners run in the noobaa-bg-workers pod, not
+    noobaa-core. Setting the knobs on the shared noobaa-config ConfigMap reaches
+    every NooBaa pod, so they apply wherever the scanners run.
 
     """
 
@@ -10619,7 +10635,7 @@ def reduce_replication_delay(add_env_vars_to_noobaa_core_class):
             (constants.BUCKET_REPLICATOR_DELAY_PARAM, new_delay_in_milliseconfs),
             (constants.BUCKET_LOG_REPLICATOR_DELAY_PARAM, new_delay_in_milliseconfs),
         ]
-        add_env_vars_to_noobaa_core_class(new_env_var_touples)
+        add_env_vars_to_noobaa_config_class(new_env_var_touples)
 
     return factory
 
@@ -10936,12 +10952,17 @@ def create_scale_pods_and_pvcs_using_kube_job_on_hci_clients(request):
 
 
 @pytest.fixture()
-def reduce_replication_delay_setup(add_env_vars_to_noobaa_core_class):
+def reduce_replication_delay_setup(add_env_vars_to_noobaa_config_class):
     """
     A fixture to reduce the replication delay to one minute.
 
+    From ODF 5.1 the replication scanners run in the noobaa-bg-workers pod, not
+    noobaa-core. Setting the knobs on the shared noobaa-config ConfigMap reaches
+    every NooBaa pod, so they apply wherever the scanners run.
+
     Args:
-        new_delay_in_miliseconds (function): A function to add env vars to the noobaa-core pod
+        add_env_vars_to_noobaa_config_class (function): A function to add env vars to the
+            noobaa-config configmap
 
     """
     log.warning("Reducing replication delay")
@@ -10951,7 +10972,7 @@ def reduce_replication_delay_setup(add_env_vars_to_noobaa_core_class):
             (constants.BUCKET_REPLICATOR_DELAY_PARAM, new_delay_in_miliseconds),
             (constants.BUCKET_LOG_REPLICATOR_DELAY_PARAM, new_delay_in_miliseconds),
         ]
-        add_env_vars_to_noobaa_core_class(new_env_var_tuples)
+        add_env_vars_to_noobaa_config_class(new_env_var_tuples)
 
     return factory
 

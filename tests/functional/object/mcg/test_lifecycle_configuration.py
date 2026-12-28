@@ -63,17 +63,21 @@ class TestLifecycleConfiguration(MCGTest):
     """
 
     @pytest.fixture(scope="class", autouse=True)
-    def reduce_expiration_interval(self, add_env_vars_to_noobaa_core_class):
+    def reduce_expiration_interval(self, add_env_vars_to_noobaa_config_class):
         """
         Reduce the interval in which the lifecycle background worker is running
 
+        From ODF 5.1 the lifecycle worker runs in the noobaa-bg-workers pod,
+        not noobaa-core. Setting the interval on the shared noobaa-config
+        ConfigMap reaches every NooBaa pod, so it applies wherever the worker runs.
+
         Args:
-            add_env_vars_to_noobaa_core_class (function): Factory fixture for adding environment variables
-            to the noobaa-core statefulset
+            add_env_vars_to_noobaa_config_class (function): Factory fixture for adding environment
+            variables to the noobaa-config configmap
 
         """
         new_interval_in_miliseconds = 2 * 60 * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config_class(
             [
                 (constants.LIFECYCLE_INTERVAL_PARAM, new_interval_in_miliseconds),
                 (constants.LIFECYCLE_SCHED_MINUTES, 0),
