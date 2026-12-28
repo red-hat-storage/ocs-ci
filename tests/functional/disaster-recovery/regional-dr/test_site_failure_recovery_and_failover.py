@@ -391,7 +391,11 @@ class TestSiteFailureRecoveryAndFailover:
                     executor.submit(
                         failover,
                         failover_cluster=secondary_cluster_name,
-                        namespace=wl.workload_namespace,
+                        namespace=(
+                            constants.GITOPS_CLUSTER_NAMESPACE
+                            if wl.workload_type != constants.SUBSCRIPTION
+                            else wl.workload_namespace
+                        ),
                         workload_type=wl.workload_type,
                         workload_placement_name=(
                             wl.appset_placement_name

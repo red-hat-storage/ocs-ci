@@ -218,7 +218,11 @@ class TestNeutralHubFailureAndRecovery:
                     executor.submit(
                         failover,
                         failover_cluster=secondary_cluster_name,
-                        namespace=wl.workload_namespace,
+                        namespace=(
+                            constants.GITOPS_CLUSTER_NAMESPACE
+                            if wl.workload_type != constants.SUBSCRIPTION
+                            else wl.workload_namespace
+                        ),
                         workload_type=wl.workload_type,
                         workload_placement_name=(
                             wl.appset_placement_name
@@ -251,7 +255,7 @@ class TestNeutralHubFailureAndRecovery:
         config.switch_to_cluster_by_name(primary_cluster_name)
         logger.info("Recover the primary managed cluster")
         nodes_multicluster[active_primary_index].start_nodes(
-            active_primary_cluster_node_objs
+            nodes=active_primary_cluster_node_objs
         )
         wait_for_nodes_status([node.name for node in active_primary_cluster_node_objs])
 
@@ -317,7 +321,11 @@ class TestNeutralHubFailureAndRecovery:
                     executor.submit(
                         relocate,
                         preferred_cluster=primary_cluster_name,
-                        namespace=wl.workload_namespace,
+                        namespace=(
+                            constants.GITOPS_CLUSTER_NAMESPACE
+                            if wl.workload_type != constants.SUBSCRIPTION
+                            else wl.workload_namespace
+                        ),
                         workload_type=wl.workload_type,
                         workload_placement_name=(
                             wl.appset_placement_name
