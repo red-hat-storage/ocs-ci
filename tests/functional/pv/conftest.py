@@ -284,6 +284,16 @@ def rbd_storageclass_with_image_features_factory(request):
             OCS: The created StorageClass
 
         """
+        sc_name = helpers.create_unique_resource_name("features", "sc")
+
+        def delete_storageclass():
+            # The StorageClass may not exist if its creation failed
+            OCP(kind=constants.STORAGECLASS).exec_oc_cmd(
+                f"delete {constants.STORAGECLASS} {sc_name} --ignore-not-found",
+                out_yaml_format=False,
+            )
+
+        request.addfinalizer(delete_storageclass)
         default_sc = helpers.default_storage_class(constants.CEPHBLOCKPOOL)
         default_sc_data = OCP(kind=constants.STORAGECLASS).get(
             resource_name=default_sc.name
@@ -291,7 +301,7 @@ def rbd_storageclass_with_image_features_factory(request):
         sc_data = {
             "apiVersion": "storage.k8s.io/v1",
             "kind": constants.STORAGECLASS,
-            "metadata": {"name": helpers.create_unique_resource_name("features", "sc")},
+            "metadata": {"name": sc_name},
             "provisioner": default_sc_data["provisioner"],
             "parameters": {
                 **default_sc_data["parameters"],
@@ -301,9 +311,7 @@ def rbd_storageclass_with_image_features_factory(request):
             "allowVolumeExpansion": default_sc_data.get("allowVolumeExpansion", True),
             "volumeBindingMode": default_sc_data["volumeBindingMode"],
         }
-        sc_obj = helpers.create_resource(**sc_data)
-        request.addfinalizer(sc_obj.delete)
-        return sc_obj
+        return helpers.create_resource(**sc_data)
 
     return factory
 
