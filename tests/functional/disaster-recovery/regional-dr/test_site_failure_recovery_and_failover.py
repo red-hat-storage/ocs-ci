@@ -34,6 +34,7 @@ from ocs_ci.helpers.dr_helpers import (
     relocate,
     get_scheduling_interval,
     create_klusterlet_config,
+    wait_for_klusterlet_config,
     remove_parameter_klusterlet_config,
     configure_rdr_hub_recovery,
 )
@@ -152,9 +153,13 @@ class TestSiteFailureRecoveryAndFailover:
         time.sleep(wait_time)
 
         config.switch_ctx(get_passive_acm_index())
-        # Create KlusterletConfig
-        logger.info("Create klusterletconfig on passive hub")
-        create_klusterlet_config()
+        ocs_ver = version.get_semantic_ocs_version_from_config()
+        # From OCS 5.1, the global KlusterletConfig is auto-created on the
+        # passive hub after the restore CR is applied, so manual creation is
+        # only needed on older versions.
+        if ocs_ver < version.VERSION_5_1:
+            logger.info("Create klusterletconfig on passive hub")
+            create_klusterlet_config()
 
         # Restore new hub
         logger.info("Restore backups on the passive hub cluster")
@@ -167,7 +172,8 @@ class TestSiteFailureRecoveryAndFailover:
         verify_restore_is_completed()
 
         config.switch_ctx(get_passive_acm_index())
-        ocs_ver = version.get_semantic_ocs_version_from_config()
+        if ocs_ver >= version.VERSION_5_1:
+            wait_for_klusterlet_config()
 
         # On OCS >= 4.19: verify DRCluster statuses reflect the site-failure state.
         # The secondary (surviving) DRCluster should reach Validated=True; the

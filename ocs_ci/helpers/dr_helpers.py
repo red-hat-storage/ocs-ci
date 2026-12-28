@@ -2879,6 +2879,55 @@ def get_nodes_from_active_zone(namespace):
     )
 
 
+def wait_for_klusterlet_config(timeout=300):
+    """
+    Wait for the global KlusterletConfig to exist on the passive hub and
+    verify it carries the expected appliedManifestWorkEvictionGracePeriod.
+
+    From OCS 5.1, the global KlusterletConfig is auto-created after the
+    restore CR is applied with appliedManifestWorkEvictionGracePeriod set
+    to "24h".
+
+    Args:
+        timeout (int): Maximum seconds to wait (default: 300).
+
+    Raises:
+        TimeoutExpiredError: If no KlusterletConfig appears within timeout.
+        AssertionError: If the KlusterletConfig exists but does not have the
+            expected appliedManifestWorkEvictionGracePeriod value.
+    """
+    _EXPECTED_EVICTION_PERIOD = "24h"
+    logger.info(
+        "Waiting for global KlusterletConfig to be auto-created on the passive hub"
+    )
+    klusterlet_config_ocp = ocp.OCP(kind=constants.KLUSTERLET_CONFIG)
+    for sample in TimeoutSampler(
+        timeout=timeout,
+        sleep=15,
+        func=klusterlet_config_ocp.get,
+    ):
+        items = (sample or {}).get("items", [])
+        if items:
+            name = items[0]["metadata"]["name"]
+            logger.info(f"Global KlusterletConfig '{name}' auto-created on passive hub")
+            actual = (
+                items[0].get("spec", {}).get("appliedManifestWorkEvictionGracePeriod")
+            )
+            assert actual == _EXPECTED_EVICTION_PERIOD, (
+                f"KlusterletConfig '{name}' has "
+                f"appliedManifestWorkEvictionGracePeriod={actual!r}, "
+                f"expected {_EXPECTED_EVICTION_PERIOD!r}"
+            )
+            logger.info(
+                f"KlusterletConfig '{name}' appliedManifestWorkEvictionGracePeriod "
+                f"is correctly set to {_EXPECTED_EVICTION_PERIOD!r}"
+            )
+            return
+    raise TimeoutExpiredError(
+        f"Global KlusterletConfig was not auto-created on passive hub within {timeout}s"
+    )
+
+
 def create_klusterlet_config():
     """
     Create klusterletconfig after hub recovery to avoid eviction
