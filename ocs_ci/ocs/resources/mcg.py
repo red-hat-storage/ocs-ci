@@ -767,8 +767,7 @@ class MCG:
             backingstores (list): The backing stores to use as part of the policy.
             placement_policy (str): The placement policy to be used - Mirror | Spread
             replication_policy (dict): The replication policy dictionary
-            archive_policy (str): Name of the archive NamespaceStore to use
-                as the deep archive resource
+            archive_policy (str): Name of the archive NamespaceStore to use as the deep archive resource
 
         Returns:
             OCS: The bucket class resource

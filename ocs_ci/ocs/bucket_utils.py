@@ -1859,6 +1859,11 @@ def nsfs_list_archive_files(nsfs_obj):
     bucket that backs the archive NamespaceStore. The files are listed through a
     noobaa-endpoint pod, which mounts the PVC at /nsfs/<nss_name>/<bucket_name>.
 
+    The listing fails if the NSFS bucket directory is not mounted or a directory
+    cannot be scanned, so that an unreachable archive target is never mistaken for
+    a reclaimed one. A missing noobaa_storage/ directory under an existing NSFS
+    bucket directory is treated as an empty listing.
+
     Args:
         nsfs_obj (NSFS): The NSFS object with nss and bucket_name attributes
 
@@ -1866,12 +1871,17 @@ def nsfs_list_archive_files(nsfs_obj):
         list: The paths of the data files under noobaa_storage/
 
     """
-    base_path = f"/nsfs/{nsfs_obj.nss.name}/{nsfs_obj.bucket_name}/noobaa_storage"
+    bucket_path = f"/nsfs/{nsfs_obj.nss.name}/{nsfs_obj.bucket_name}"
+    base_path = f"{bucket_path}/noobaa_storage"
     script = (
         "import os\n"
-        f"for root, _, files in os.walk({base_path!r}):\n"
-        "    for name in files:\n"
-        "        print(os.path.join(root, name))\n"
+        f"assert os.path.isdir({bucket_path!r}), 'NSFS bucket dir is not available'\n"
+        "def fail(err):\n"
+        "    raise err\n"
+        f"if os.path.isdir({base_path!r}):\n"
+        f"    for root, _, files in os.walk({base_path!r}, onerror=fail):\n"
+        "        for name in files:\n"
+        "            print(os.path.join(root, name))\n"
     )
     # Pick a Running endpoint pod to avoid Terminating or not-yet-Ready pods
     endpoint_pod = Pod(
@@ -1905,9 +1915,9 @@ def wait_for_nsfs_archive_file_count(nsfs_obj, expected_count, timeout=300, slee
         UnexpectedBehaviour: If the expected count was not reached in time
 
     """
-    files = []
+    sampler = TimeoutSampler(timeout, sleep, nsfs_list_archive_files, nsfs_obj)
     try:
-        for files in TimeoutSampler(timeout, sleep, nsfs_list_archive_files, nsfs_obj):
+        for files in sampler:
             logger.info(
                 f"Archive data files on {nsfs_obj.bucket_name}: "
                 f"{len(files)}, expected {expected_count}"
@@ -1917,7 +1927,8 @@ def wait_for_nsfs_archive_file_count(nsfs_obj, expected_count, timeout=300, slee
     except TimeoutExpiredError:
         raise UnexpectedBehaviour(
             f"Expected {expected_count} archive data files on {nsfs_obj.bucket_name} "
-            f"after {timeout} seconds, found {len(files)}: {files}"
+            f"after {timeout} seconds, last result: {sampler.last_result}, "
+            f"last listing error: {type(sampler.last_exception).__name__}"
         )
 
 

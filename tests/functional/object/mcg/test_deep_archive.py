@@ -176,7 +176,6 @@ class TestDeepArchive(MCGTest):
 
         return OBC(bucket.name), nsfs_obj
 
-    @tier1
     @pytest.mark.parametrize(
         argnames="archive_bucket",
         argvalues=[
@@ -642,7 +641,7 @@ class TestDeepArchive(MCGTest):
 
         # 11. Attempt to put an object to the archive - expect rejection
         logger.test_step("Verify DEEP_ARCHIVE write is rejected after policy removal")
-        with pytest.raises(boto3exception.ClientError):
+        with pytest.raises(boto3exception.ClientError, match="InvalidStorageClass"):
             s3_put_object(
                 obc,
                 obc.bucket_name,
@@ -656,7 +655,7 @@ class TestDeepArchive(MCGTest):
             "Verify DEEP_ARCHIVE write is rejected on a bucket that never had an "
             "archive policy"
         )
-        with pytest.raises(boto3exception.ClientError):
+        with pytest.raises(boto3exception.ClientError, match="InvalidStorageClass"):
             s3_put_object(
                 never_archived_obc,
                 never_archived_obc.bucket_name,
@@ -695,6 +694,10 @@ class TestDeepArchive(MCGTest):
         logger.test_step("Put standard and archived objects to the bucket")
         for key in standard_keys:
             s3_put_object(obc, obc.bucket_name, key, f"standard data of {key}")
+        # Each archived put must add exactly one data file to the archive target;
+        # record which file belongs to which key to verify the reclaim by identity
+        archive_files_by_key = {}
+        known_files = set()
         for key in archive_keys:
             s3_put_object(
                 obc,
@@ -703,14 +706,14 @@ class TestDeepArchive(MCGTest):
                 f"archived data of {key}",
                 StorageClass=deep_archive,
             )
-        listed_archive_files = nsfs_list_archive_files(nsfs_obj)
-        logger.assertion(
-            f"Archive data files: expected={len(archive_keys)}, "
-            f"actual={len(listed_archive_files)}"
-        )
-        assert len(listed_archive_files) == len(
-            archive_keys
-        ), f"Expected {len(archive_keys)} archive data files, found: {listed_archive_files}"
+            current_files = set(nsfs_list_archive_files(nsfs_obj))
+            new_files = current_files - known_files
+            logger.assertion(f"New archive data files after put of {key}: {new_files}")
+            assert (
+                len(new_files) == 1 and known_files <= current_files
+            ), f"Expected exactly one new archive data file for {key}, got: {new_files}"
+            archive_files_by_key[key] = new_files.pop()
+            known_files = current_files
 
         # 2. Delete a mix of standard and archived objects in a single batch call
         logger.test_step(f"Batch delete {deleted_keys} in a single DeleteObjects call")
@@ -744,8 +747,17 @@ class TestDeepArchive(MCGTest):
         logger.test_step(
             "Verify archive data of the deleted archived objects is reclaimed"
         )
-        remaining_archive_count = len(archive_keys) - 2
-        wait_for_nsfs_archive_file_count(nsfs_obj, remaining_archive_count)
+        expected_files = sorted(archive_files_by_key[key] for key in archive_keys[2:])
+        remaining_files = wait_for_nsfs_archive_file_count(
+            nsfs_obj, len(expected_files)
+        )
+        logger.assertion(
+            f"Remaining archive data files: expected={expected_files}, "
+            f"actual={sorted(remaining_files)}"
+        )
+        assert (
+            sorted(remaining_files) == expected_files
+        ), f"Expected only {expected_files} to remain, found: {sorted(remaining_files)}"
 
         # 5. Delete the OBC
         logger.test_step("Delete the OBC")
