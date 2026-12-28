@@ -20,6 +20,7 @@ from ocs_ci.ocs import constants
 from ocs_ci.ocs.acm.acm import AcmAddClusters
 from ocs_ci.helpers.dr_helpers_ui import (
     check_or_assign_drpolicy_for_discovered_vms_via_ui,
+    ensure_acm_ui_logged_in,
     navigate_using_fleet_virtualization,
 )
 from ocs_ci.ocs.dr.dr_workload import validate_data_integrity_vm
@@ -132,6 +133,8 @@ class TestVMAutoCleanUp:
 
         logger.info(f"CNV workloads instance is {cnv_workloads}")
 
+        # CLI deploy can expire the session-scoped ACM login; re-auth before UI
+        ensure_acm_ui_logged_in()
         acm_obj = AcmAddClusters()
         primary_cluster_name = cnv_workloads[0].preferred_primary_cluster
         logger.info(
