@@ -71,6 +71,9 @@ class TestDeepArchive(MCGTest):
             asleep for up to an hour and the first restore never completes in time)
         LIFECYCLE_INTERVAL - reduces the lifecycle background worker wake interval from 8h to 2min
         LIFECYCLE_SCHEDULE_MIN - reduces the per-rule lifecycle schedule guard from 5min to 2min
+        BUCKET_RECLAIMER_EMPTY_DELAY, OBJECT_RECLAIMER_EMPTY_DELAY - reduce the idle sleep of the
+            bucket and object reclaimers from 30s to 5s, which speeds up the archive bucket
+            teardown (archive copies are reclaimed by these workers after the OBC is deleted)
 
         """
         lifecycle_interval_in_ms = 2 * 60 * 1000
@@ -88,6 +91,8 @@ class TestDeepArchive(MCGTest):
                 (constants.RESTORE_WORKER_INACTIVE_DELAY, 30 * 1000),
                 (constants.LIFECYCLE_INTERVAL_PARAM, lifecycle_interval_in_ms),
                 (constants.LIFECYCLE_SCHED_MINUTES, lifecycle_schedule_minutes),
+                (constants.BUCKET_RECLAIMER_INTERVAL, 5 * 1000),
+                (constants.OBJECT_RECLAIMER_INTERVAL, 5 * 1000),
             ]
         )
 
