@@ -96,10 +96,38 @@ class TestDeepArchive(MCGTest):
             ]
         )
 
+    @pytest.fixture(autouse=True)
+    def archive_teardown(self, mcg_obj_session, nsfs_bucket_factory):
+        """
+        Delete and fully reclaim the archive buckets created by a test, instead
+        of leaving them to bucket_factory, so that it completes while the archive
+        account still exists; otherwise deep-archive reclaim deadlocks once the
+        account is gone and leaves the archive NamespaceStore stuck IN_USE.
+
+        Tests and fixtures register what they create in:
+            self.created_archive_buckets: the buckets that have (or had) an archive policy
+            self.created_nss: the names of the archive NamespaceStores
+
+        Depending on nsfs_bucket_factory (and, through it, bucket_factory and
+        mcg_account_factory) makes this fixture set up after them, so it is torn
+        down before them.
+
+        """
+        self.created_archive_buckets = []
+        self.created_nss = []
+
+        yield
+
+        for bucket in self.created_archive_buckets:
+            obc = OBC(bucket.name)
+            for obj in s3_list_objects_v2(obc, obc.bucket_name).get("Contents", []):
+                s3_delete_object(obc, obc.bucket_name, obj["Key"])
+            bucket.delete()
+        for nss_name in self.created_nss:
+            wait_for_mcg_namespacestore_not_in_use(mcg_obj_session, nss_name)
+
     @pytest.fixture()
-    def archive_bucket(
-        self, request, mcg_obj_session, nsfs_bucket_factory, bucket_factory
-    ):
+    def archive_bucket(self, request, nsfs_bucket_factory, bucket_factory):
         """
         Create an archive OBC backed by an NSFS archive target.
 
@@ -107,8 +135,8 @@ class TestDeepArchive(MCGTest):
         using the interface passed via indirect parametrization (OC | CLI),
         defaulting to OC.
 
-        A finalizer tears the archive bucket down before its backing account
-        and archive NamespaceStore.
+        The bucket and the archive NamespaceStore are registered for the
+        archive_teardown fixture.
 
         Returns:
             tuple: (OBC, NSFS) - the archive bucket and its NSFS backend
@@ -137,26 +165,10 @@ class TestDeepArchive(MCGTest):
             },
         )[0]
         logger.info(f"Archive OBC bound: {bucket.name}")
-        obc = OBC(bucket.name)
+        self.created_archive_buckets.append(bucket)
+        self.created_nss.append(bucket.bucketclass.archive_policy)
 
-        def _teardown_archive_bucket():
-            """
-            Delete and fully reclaim the archive bucket here, instead of leaving
-            it to bucket_factory, so it completes while the archive account still
-            exists; otherwise deep-archive reclaim deadlocks once the account is
-            gone and leaves the archive NamespaceStore stuck IN_USE.
-            """
-            archive_nss = mcg_obj_session.send_rpc_query(
-                "bucket_api", "read_bucket", params={"name": obc.bucket_name}
-            ).json()["reply"]["archive_policy"]["deep_archive_resource"]["resource"]
-            for obj in s3_list_objects_v2(obc, obc.bucket_name).get("Contents", []):
-                s3_delete_object(obc, obc.bucket_name, obj["Key"])
-            bucket.delete()
-            wait_for_mcg_namespacestore_not_in_use(mcg_obj_session, archive_nss)
-
-        request.addfinalizer(_teardown_archive_bucket)
-
-        return obc, nsfs_obj
+        return OBC(bucket.name), nsfs_obj
 
     @tier1
     @pytest.mark.parametrize(
@@ -481,3 +493,168 @@ class TestDeepArchive(MCGTest):
         ), f"Restore header should be gone after expiry, got {head_resp.get('Restore')!r}"
         with pytest.raises(boto3exception.ClientError, match="InvalidObjectState"):
             s3_get_object(obc, obc.bucket_name, object_key)
+
+    @tier2
+    @pytest.mark.polarion_id("OCS-8513")
+    def test_deep_archive_update_remove_archive_policy(
+        self,
+        mcg_obj_session,
+        nsfs_bucket_factory,
+        namespace_store_factory,
+        bucket_factory,
+    ):
+        """
+        Test adding and removing an archive policy on an existing bucket
+
+        1. Create an archive NamespaceStore
+        2. Create a standard BucketClass without archive policy
+        3. Create an OBC on the standard BucketClass
+        4. Put a standard object and read it back - expect success
+        5. Add an archive policy to the bucket via the NooBaa CLI, referencing the archive NSS
+        6. Put an object directly to the archive
+        7. Head the archived object - expect archive storage class
+        8. Attempt to remove the archive policy while archived objects exist - expect
+           BUCKET_HAS_ARCHIVED_OBJECTS, then delete all archived objects from the bucket
+        9. Remove the archive policy via the NooBaa CLI
+        10. Verify bucket status no longer shows an Archive Resource
+        11. Attempt to put an object to the archive - expect rejection
+        12. On a separate bucket that never had an archive policy, attempt to put an
+            object to the archive - expect rejection
+
+        """
+        standard_key = "test-standard-object"
+        standard_data = "standard object test data"
+        archive_key = "test-archive-object"
+        archive_data = "archive policy update test data"
+        deep_archive = "DEEP_ARCHIVE"
+
+        # 1. Create an archive NamespaceStore
+        logger.test_step("Create an archive NamespaceStore")
+        nsfs_obj = NSFS()
+        nsfs_bucket_factory(nsfs_obj)
+        archive_nss = namespace_store_factory(
+            "OC",
+            {
+                constants.ARCHIVE_PLATFORM: [
+                    (1, nsfs_obj.bucket_name, nsfs_obj.account_name)
+                ]
+            },
+        )[0]
+        self.created_nss.append(archive_nss.name)
+
+        # 2-3. Create a standard BucketClass without archive policy and an OBC on it
+        logger.test_step("Create a standard BucketClass and an OBC on it")
+        bucket = bucket_factory(1, "OC", bucketclass={"interface": "OC"})[0]
+        self.created_archive_buckets.append(bucket)
+        obc = OBC(bucket.name)
+        # A separate bucket that never has an archive policy (step 12)
+        never_archived_bucket = bucket_factory(1, "OC")[0]
+        never_archived_obc = OBC(never_archived_bucket.name)
+
+        # 4. Put a standard object and read it back - expect success
+        logger.test_step("Put a standard object and read it back")
+        s3_put_object(obc, obc.bucket_name, standard_key, standard_data)
+        get_resp = s3_get_object(obc, obc.bucket_name, standard_key)
+        status_code = get_resp["ResponseMetadata"]["HTTPStatusCode"]
+        body = get_resp["Body"].read().decode()
+        logger.assertion(
+            f"Standard object get: status={status_code}, "
+            f"data expected={standard_data!r}, actual={body!r}"
+        )
+        assert status_code == 200, f"Expected 200 OK, got {status_code}"
+        assert (
+            body == standard_data
+        ), f"Standard object data mismatch: expected {standard_data!r}, got {body!r}"
+
+        # 5. Add an archive policy to the bucket via the NooBaa CLI
+        logger.test_step(
+            f"Add archive policy to {obc.bucket_name} via the NooBaa CLI "
+            f"(archive NSS: {archive_nss.name})"
+        )
+        mcg_obj_session.exec_mcg_cmd(
+            f"bucket update {obc.bucket_name} --deep-archive-resource {archive_nss.name}"
+        )
+
+        # 6. Put an object directly to the archive
+        logger.test_step("Put an object with DEEP_ARCHIVE storage class")
+        s3_put_object(
+            obc,
+            obc.bucket_name,
+            archive_key,
+            archive_data,
+            StorageClass=deep_archive,
+        )
+
+        # 7. Head the archived object - expect archive storage class
+        logger.test_step("Verify archived object StorageClass is DEEP_ARCHIVE")
+        head_resp = s3_head_object(obc, obc.bucket_name, archive_key)
+        logger.assertion(
+            f"StorageClass: expected={deep_archive}, "
+            f"actual={head_resp.get('StorageClass')}"
+        )
+        assert (
+            head_resp.get("StorageClass") == deep_archive
+        ), f"Expected StorageClass={deep_archive}, got {head_resp.get('StorageClass')}"
+
+        # 8. Removal is rejected while archived objects exist; then delete them
+        logger.test_step(
+            "Verify archive policy removal is rejected while archived objects exist"
+        )
+        result = mcg_obj_session.exec_mcg_cmd(
+            f"bucket update {obc.bucket_name} --remove-archive-policy",
+            ignore_error=True,
+        )
+        output = f"{result.stdout}{result.stderr}"
+        logger.assertion(
+            f"BUCKET_HAS_ARCHIVED_OBJECTS in removal output: "
+            f"{'BUCKET_HAS_ARCHIVED_OBJECTS' in output}"
+        )
+        assert (
+            "BUCKET_HAS_ARCHIVED_OBJECTS" in output
+        ), f"Expected BUCKET_HAS_ARCHIVED_OBJECTS rejection, got: {output}"
+
+        logger.test_step("Delete all archived objects from the bucket")
+        s3_delete_object(obc, obc.bucket_name, archive_key)
+
+        # 9. Remove the archive policy via the NooBaa CLI
+        logger.test_step("Remove the archive policy via the NooBaa CLI")
+        mcg_obj_session.exec_mcg_cmd(
+            f"bucket update {obc.bucket_name} --remove-archive-policy"
+        )
+
+        # 10. Verify bucket status no longer shows an Archive Resource
+        logger.test_step("Verify bucket status no longer shows an Archive Resource")
+        bucket_status = mcg_obj_session.exec_mcg_cmd(
+            f"bucket status {obc.bucket_name}"
+        ).stdout
+        logger.assertion(
+            f"'Archive Resource' in bucket status: {'Archive Resource' in bucket_status}"
+        )
+        assert (
+            "Archive Resource" not in bucket_status
+        ), f"Archive Resource still shown after policy removal:\n{bucket_status}"
+
+        # 11. Attempt to put an object to the archive - expect rejection
+        logger.test_step("Verify DEEP_ARCHIVE write is rejected after policy removal")
+        with pytest.raises(boto3exception.ClientError):
+            s3_put_object(
+                obc,
+                obc.bucket_name,
+                "rejected-after-removal",
+                archive_data,
+                StorageClass=deep_archive,
+            )
+
+        # 12. On a bucket that never had an archive policy - expect rejection
+        logger.test_step(
+            "Verify DEEP_ARCHIVE write is rejected on a bucket that never had an "
+            "archive policy"
+        )
+        with pytest.raises(boto3exception.ClientError):
+            s3_put_object(
+                never_archived_obc,
+                never_archived_obc.bucket_name,
+                "rejected-never-archived",
+                archive_data,
+                StorageClass=deep_archive,
+            )
