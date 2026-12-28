@@ -1756,7 +1756,7 @@ def s3_get_object(s3_obj, bucketname, object_key, versionid=""):
         return s3_obj.s3_client.get_object(Bucket=bucketname, Key=object_key)
 
 
-def s3_delete_object(s3_obj, bucketname, object_key, versionid=None):
+def s3_delete_object(s3_obj, bucketname, object_key, versionid=None, **kwargs):
     """
     Simple Boto3 client based Delete object
 
@@ -1765,17 +1765,17 @@ def s3_delete_object(s3_obj, bucketname, object_key, versionid=None):
         bucketname (str): Name of the bucket
         object_key (str): Unique object Identifier
         versionid (str): Unique version number of an object
+        **kwargs: Additional boto3 delete_object parameters, e.g.
+            BypassGovernanceRetention=True
 
     Returns:
         dict : Delete object response
 
     """
+    call_kwargs = {"Bucket": bucketname, "Key": object_key, **kwargs}
     if versionid:
-        return s3_obj.s3_client.delete_object(
-            Bucket=bucketname, Key=object_key, VersionId=versionid
-        )
-    else:
-        return s3_obj.s3_client.delete_object(Bucket=bucketname, Key=object_key)
+        call_kwargs["VersionId"] = versionid
+    return s3_obj.s3_client.delete_object(**call_kwargs)
 
 
 def s3_restore_object(s3_obj, bucketname, object_key, days=1, tier="Bulk"):
@@ -1970,6 +1970,28 @@ def s3_list_object_versions(s3_obj, bucketname, prefix=""):
         dict : List object version response
     """
     return s3_obj.s3_client.list_object_versions(Bucket=bucketname, Prefix=prefix)
+
+
+def s3_get_object_version_ids(s3_obj, bucketname, object_key):
+    """
+    Get the IDs of all the versions of an exact object key (as opposed to
+    s3_list_object_versions, which matches by prefix)
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Object key
+
+    Returns:
+        list: Version IDs of the object, newest first
+
+    """
+    response = s3_list_object_versions(s3_obj, bucketname, prefix=object_key)
+    return [
+        version["VersionId"]
+        for version in response.get("Versions", [])
+        if version["Key"] == object_key
+    ]
 
 
 def s3_put_object_lock_configuration(
@@ -4195,6 +4217,43 @@ def create_s3client_from_assume_role_creds(mcg_obj, assume_role_creds):
         aws_session_token=assumed_session_token,
     )
     return assumed_s3_resource.meta.client
+
+
+def run_s3_ops_in_parallel(operations, max_workers=None):
+    """
+    Run S3 operations concurrently and collect the outcome of each of them,
+    including the ones that raised an exception. Useful for race-condition
+    testing, where some of the operations are expected to fail.
+
+    Args:
+        operations (list): Zero-argument callables to run concurrently,
+            e.g. functools.partial(s3_put_object, s3_obj, bucket, key, data)
+        max_workers (int): Max number of threads. Defaults to the number
+            of operations, so that all of them start at about the same time
+
+    Returns:
+        list: A (result, exception) tuple per operation, in the same order
+            as the operations. result is None if the operation raised
+            and exception is None if it succeeded
+
+    """
+    if not operations:
+        return []
+
+    outcomes = [None] * len(operations)
+    with ThreadPoolExecutor(max_workers=max_workers or len(operations)) as executor:
+        future_to_index = {
+            executor.submit(operation): index
+            for index, operation in enumerate(operations)
+        }
+        for future in as_completed(future_to_index):
+            index = future_to_index[future]
+            try:
+                outcomes[index] = (future.result(), None)
+            except Exception as e:
+                logger.debug(f"Parallel operation {index} raised: {e}")
+                outcomes[index] = (None, e)
+    return outcomes
 
 
 def put_bucket_versioning_via_awscli(
