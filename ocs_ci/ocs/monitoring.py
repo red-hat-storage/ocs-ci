@@ -569,4 +569,7 @@ def validate_cr_phase_failure_alert(
             else:
                 logger.error(f"CR phase restore failed; original error was: {cleanup_error}")
 
+    if cleanup_error is not None:
+        raise cleanup_error
+
     wait_for_alert_cleared(prometheus_api, cr_config.alert, timeout=300)
