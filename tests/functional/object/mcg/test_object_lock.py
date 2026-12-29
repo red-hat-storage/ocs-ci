@@ -19,13 +19,17 @@ from ocs_ci.framework.pytest_customization.marks import (
     mcg,
     jira,
     polarion_id,
+    pre_upgrade,
+    post_upgrade,
     skipif_external_mode,
     skipif_ibm_cloud_managed,
 )
 from ocs_ci.ocs.bucket_utils import (
+    bulk_s3_put_bucket_lifecycle_config,
     put_bucket_policy,
     run_s3_ops_in_parallel,
     s3_get_bucket_versioning,
+    s3_get_object,
     s3_get_object_version_ids,
     s3_put_object_lock_configuration,
     s3_get_object_lock_configuration,
@@ -60,6 +64,12 @@ RETENTION_DATE_TOLERANCE = 2
 SHORT_RETENTION_SECONDS = 5
 POLICY_PROP_SLEEP = 120
 USERS = ("admin", "user_a", "user_b")
+# Retention must outlast the upgrade, which can take hours
+UPGRADE_RETENTION_DAYS = 7
+UPGRADE_LIFECYCLE_DAYS = 365
+# The pytest cache survives between the pre and post upgrade runs
+CACHE_KEY_DATA_SURVIVES = "object_lock_upgrade/data_survives"
+CACHE_KEY_DAY2 = "object_lock_upgrade/day2"
 
 
 def get_retain_until(days=0, seconds=0):
@@ -162,6 +172,35 @@ def assert_version_deleted(s3_obj, bucket_name, object_key, version_id):
     remaining = s3_get_object_version_ids(s3_obj, bucket_name, object_key)
     logger.assertion(f"Versions of {object_key}: {remaining}, deleted={version_id}")
     assert version_id not in remaining, f"Version {version_id} was not deleted"
+
+
+def object_entry(
+    bucket, key, version_id, mode=None, retain_until=None, legal_hold=False
+):
+    """
+    Build the JSON serializable record of a locked object version, which is
+    saved in the pytest cache for the post upgrade test
+
+    Args:
+        bucket (str): Name of the bucket
+        key (str): Object key
+        version_id (str): The locked version
+        mode (str): Retention mode, None if the version has no retention
+        retain_until (datetime): Retention expiration date
+        legal_hold (bool): Whether a legal hold is applied
+
+    Returns:
+        dict: The record of the object version
+
+    """
+    return {
+        "bucket": bucket,
+        "key": key,
+        "version_id": version_id,
+        "mode": mode,
+        "retain_until": retain_until.isoformat() if retain_until else None,
+        "legal_hold": legal_hold,
+    }
 
 
 @mcg
@@ -1218,3 +1257,380 @@ class TestObjectLockMultiUserConcurrency(MCGTest):
             verify_object_lock_protection(
                 admin, bucket, key, version_id=versions[0], expect_protected=False
             )
+
+
+@mcg
+@red_squad
+@runs_on_provider
+@polarion_id("OCS-8517")
+class TestObjectLockDataSurvivesUpgrade(MCGTest):
+    """
+    Pre-existing Object Lock data must survive an ODF upgrade and stay
+    enforced. The pre upgrade test records a baseline in the pytest cache,
+    the post upgrade test compares the cluster against it.
+    """
+
+    @pre_upgrade
+    @tier2
+    @skipif_external_mode
+    @skipif_ibm_cloud_managed
+    def test_setup_object_lock_data(
+        self, request, mcg_obj_session, bucket_factory_session
+    ):
+        """
+        Create the Object Lock data that has to survive the upgrade
+
+        Steps:
+        1. Create a GOVERNANCE bucket (with a default retention) and a
+           COMPLIANCE bucket, both with versioning enabled
+        2. Upload objects with explicit GOVERNANCE and COMPLIANCE retention,
+           with a legal hold, and with the bucket default retention
+        3. Save the baseline (buckets, versions, retention dates) in the
+           pytest cache
+        """
+        logger.test_step("Creating the Object Lock buckets")
+        gov_bucket, comp_bucket = (
+            bucket.name
+            for bucket in bucket_factory_session(
+                amount=2, interface="S3", object_lock=True
+            )
+        )
+        for bucket in (gov_bucket, comp_bucket):
+            s3_put_bucket_versioning(mcg_obj_session, bucket, status="Enabled")
+        s3_put_object_lock_configuration(
+            mcg_obj_session, gov_bucket, mode="GOVERNANCE", days=1
+        )
+
+        logger.test_step("Uploading and locking the objects")
+        objects = []
+        for bucket, key, mode in (
+            (gov_bucket, "gov-retained", "GOVERNANCE"),
+            (comp_bucket, "comp-retained", "COMPLIANCE"),
+        ):
+            retain_until = get_retain_until(days=UPGRADE_RETENTION_DAYS)
+            version_id = put_object_with_retention(
+                mcg_obj_session, bucket, key, f"data-{key}", mode, retain_until
+            )
+            objects.append(object_entry(bucket, key, version_id, mode, retain_until))
+
+        key = "gov-legal-hold"
+        version_id = s3_put_object(mcg_obj_session, gov_bucket, key, f"data-{key}")[
+            "VersionId"
+        ]
+        s3_put_object_legal_hold(
+            mcg_obj_session, gov_bucket, key, "ON", version_id=version_id
+        )
+        objects.append(object_entry(gov_bucket, key, version_id, legal_hold=True))
+
+        key = "gov-default-retention"
+        version_id = s3_put_object(mcg_obj_session, gov_bucket, key, f"data-{key}")[
+            "VersionId"
+        ]
+        retention = s3_get_object_retention(
+            mcg_obj_session, gov_bucket, key, version_id=version_id
+        )["Retention"]
+        logger.assertion(f"Default retention of {key}: {retention}")
+        assert retention["Mode"] == "GOVERNANCE"
+        objects.append(
+            object_entry(
+                gov_bucket,
+                key,
+                version_id,
+                retention["Mode"],
+                retention["RetainUntilDate"],
+            )
+        )
+
+        logger.test_step("Saving the baseline in the pytest cache")
+        request.config.cache.set(
+            CACHE_KEY_DATA_SURVIVES,
+            {"gov_bucket": gov_bucket, "comp_bucket": comp_bucket, "objects": objects},
+        )
+
+    @post_upgrade
+    @tier2
+    @skipif_external_mode
+    @skipif_ibm_cloud_managed
+    def test_object_lock_after_upgrade(self, request, mcg_obj_session):
+        """
+        Verify the Object Lock data survived the upgrade and is enforced
+
+        Steps:
+        1. Load the baseline saved before the upgrade
+        2. Verify versioning and the lock configuration of the buckets
+        3. Verify retention, legal hold and content of every object
+        4. Verify the objects are still protected from deletion
+        5. Verify GOVERNANCE bypass deletes, COMPLIANCE bypass is denied
+        6. Verify a new object can be locked in an existing bucket
+        7. Remove the legal hold and delete the object
+        """
+        baseline = request.config.cache.get(CACHE_KEY_DATA_SURVIVES, None)
+        logger.assertion(f"Baseline found in the cache: {bool(baseline)}")
+        assert baseline, "No pre upgrade Object Lock state found in the cache"
+        gov_bucket = baseline["gov_bucket"]
+        comp_bucket = baseline["comp_bucket"]
+        objects = {entry["key"]: entry for entry in baseline["objects"]}
+
+        logger.test_step("Verifying versioning and lock configuration")
+        for bucket in (gov_bucket, comp_bucket):
+            versioning = s3_get_bucket_versioning(mcg_obj_session, bucket)
+            logger.assertion(f"Versioning of {bucket}: {versioning.get('Status')}")
+            assert versioning["Status"] == "Enabled"
+            lock_config = s3_get_object_lock_configuration(mcg_obj_session, bucket)
+            logger.assertion(f"Lock configuration of {bucket}: {lock_config}")
+            assert (
+                lock_config["ObjectLockConfiguration"]["ObjectLockEnabled"] == "Enabled"
+            )
+        default_retention = s3_get_object_lock_configuration(
+            mcg_obj_session, gov_bucket
+        )["ObjectLockConfiguration"]["Rule"]["DefaultRetention"]
+        logger.assertion(f"Default retention of {gov_bucket}: {default_retention}")
+        assert default_retention == {"Mode": "GOVERNANCE", "Days": 1}
+
+        logger.test_step("Verifying retention, legal hold and content")
+        for entry in objects.values():
+            bucket, key = entry["bucket"], entry["key"]
+            version_id = entry["version_id"]
+            if entry["mode"]:
+                retention = s3_get_object_retention(
+                    mcg_obj_session, bucket, key, version_id=version_id
+                )["Retention"]
+                expected = datetime.fromisoformat(entry["retain_until"])
+                drift = abs((retention["RetainUntilDate"] - expected).total_seconds())
+                logger.assertion(
+                    f"Retention of {key}: {retention}, expected "
+                    f"{entry['mode']} until {expected}, drift={drift}s"
+                )
+                assert retention["Mode"] == entry["mode"]
+                assert drift <= RETENTION_DATE_TOLERANCE
+            if entry["legal_hold"]:
+                hold = s3_get_object_legal_hold(
+                    mcg_obj_session, bucket, key, version_id=version_id
+                )["LegalHold"]["Status"]
+                logger.assertion(f"Legal hold of {key}: {hold}")
+                assert hold == "ON"
+            body = s3_get_object(mcg_obj_session, bucket, key, versionid=version_id)[
+                "Body"
+            ].read()
+            logger.assertion(f"Content of {key}: {body}")
+            assert body.decode() == f"data-{key}"
+
+        logger.test_step("Verifying the objects are still protected")
+        for entry in objects.values():
+            verify_object_lock_protection(
+                mcg_obj_session,
+                entry["bucket"],
+                entry["key"],
+                version_id=entry["version_id"],
+                expect_protected=True,
+            )
+
+        logger.test_step("Verifying the bypass behavior of the modes")
+        entry = objects["comp-retained"]
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
+            s3_delete_object(
+                mcg_obj_session,
+                entry["bucket"],
+                entry["key"],
+                versionid=entry["version_id"],
+                BypassGovernanceRetention=True,
+            )
+        assert_s3_error(exc_info, ("AccessDenied",), "COMPLIANCE bypass delete")
+        entry = objects["gov-retained"]
+        s3_delete_object(
+            mcg_obj_session,
+            entry["bucket"],
+            entry["key"],
+            versionid=entry["version_id"],
+            BypassGovernanceRetention=True,
+        )
+        assert_version_deleted(
+            mcg_obj_session, entry["bucket"], entry["key"], entry["version_id"]
+        )
+
+        logger.test_step("Locking a new object in the existing bucket")
+        key = "gov-new-after-upgrade"
+        version_id = put_object_with_retention(
+            mcg_obj_session,
+            gov_bucket,
+            key,
+            "data",
+            "GOVERNANCE",
+            get_retain_until(days=2),
+        )
+        verify_object_lock_protection(
+            mcg_obj_session, gov_bucket, key, version_id=version_id
+        )
+
+        logger.test_step("Removing the legal hold and deleting the object")
+        entry = objects["gov-legal-hold"]
+        s3_put_object_legal_hold(
+            mcg_obj_session,
+            entry["bucket"],
+            entry["key"],
+            "OFF",
+            version_id=entry["version_id"],
+        )
+        s3_delete_object(
+            mcg_obj_session,
+            entry["bucket"],
+            entry["key"],
+            versionid=entry["version_id"],
+            BypassGovernanceRetention=True,
+        )
+        assert_version_deleted(
+            mcg_obj_session, entry["bucket"], entry["key"], entry["version_id"]
+        )
+
+
+@mcg
+@red_squad
+@runs_on_provider
+@polarion_id("OCS-8518")
+class TestObjectLockAfterUpgrade(MCGTest):
+    """
+    Object Lock can be enabled  after an upgrade, on buckets that were
+    created without it before the upgrade, and on new buckets.
+    """
+
+    @pre_upgrade
+    @tier2
+    @skipif_external_mode
+    @skipif_ibm_cloud_managed
+    def test_setup_plain_buckets(
+        self, request, mcg_obj_session, bucket_factory_session
+    ):
+        """
+        Create buckets without Object Lock that are enabled after the upgrade
+
+        Steps:
+        1. Create a versioned and an unversioned bucket, without Object Lock
+        2. Apply a lifecycle expiration policy and upload an object
+        3. Save the baseline in the pytest cache
+        """
+        logger.test_step("Creating the plain buckets")
+        buckets = bucket_factory_session(amount=2, interface="S3")
+        versioned, unversioned = (bucket.name for bucket in buckets)
+        s3_put_bucket_versioning(mcg_obj_session, versioned, status="Enabled")
+
+        logger.test_step("Applying the lifecycle policy and uploading objects")
+        lifecycle_policy = LifecyclePolicy(ExpirationRule(days=UPGRADE_LIFECYCLE_DAYS))
+        bulk_s3_put_bucket_lifecycle_config(
+            mcg_obj_session, buckets, lifecycle_policy.as_dict()
+        )
+        key = "pre-upgrade-object"
+        for bucket in (versioned, unversioned):
+            s3_put_object(mcg_obj_session, bucket, key, f"data-{bucket}")
+
+        logger.test_step("Saving the baseline in the pytest cache")
+        request.config.cache.set(
+            CACHE_KEY_DAY2,
+            {"versioned": versioned, "unversioned": unversioned, "key": key},
+        )
+
+    @post_upgrade
+    @tier2
+    @skipif_external_mode
+    @skipif_ibm_cloud_managed
+    def test_enable_after_upgrade(
+        self, request, mcg_obj_session, bucket_factory_session
+    ):
+        """
+        Enable Object Lock on the existing and on a new bucket after the upgrade
+
+        Steps:
+        1. Load the baseline and verify the buckets did not have Object Lock
+           and kept their lifecycle policy and data
+        2. Enable Object Lock day-2 on both buckets, with a default retention
+        3. Verify the lock configuration
+        4. Lock the object that existed before the upgrade, and verify it is
+           protected
+        5. Upload a new object and verify it gets the default retention
+        6. Create a new Object Lock bucket and verify a locked object in it
+           is protected
+        """
+        baseline = request.config.cache.get(CACHE_KEY_DAY2, None)
+        logger.assertion(f"Baseline found in the cache: {bool(baseline)}")
+        assert baseline, "No pre upgrade day-2 state found in the cache"
+        key = baseline["key"]
+        buckets = (baseline["versioned"], baseline["unversioned"])
+
+        logger.test_step("Verifying the buckets survived the upgrade")
+        for bucket in buckets:
+            with pytest.raises(botocore.exceptions.ClientError) as exc_info:
+                s3_get_object_lock_configuration(mcg_obj_session, bucket)
+            assert_s3_error(
+                exc_info,
+                ("ObjectLockConfigurationNotFoundError",),
+                f"lock configuration of {bucket}",
+            )
+            rules = mcg_obj_session.s3_client.get_bucket_lifecycle_configuration(
+                Bucket=bucket
+            )["Rules"]
+            logger.assertion(f"Lifecycle rules of {bucket}: {rules}")
+            assert len(rules) == 1
+            body = s3_get_object(mcg_obj_session, bucket, key)["Body"].read()
+            logger.assertion(f"Content of {key} in {bucket}: {body}")
+            assert body.decode() == f"data-{bucket}"
+
+        logger.test_step("Enabling Object Lock day-2")
+        for bucket in buckets:
+            # Object Lock requires versioning on the bucket
+            s3_put_bucket_versioning(mcg_obj_session, bucket, status="Enabled")
+            s3_put_object_lock_configuration(
+                mcg_obj_session, bucket, mode="GOVERNANCE", days=1
+            )
+            lock_config = s3_get_object_lock_configuration(mcg_obj_session, bucket)[
+                "ObjectLockConfiguration"
+            ]
+            logger.assertion(f"Lock configuration of {bucket}: {lock_config}")
+            assert lock_config["ObjectLockEnabled"] == "Enabled"
+            assert lock_config["Rule"]["DefaultRetention"] == {
+                "Mode": "GOVERNANCE",
+                "Days": 1,
+            }
+
+        logger.test_step("Locking the pre-upgrade object and a new object")
+        for bucket in buckets:
+            version_id = s3_get_object_version_ids(mcg_obj_session, bucket, key)[0]
+            s3_put_object_retention(
+                mcg_obj_session,
+                bucket,
+                key,
+                "GOVERNANCE",
+                get_retain_until(days=1),
+                version_id=version_id,
+            )
+            verify_object_lock_protection(
+                mcg_obj_session, bucket, key, version_id=version_id
+            )
+
+            new_key = "post-upgrade-object"
+            version_id = s3_put_object(mcg_obj_session, bucket, new_key, "data")[
+                "VersionId"
+            ]
+            retention = s3_get_object_retention(
+                mcg_obj_session, bucket, new_key, version_id=version_id
+            )["Retention"]
+            logger.assertion(f"Default retention of {new_key}: {retention}")
+            assert retention["Mode"] == "GOVERNANCE"
+            verify_object_lock_protection(
+                mcg_obj_session, bucket, new_key, version_id=version_id
+            )
+
+        logger.test_step("Creating a new Object Lock bucket after the upgrade")
+        new_bucket = bucket_factory_session(amount=1, interface="S3", object_lock=True)[
+            0
+        ].name
+        s3_put_bucket_versioning(mcg_obj_session, new_bucket, status="Enabled")
+        version_id = put_object_with_retention(
+            mcg_obj_session,
+            new_bucket,
+            key,
+            "data",
+            "GOVERNANCE",
+            get_retain_until(days=1),
+        )
+        verify_object_lock_protection(
+            mcg_obj_session, new_bucket, key, version_id=version_id
+        )
