@@ -36,6 +36,7 @@ from ocs_ci.ocs import constants
 from ocs_ci.ocs.constants import HCI_PROVIDER_CLIENT_PLATFORMS
 from ocs_ci.ocs.exceptions import (
     NotSupportedProxyConfiguration,
+    TimeoutExpiredError,
 )
 from ocs_ci.ocs.ocp import get_ocp_url
 from ocs_ci.ocs.ui.views import locators_for_current_ocp_version, login as login_view
@@ -187,8 +188,23 @@ class BaseUI:
         self.attach_storage_loc = self.deep_get(
             locators_for_current_ocp_version(), "attach_storage"
         )
+        self.autoscaling_loc = self.deep_get(
+            locators_for_current_ocp_version(), "autoscaling"
+        )
         self.vm_loc = self.deep_get(
             locators_for_current_ocp_version(), "virtualmachine"
+        )
+        self.fusion_access_storage_cluster = self.deep_get(
+            locators_for_current_ocp_version(), "fusion_access_storage_cluster"
+        )
+        self.configure_performance_loc = self.deep_get(
+            locators_for_current_ocp_version(), "configure_performance"
+        )
+        self.storage_cluster_loc = self.deep_get(
+            locators_for_current_ocp_version(), "storage_cluster"
+        )
+        self.vac_loc = self.deep_get(
+            locators_for_current_ocp_version(), "volume_attributes_class"
         )
         self._locator_fallback = None
 
@@ -519,6 +535,79 @@ class BaseUI:
                 ).text
             raise
 
+    def get_toast_alert_text(self, expected_text, timeout=8):
+        """
+        Wait for the toast alert whose title contains expected_text and read
+        its title and description from that same toast.
+
+        The title is matched on its own. A toast that only shares the
+        description is not selected.
+
+        Args:
+            expected_text (str): Text expected in the toast title.
+            timeout (int): Seconds to wait for the toast.
+
+        Returns:
+            tuple: Toast title and description. Both are empty when the toast
+                is not found.
+
+        """
+        logger.info(f"Wait for toast containing '{expected_text}'")
+        # Toasts are short-lived (~8s) and the page often reloads underneath them
+        # after an action, which re-mounts the toast node. A multi-step Selenium
+        # read (match -> read title -> read description) can hit the element mid
+        # re-render and raise StaleElementReferenceException. Read the toast in a
+        # single, atomic execute_script instead: it returns textContent directly,
+        # so there is no element to go stale, and it is fast even during churn.
+        group_sel = self.generic_locators["toast_alert_group"][0]
+        alert_sel = self.generic_locators["toast_alert"][0]
+        title_sel = self.generic_locators["toast_alert_title"][0]
+        description_sel = self.generic_locators["toast_alert_description"][0]
+        read_toast_js = """
+            const expected = arguments[0];
+            const groups = document.querySelectorAll(arguments[1]);
+            for (const group of groups) {
+                const alerts = group.querySelectorAll(arguments[2]);
+                for (const alert of alerts) {
+                    const titleEl = alert.querySelector(arguments[3]);
+                    if (titleEl && titleEl.textContent.includes(expected)) {
+                        const descEl = alert.querySelector(arguments[4]);
+                        return [
+                            titleEl.textContent.trim(),
+                            descEl ? descEl.textContent.trim() : "",
+                        ];
+                    }
+                }
+            }
+            return null;
+        """
+
+        def _read(driver):
+            return driver.execute_script(
+                read_toast_js,
+                expected_text,
+                group_sel,
+                alert_sel,
+                title_sel,
+                description_sel,
+            )
+
+        try:
+            title, description = WebDriverWait(
+                self.driver, timeout, poll_frequency=0.3
+            ).until(_read)
+        except TimeoutException:
+            screenshot_name = (
+                "toast_not_found_" + expected_text.replace(" ", "_").lower()
+            )
+            self.take_screenshot(screenshot_name)
+            copy_dom(screenshot_name)
+            logger.warning(f"Toast containing '{expected_text}' was not found")
+            return "", ""
+
+        logger.info(f"Toast captured. Title: '{title}', description: '{description}'")
+        return title, description
+
     def get_elements(self, locator):
         """
         Get an elements list. Useful to count number of elements presented on page, etc.
@@ -530,6 +619,35 @@ class BaseUI:
             list: The list of WebElements
         """
         return self.driver.find_elements(by=locator[1], value=locator[0])
+
+    def wait_for_elements(self, locator, timeout=60, sleep=3):
+        """
+        Poll until elements matching the locator are present, tolerating absence.
+
+        This polls ``get_elements`` (which does not wait) rather than
+        ``wait_for_element_to_be_visible`` so the AI locator fallback is not
+        triggered for checks that may legitimately find nothing.
+
+        Args:
+            locator (tuple): (selector, By) to look for.
+            timeout (int): how long to poll before giving up.
+            sleep (int): seconds between polls.
+
+        Returns:
+            list: matching web elements, or an empty list if none appear in time.
+        """
+        try:
+            for elements in TimeoutSampler(
+                timeout=timeout, sleep=sleep, func=self.get_elements, locator=locator
+            ):
+                if elements:
+                    logger.debug(
+                        f"Found {len(elements)} element(s) for locator {locator}"
+                    )
+                    return elements
+        except TimeoutExpiredError:
+            logger.warning(f"No elements found for locator {locator} in {timeout}s")
+        return []
 
     def wait_for_element_to_be_visible(
         self, locator, timeout=30, ignored_exceptions=None
@@ -1247,9 +1365,38 @@ class SeleniumDriver(WebDriver):
                         "Unable to configure authenticated proxy in headless browser mode!"
                     )
             else:
-                logger.info("No proxy configuration for browser")
-                # to bypass http_proxy / https_proxy env variables and connect directly to internal WebDriver endpoint
-                chrome_options.add_argument("--no-proxy-server")
+                # Check for proxy configuration from config or environment variables
+                # Config settings have higher precedence than environment variables
+                http_proxy = (
+                    config.ENV_DATA.get("http_proxy")
+                    or os.getenv("HTTP_PROXY")
+                    or os.getenv("http_proxy")
+                )
+                https_proxy = (
+                    config.ENV_DATA.get("https_proxy")
+                    or os.getenv("HTTPS_PROXY")
+                    or os.getenv("https_proxy")
+                )
+                no_proxy = (
+                    config.ENV_DATA.get("no_proxy")
+                    or os.getenv("NO_PROXY")
+                    or os.getenv("no_proxy")
+                )
+
+                if http_proxy or https_proxy:
+                    # Use HTTPS proxy if available, otherwise HTTP proxy
+                    proxy_server = https_proxy if https_proxy else http_proxy
+                    logger.info(f"Configuring proxy ({proxy_server}) for browser")
+                    chrome_options.add_argument(f"--proxy-server={proxy_server}")
+
+                    # Configure proxy bypass list for local/cluster addresses
+                    if no_proxy:
+                        logger.info(f"Configuring proxy bypass list: {no_proxy}")
+                        chrome_options.add_argument(f"--proxy-bypass-list={no_proxy}")
+                else:
+                    logger.info("No proxy configuration for browser")
+                    # Bypass http_proxy/https_proxy env vars and connect directly to WebDriver
+                    chrome_options.add_argument("--no-proxy-server")
 
             chrome_browser_type = ocsci_config.UI_SELENIUM.get("chrome_type")
             chrome_service = Service(

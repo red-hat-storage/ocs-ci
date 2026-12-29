@@ -1368,7 +1368,8 @@ class TestCephXDesiredKeyGenNegative:
 
         Parametrized over JSON values that must fail validation:
           - ``"16"`` / ``"abc"`` → must be of type integer: "string"
-          - ``true`` → must be of type integer: "boolean"
+          - ``true`` → type error (``integer`` or ``int64``; apiserver may
+            report an empty value instead of ``"boolean"``)
           - ``null`` → keyGeneration cannot be removed once set
             (null is treated as removing the field after it was set)
 
@@ -1381,12 +1382,35 @@ class TestCephXDesiredKeyGenNegative:
         rotator.wait_for_cluster_ready()
 
         # Ensure daemon.keyGeneration exists so replace exercises type checks.
-        rotator.ensure_daemon_key_rotation_enabled()
+        # Re-enabling when spec keyGeneration is already set rotates the daemon
+        # keys, which moves CephCluster to Progressing. Let the rotation finish
+        # and the cluster settle before snapshotting the baseline, otherwise the
+        # baseline records Progressing and the checks below reject it.
+        spec_generation = rotator.ensure_daemon_key_rotation_enabled()
+        rotator.wait_for_daemon_rotation(spec_generation)
+        rotator.wait_for_rook_daemon_pods_ready()
+        rotator.wait_for_cluster_ready()
 
         pre_generations = rotator.record_all_cephx_status_generations()
         pre_sc_generation = rotator.get_spec_key_generation(rotator.COMPONENT_DAEMON)
         pre_cc_phase = rotator.get_cephcluster_phase()
         pre_sc_phase = rotator.get_storagecluster_phase()
+
+        # Preconditions, checked before the patch so a cluster that never
+        # settled fails here instead of being reported as a rejected patch.
+        log.assertion(
+            f"Baseline phases before invalid keyGeneration type patch: "
+            f"CephCluster={pre_cc_phase}, StorageCluster={pre_sc_phase}, "
+            f"expected={constants.STATUS_READY}"
+        )
+        assert pre_cc_phase == constants.STATUS_READY, (
+            "CephCluster must be Ready before invalid keyGeneration type patch; "
+            f"got {pre_cc_phase}"
+        )
+        assert pre_sc_phase == constants.STATUS_READY, (
+            "StorageCluster must be Ready before invalid keyGeneration type patch; "
+            f"got {pre_sc_phase}"
+        )
 
         rotator.assert_invalid_daemon_key_generation_type_rejected(
             invalid_value, expected_json_type
@@ -1397,14 +1421,6 @@ class TestCephXDesiredKeyGenNegative:
             rotator.get_spec_key_generation(rotator.COMPONENT_DAEMON)
             == pre_sc_generation
         ), "StorageCluster daemon keyGeneration changed after rejected type patch"
-        assert pre_cc_phase == constants.STATUS_READY, (
-            "CephCluster must be Ready before invalid keyGeneration type patch; "
-            f"got {pre_cc_phase}"
-        )
-        assert pre_sc_phase == constants.STATUS_READY, (
-            "StorageCluster must be Ready before invalid keyGeneration type patch; "
-            f"got {pre_sc_phase}"
-        )
         assert rotator.get_cephcluster_phase() == pre_cc_phase, (
             "CephCluster phase changed unexpectedly after rejected keyGeneration "
             f"type patch (was {pre_cc_phase})"

@@ -2,7 +2,7 @@ import json
 import logging
 
 from ocs_ci.framework.testlib import ManageTest, libtest, brown_squad, skipif_no_lso
-from ocs_ci.deployment.baremetal import disks_available_to_cleanup
+from ocs_ci.deployment.helpers.baremetal_disk_helpers import disks_available_to_cleanup
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.node import get_nodes
 from ocs_ci.ocs.ocp import OCP

@@ -1,0 +1,124 @@
+# Fusion Access specific workload overrides for the Metro-DR tests under
+# tests/functional/fusion-access/metro-dr/.
+#
+# Fusion Access managed clusters are backed by IBM Storage Scale SAN LUN
+# groups, not Ceph, so the standard mdr/rdr workload manifests in
+# ocs-workloads (which hardcode ocs-external-storagecluster-ceph-rbd /
+# ocs-storagecluster-ceph-rbd-virtualization via conf/ocsci/mdr_workload.yaml
+# and conf/ocsci/dr_workload.yaml) do not apply here.
+#
+# These keys are suffixed with "_fusion_access" and are intentionally
+# separate from dr_cnv_workload_appset_pull / dr_workload_subscription /
+# dr_cnv_discovered_apps / etc. so that regular (non Fusion Access) Metro-DR
+# and Regional-DR CNV tests keep using the Ceph-backed entries unchanged.
+# fusionaccess_dr_workloads (tests/functional/fusion-access/metro-dr/conftest.py)
+# passes workload_key_suffix="_fusion_access" to the cnv_dr_workload,
+# discovered_apps_dr_workload_cnv, discovered_apps_dr_workload and dr_workload
+# fixtures so they look up these keys instead of the default ones.
+#
+# The manifests themselves live in the mdr-fusion/ tree of ocs-workloads,
+# using storageClassName: san-lungroup1-vm (CNV VMs) and
+# storageClassName: san-lungroup1 (busybox/recipe apps).
+ENV_DATA:
+  dr_cnv_workload_appset_pull_fusion_access:
+    [
+      {
+        name: "vm-appset-pull-1",
+        appset_model: "pull",
+        workload_dir: "mdr-fusion/cnv-workload/appset/vm-appset-pull-1",
+        dr_workload_app_placement_name: "vm-appset-pull-1-placement",
+        vm_name: "vm-workload-1",
+        vm_secret: "vm-secret-1",
+        vm_username: "cirros",
+        dr_workload_app_pvc_selector: { "appname": "kubevirt" },
+        pod_count: 1,
+        pvc_count: 1,
+      },
+    ]
+  dr_cnv_dvt_workload_appset_pull_fusion_access:
+    [
+      {
+        name: "vm-dvt-appset-pull-1",
+        appset_model: "pull",
+        workload_dir: "mdr-fusion/cnv-workload/vm-dvt/appset/vm-appset-pull-1",
+        dr_workload_app_placement_name: "vm-dvt-appset-pull-1-placement",
+        vm_name: "vm-dvt-workload-1",
+        vm_secret: "vm-secret-1",
+        vm_username: "cirros",
+        dr_workload_app_pvc_selector: { "appname": "kubevirt" },
+        pod_count: 1,
+        pvc_count: 1,
+      },
+    ]
+  dr_cnv_discovered_apps_fusion_access:
+    [
+      {
+        name: "vm-discovered-1",
+        workload_dir: "mdr-fusion/cnv-workload/vm-resources/vm-workload-1",
+        pod_count: 1,
+        pvc_count: 1,
+        dr_workload_app_pod_selector_key: "appname",
+        dr_workload_app_pod_selector_value: "kubevirt",
+        dr_workload_app_pvc_selector_key: "appname",
+        dr_workload_app_pvc_selector_value: "kubevirt",
+        workload_namespace: "cnv-dict-1",
+        dr_workload_app_placement_name: "cnv-dict-1",
+        vm_name: "vm-workload-1",
+        vm_secret: "vm-secret-1",
+        vm_username: "cirros",
+      },
+    ]
+  dr_cnv_discovered_apps_dvt_standalone_fusion_access:
+    [
+      {
+        name: "vm-discovered-1",
+        workload_dir: "mdr-fusion/cnv-workload/vm-dvt/vm-resources/vm-workload-1",
+        pod_count: 1,
+        pvc_count: 1,
+        dr_workload_app_pod_selector_key: "appname",
+        dr_workload_app_pod_selector_value: "kubevirt",
+        dr_workload_app_pvc_selector_key: "appname",
+        dr_workload_app_pvc_selector_value: "kubevirt",
+        workload_namespace: "cnv-dict-1",
+        dr_workload_app_placement_name: "cnv-dict-1",
+        vm_name: "vm-dvt-workload-1",
+        vm_secret: "vm-secret-1",
+        vm_username: "cirros",
+      },
+    ]
+  dr_workload_discovered_apps_rbd_fusion_access:
+    [
+      {
+        name: "busybox-dict-1-rbd",
+        workload_dir: "mdr-fusion/busybox/workloads/deployments/app-busybox-1",
+        pod_count: 10,
+        pvc_count: 10,
+        dr_workload_app_pod_selector_key: "workloadpattern",
+        dr_workload_app_pod_selector_value: "simple_io",
+        dr_workload_app_pvc_selector_key: "appname",
+        dr_workload_app_pvc_selector_value: "busybox_app1",
+        workload_namespace: "busybox-dict-1-rbd",
+        dr_workload_app_placement_name: "busybox-dict-1-rbd",
+        multi_ns_dr_workload_app_pvc_selector_key: "workloadpattern",
+        multi_ns_dr_workload_app_pvc_selector_value: "simple_io_pvc",
+        dr_workload_app_recipe_name_key: "name",
+        dr_workload_app_recipe_name_value: "busybox-dict-1",
+        dr_workload_app_recipe_namespace_key: "namespace",
+        dr_workload_app_recipe_namespace_value: "busybox-dict-1",
+        dr_workload_app_recipe_name_selector_value: "busybox-*",
+      },
+    ]
+  # Only busybox-1 is migrated, since the Fusion Access Metro-DR tests only
+  # deploy one Subscription-based busybox app (fusionaccess_dr_workloads
+  # num_of_busybox_apps).
+  dr_workload_subscription_fusion_access:
+    [
+      {
+        name: "busybox-1",
+        workload_dir: "mdr-fusion/subscriptions/busybox-app-1",
+        pod_count: 2,
+        pvc_count: 2,
+        is_placement: True,
+        dr_workload_app_pvc_selector: { "appname": "busybox_app1" },
+      },
+    ]

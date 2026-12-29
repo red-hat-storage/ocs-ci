@@ -114,6 +114,12 @@ class Initializer(BaseInitializer):
         parser.add_argument(
             "--report", default=None, help="Filepath for generated junit report"
         )
+        parser.add_argument(
+            "--color",
+            action="store_true",
+            default=False,
+            help="Enable colored console log output",
+        )
         # Fusion specific args
         if self.deployment_type == "fusion":
             parser.add_argument(
@@ -140,6 +146,7 @@ class Initializer(BaseInitializer):
             )
 
         parsed_args, _ = parser.parse_known_args(args)
+        self.colorize = parsed_args.color
 
         return parsed_args
 
@@ -176,7 +183,8 @@ class Initializer(BaseInitializer):
         # General properties
         props = {}
         props["run_id"] = config.RUN.get("run_id")
-        props["cluster_path"] = config.RUN.get("cluster_dir_full_path")
+        if config.RUN.get("cluster_dir_full_path"):
+            props["cluster_path"] = config.RUN.get("cluster_dir_full_path")
         props["logs_url"] = config.RUN.get("logs_url")
         props["ocp_version"] = get_running_ocp_version(
             kubeconfig=config.RUN["kubeconfig"]

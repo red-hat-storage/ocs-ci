@@ -343,9 +343,7 @@ class BaseUpgrade(object):
             )
             verify_pods_upgraded(old_images, selector=constants.MDS_APP_LABEL, count=2)
             if config.ENV_DATA.get("platform") in constants.ON_PREM_PLATFORMS:
-                rgw_count = get_rgw_count(
-                    upgrade_version.base_version, True, version_before_upgrade
-                )
+                rgw_count = get_rgw_count()
                 verify_pods_upgraded(
                     old_images,
                     selector=constants.RGW_APP_LABEL,
@@ -436,6 +434,9 @@ class BaseUpgrade(object):
                     )
                     expected_noobaa_pods.append(pod.name)
                 if "cnpg-controller-manager" in pod.name:
+                    expected_noobaa_pods.append(pod.name)
+            if upgrade_version >= parse_version("5.1"):
+                if "noobaa-bg-workers" in pod.name:
                     expected_noobaa_pods.append(pod.name)
             if "noobaa-endpoint" in pod.name:
                 endpoint_count += 1

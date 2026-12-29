@@ -151,6 +151,7 @@ STATUS_RELOCATING = "Relocating"
 STATUS_DELETING = "Deleting"
 STATUS_CONTAINER_STATUS_UNKNOWN = "ContainerStatusUnknown"
 STATUS_WAITFORUSERTOCLEANUP = "WaitOnUserToCleanUp"
+STATUS_CLEANING_UP = "Cleaning Up"
 STATUS_POWERON = "ON"
 STATUS_POWEROFF = "OFF"
 STATUS_STOPPED = "stopped"
@@ -170,6 +171,11 @@ HEALTHY_OBC = STATUS_BOUND
 HEALTHY_OBC_CLI_PHASE = "Phase:Bound"
 HEALTHY_OB_CLI_MODE = "Mode:OPTIMAL"
 HEALTHY_PV_BS = ["OPTIMAL", "LOW_CAPACITY"]
+
+# NooBaa bucket modes, reported in the bucket_mode label of the
+# NooBaaBucketErrorState and NooBaaNamespaceBucketErrorState alerts
+BUCKET_MODE_EXCEEDING_QUOTA = "EXCEEDING_QUOTA"
+BUCKET_MODE_NOT_ENOUGH_HEALTHY_RESOURCES = "NOT_ENOUGH_HEALTHY_RESOURCES"
 
 # Storage-Auto-Scaler statuses
 NOT_STARTED = "NotStarted"
@@ -197,6 +203,12 @@ DB_CLEANER_INTERVAL = CONFIG_JS_PREFIX + "DB_CLEANER_CYCLE"
 DB_CLEANER_MAX_TOTAL_DOCS = CONFIG_JS_PREFIX + "DB_CLEANER_MAX_TOTAL_DOCS"
 OBJECT_RECLAIMER_INTERVAL = CONFIG_JS_PREFIX + "OBJECT_RECLAIMER_EMPTY_DELAY"
 SCRUBBER_INTERVAL = CONFIG_JS_PREFIX + "SCRUBBER_RESTART_DELAY"
+NSFS_GLACIER_ENABLED = CONFIG_JS_PREFIX + "NSFS_GLACIER_ENABLED"
+ARCHIVE_TARGET_BUCKET_CHECK_ENABLED = (
+    CONFIG_JS_PREFIX + "ARCHIVE_TARGET_BUCKET_CHECK_ENABLED"
+)
+RESTORE_WORKER_EMPTY_DELAY = CONFIG_JS_PREFIX + "RESTORE_WORKER_EMPTY_DELAY"
+RESTORE_WORKER_INACTIVE_DELAY = CONFIG_JS_PREFIX + "RESTORE_WORKER_INACTIVE_DELAY"
 
 
 # Resources / Kinds
@@ -207,6 +219,10 @@ CEPHBLOCKPOOLRADOSNS = "cephblockpoolradosnamespaces"
 CEPHBLOCKPOOL_THICK = "CephBlockPoolThick"
 CEPHBLOCKPOOL_SC = "ocs-storagecluster-ceph-rbd"
 CEPH_NVMEOF_SC = "ocs-storagecluster-ceph-nvmeof"
+CEPHNVMEOFGATEWAY = "CephNVMeOFGateway"
+# Condition the ocs-operator reports on the StorageCluster for the outcome of
+# its last reconcile
+CONDITION_RECONCILE_COMPLETE = "ReconcileComplete"
 CEPHFILESYSTEM_SC = "ocs-storagecluster-cephfs"
 CEPHFILESYSTEM_SC_SELINUX = "ocs-storagecluster-cephfs-selinux-relabel"
 CEPHOBJECTSTORE = "CephObjectStore"
@@ -231,6 +247,7 @@ NODE = "Node"
 DEPLOYMENTCONFIG = "deploymentconfig"
 CONFIG = "Config"
 CONFIGMAP = "ConfigMap"
+EVENT = "Event"
 MACHINESETS = "machinesets"
 STORAGECLUSTER = "storagecluster"
 CLUSTER_OPERATOR = "ClusterOperator"
@@ -244,10 +261,14 @@ PROXY = "Proxy"
 MACHINECONFIGPOOL = "MachineConfigPool"
 VOLUMESNAPSHOTCLASS = "VolumeSnapshotClass"
 VOLUMEGROUPSNAPSHOTCLASS = "VolumeGroupSnapshotClass"
+VOLUMEGROUPSNAPSHOT = "VolumeGroupSnapshot"
+VOLUMEGROUPSNAPSHOTCONTENT = "VolumeGroupSnapshotContent"
+VOLUME_GROUP_SNAPSHOT_API_VERSION_V1 = "groupsnapshot.storage.k8s.io/v1"
 HPA = "horizontalpodautoscaler"
 VOLUMESNAPSHOTCONTENT = "VolumeSnapshotContent"
 POD_DISRUPTION_BUDGET = "PodDisruptionBudget"
 STATEFULSET = "StatefulSet"
+LEASE = "leases.coordination.k8s.io"
 BACKINGSTORE = "Backingstore"
 NAMESPACESTORE = "Namespacestore"
 BUCKETCLASS = "Bucketclass"
@@ -292,6 +313,11 @@ STORAGECLIENT = "StorageClient"
 STORAGECLIENTS = "storageclients.ocs.openshift.io"
 MANAGED_FUSION_OFFERING = "ManagedFusionOffering"
 CEPH_CLUSTER = "CephCluster"
+CEPHNFS = "CephNFS"
+CEPHNVMEOFGATEWAY = "CephNVMeOFGateway"
+CEPHRBDMIRROR = "CephRBDMirror"
+CEPHOBJECTSTOREUSER = "CephObjectStoreUser"
+NOOBAA_KIND = "NooBaa"
 EXTERNAL_CEPHCLUSTER_NAME = "ocs-external-storagecluster-cephcluster"
 EXTERNAL_RGW_SC_NAME = "ocs-external-storagecluster-ceph-rgw"
 EXTERNAL_VIRT_SC_NAME = "ocs-external-storagecluster-ceph-rbd-virtualization"
@@ -312,6 +338,26 @@ L2_ADVERTISEMENT = "L2Advertisement"
 METALLB_INSTANCE = "MetalLB"
 NETWORK_ATTACHMENT_DEFINITION = "NetworkAttachmentDefinition"
 NETWORK_POLICY = "NetworkPolicy"
+
+ODF_CSV_PREFIXES_FOR_NETWORK_POLICY_RBAC = [
+    "odf-operator",
+    "ocs-operator",
+    "mcg-operator",
+    "rook-ceph-operator",
+    "cephcsi-operator",
+]
+
+ODF_OPERATOR_SA_FOR_NETWORK_POLICY = {
+    "rook-ceph-operator": "rook-ceph-system",
+    "cephcsi-operator": "ceph-csi-controller-manager",
+    "mcg-operator": "noobaa",
+    "ocs-operator": "ocs-operator",
+    "odf-operator": "odf-operator-controller-manager",
+}
+
+NETWORK_POLICY_REQUIRED_VERBS = {"create"}
+NETWORK_POLICY_REQUIRED_UPDATE_VERBS = {"update", "patch"}
+
 DAEMONSET = "DaemonSet"
 INGRESSCONTROLLER = "ingresscontroller"
 PROVISIONING = "Provisioning"
@@ -372,6 +418,22 @@ SERVICE_ACCOUNT = "Serviceaccount"
 SCC = "SecurityContextConstraints"
 PRIVILEGED = "privileged"
 ANYUID = "anyuid"
+
+# SCC annotation keys (RHSTOR-8757)
+SCC_REQUIRED_ANNOTATION = "openshift.io/required-scc"
+SCC_ADMISSION_ANNOTATION = "openshift.io/scc"
+
+# SCC names used by ODF components
+SCC_RESTRICTED_V2 = "restricted-v2"
+SCC_HOSTNETWORK_V2 = "hostnetwork-v2"
+SCC_NONROOT_V2 = "nonroot-v2"
+SCC_ROOK_CEPH = "rook-ceph"
+SCC_NOOBAA_CORE = "noobaa-core"
+SCC_NOOBAA_ENDPOINT = "noobaa-endpoint"
+SCC_NOOBAA_AGENT = "noobaa-agent"
+SCC_CEPH_CSI_OP = "ceph-csi-op-scc"
+SCC_ODF_BLACKBOX = "odf-blackbox-scc"
+
 OCSINITIALIZATION = "OCSInitialization"
 OCSINIT = "ocsinit"
 SUBSCRIPTION_WITH_ACM = "Subscription.operators.coreos.com"
@@ -435,7 +497,9 @@ MS_PROVIDER_TYPE = "provider"
 NON_MS_CLUSTER_TYPE = "non_ms"
 
 # HCI cluster types
+# Generally HCI_CLIENT is used for hosted cluster as client cluster and EXT_CLIENT for non hosted client cluster
 HCI_CLIENT = "hci_client"
+EXT_CLIENT = "ext_client"
 HCI_PROVIDER = "provider"
 # hosted cluster types
 HOSTED_CLUSTER_KUBEVIRT = "kubevirt"
@@ -585,6 +649,7 @@ DEFAULT_MCG_BUCKET_LOGS_PVC = "noobaa-bucket-logging-pvc"
 DEFAULT_MCG_BUCKET_NOTIFS_PVC = "noobaa-bucket-notifications-pvc"
 CUSTOM_MCG_LABEL = "custom=mcg-label"
 NOOBAA_RESOURCE_NAME = "noobaa"
+NOOBAA_KIND = "NooBaa"
 NOOBAA_DB_PVC_NAME = "noobaa-db-pg-cluster-1"
 NOOBAA_INITIALIZING_REASON = "NoobaaInitializing"
 NOOBAA_HEALTH_CHECK_DELAY = 30
@@ -665,6 +730,9 @@ DEFAULT_EXTERNAL_MODE_VOLUMESNAPSHOTCLASS_RBD = (
 DEFAULT_VOLUMESNAPSHOTCLASS_CEPHFS_MS_PC = f"{DEFAULT_CLUSTERNAME}-cephfs"
 DEFAULT_VOLUMESNAPSHOTCLASS_RBD_MS_PC = f"{DEFAULT_CLUSTERNAME}-ceph-rbd"
 DEFAULT_VOLUMEGROUPSNAPSHOTCLASS = "ocs-storagecluster-cephfs-groupsnapclass"
+DEFAULT_VOLUMEGROUPSNAPSHOTCLASS_CEPHFS = DEFAULT_VOLUMEGROUPSNAPSHOTCLASS
+DEFAULT_VOLUMEGROUPSNAPSHOTCLASS_RBD = "ocs-storagecluster-ceph-rbd-groupsnapclass"
+DEFAULT_VOLUMEGROUPSNAPSHOTCLASS_NFS = "ocs-storagecluster-nfs-groupsnapclass"
 
 # CephFS subvolume metrics UI (RHSTOR-7679)
 CEPHFS_SUBVOLUME_METRICS_CARD_TITLE = "Current top 10 subvolumes on all clusters"
@@ -787,6 +855,14 @@ OSD_APP_LABEL = "app=rook-ceph-osd"
 OSD_PREPARE_APP_LABEL = "app=rook-ceph-osd-prepare"
 RGW_APP_LABEL = "app=rook-ceph-rgw"
 NVMEOF_APP_LABEL = "app=rook-ceph-nvmeof"
+# Number of gateway instances the operator deploys when NVMe-oF is enabled on
+# the StorageCluster without an explicit spec.nvmeof.gatewayInstances
+NVMEOF_DEFAULT_GATEWAY_INSTANCES = 2
+# Smallest number of instances the CephNVMeOFGateway CRD accepts. The
+# StorageCluster schema does not enforce it, so a smaller
+# spec.nvmeof.gatewayInstances is admitted but cannot be reconciled into the
+# gateway CR, which makes the ocs-operator report a reconcile failure.
+NVMEOF_MIN_GATEWAY_INSTANCES = 1
 # Map performance profile component name to pod label selector for Ceph daemons
 CEPH_DAEMON_LABEL_BY_COMPONENT = {
     "mgr": MGR_APP_LABEL,
@@ -805,6 +881,12 @@ OSD_CEPHX_GET_OR_CREATE_LOG = "auth get-or-create"
 OSD_ENCRYPTED_LABEL = "encrypted"
 OSD_LOCKBOX_AUTH_PREFIX = "client.osd-lockbox."
 OSD_ACTIVATE_INIT_CONTAINER = "activate"
+OSD_ENCRYPTION_OPEN_INIT_CONTAINER = "encryption-open"
+# encryption-open prints one of these when the LUKS device is usable.
+OSD_ENCRYPTION_DEVICE_OPENED_LOGS = (
+    "already opened",
+    "Opening encrypted device",
+)
 OSD_LOCKBOX_INIT_SUCCESS_LOG = "got latest cephx lockbox key for OSD successfully"
 # Same get-or-create token as OSD cephx init; alias kept for lockbox call sites.
 OSD_LOCKBOX_GET_OR_CREATE_LOG = OSD_CEPHX_GET_OR_CREATE_LOG
@@ -932,6 +1014,7 @@ UX_BACKEND_APP_LABEL = "app=ux-backend-server"
 MACINE_CONFIG_CONTROLLER_LABEL = "k8s-app=machine-config-controller"
 NOOBAA_APP_LABEL = "app=noobaa"
 NOOBAA_CORE_POD_LABEL = "noobaa-core=noobaa"
+NOOBAA_BG_WORKERS_POD_LABEL = "noobaa-bg-workers=noobaa"
 NOOBAA_OPERATOR_POD_LABEL = "noobaa-operator=deployment"
 NOOBAA_DB_LABEL_46_AND_UNDER = "noobaa-db=noobaa"
 NOOBAA_DB_LABEL_47_AND_ABOVE = "noobaa-db=postgres"
@@ -939,6 +1022,7 @@ NOOBAA_DB_LABEL_419_AND_ABOVE = "cnpg.io/cluster=noobaa-db-pg-cluster"
 NOOBAA_ENDPOINT_POD_LABEL = "noobaa-s3=noobaa"
 NOOBAA_DEFAULT_BACKINGSTORE_LABEL = "pool=noobaa-default-backing-store"
 NOOBAA_CNPG_POD_LABEL = "app.kubernetes.io/name=cloudnative-pg"
+NOOBAA_PROMETHEUS_ADAPTER_LABEL = "app.kubernetes.io/name=prometheus-adapter"
 ROOK_CEPH_DETECT_VERSION_LABEL = "app=rook-ceph-detect-version"
 CEPH_FILE_CONTROLLER_DETECT_VERSION_LABEL = "app=ceph-file-controller-detect-version"
 VOLSYNC_LABEL = "app.kubernetes.io/name=volsync"
@@ -949,6 +1033,12 @@ CEPH_OBJECT_CONTROLLER_DETECT_VERSION_LABEL = (
     "app=ceph-object-controller-detect-version"
 )
 CSI_ADDONS_CONTROLLER_MANAGER_LABEL = "app.kubernetes.io/name=csi-addons"
+# CSI-Addons sidecar gRPC. TLS only when the sidecar is started with
+# --enable-auth. Ports differ by plugin: RBD ctrlplugin 9070, RBD/CephFS
+# nodeplugin 9071, CephFS ctrlplugin 9080.
+CSI_ADDONS_GRPC_PORT = 9070
+CSI_ADDONS_NODEPLUGIN_GRPC_PORT = 9071
+CSI_ADDONS_CEPHFS_CTRLPLUGIN_GRPC_PORT = 9080
 CEPH_CSI_CONTROLLER_MANAGER_LABEL = "control-plane=ceph-csi-op-controller-manager"
 OCS_CLIENT_OPERATOR_LABEL = "app=ocs-client-operator"
 DEFAULT_DEVICESET_PVC_NAME = "ocs-deviceset"
@@ -960,6 +1050,14 @@ ROOK_CEPH_MON_PVC_LABEL = "pvc_name"
 PGSQL_APP_LABEL = "app=postgres"
 HOSTNAME_LABEL = "kubernetes.io/hostname"
 OCS_METRICS_EXPORTER = "app.kubernetes.io/name=ocs-metrics-exporter"
+CSI_SNAPSHOT_METADATA = "app=csi-snapshot-metadata"
+CSI_SNAPSHOT_METADATA_NAME_SUBSTRING = "snapshot-metadata"
+CSI_SNAPSHOT_METADATA_PORT = 50051
+# ocs-client-operator HTTPS listeners (controller-runtime). Metrics is bound
+# with --metrics-bind-address=:8443; webhook default flag is --webhook-port=7443.
+# Do not confuse these with ocs-metrics-exporter 8443/9443.
+OCS_CLIENT_OPERATOR_METRICS_PORT = 8443
+OCS_CLIENT_OPERATOR_WEBHOOK_PORT = 7443
 MANAGED_PROMETHEUS_LABEL = "prometheus=managed-ocs-prometheus"
 MANAGED_ALERTMANAGER_LABEL = "alertmanager=managed-ocs-alertmanager"
 MANAGED_CONTROLLER_LABEL = "control-plane=controller-manager"
@@ -978,6 +1076,8 @@ RBD_CTRLPLUGIN_LABEL = "app=openshift-storage.rbd.csi.ceph.com-ctrlplugin"
 PROMETHEUS_POD_LABEL = "app.kubernetes.io/name=prometheus"
 ROOK_OPERATOR_PODS = "app.kubernetes.io/created-by=rook-ceph-operator"
 ODF_EXTERNAL_SNAPSHOTTER = "app.kubernetes.io/name=odf-external-snapshotter-operator"
+OPENSHIFT_CLUSTER_STORAGE_OPERATOR_NAMESPACE = "openshift-cluster-storage-operator"
+CSI_SNAPSHOT_CONTROLLER_LABEL = "app=csi-snapshot-controller"
 
 # Noobaa Deployments and Statefulsets
 NOOBAA_OPERATOR_DEPLOYMENT = "noobaa-operator"
@@ -985,10 +1085,88 @@ NOOBAA_ENDPOINT_DEPLOYMENT = "noobaa-endpoint"
 NOOBAA_DB_STATEFULSET = "noobaa-db-pg"
 NOOBAA_DB_POD = "noobaa-db-pg-0"
 NOOBAA_CORE_STATEFULSET = "noobaa-core"
+NOOBAA_BG_WORKERS_STATEFULSET = "noobaa-bg-workers"
 NOOBAA_CORE_POD = "noobaa-core-0"
+# Container names inside the NooBaa / CNPG pods
+NOOBAA_BG_WORKERS_CONTAINER = "bg-workers"
+NOOBAA_CORE_CONTAINER = "core"
+NOOBAA_DB_POSTGRES_CONTAINER = "postgres"
 
 # Noobaa db secret
 NOOBAA_DB_SECRET = "noobaa-db-pg-cluster-app"
+# CNPG (CloudNativePG) metadata DB that NooBaa is wired to.
+# (Cluster kind/name/health-phase constants are defined further below:
+#  CNPG_CLUSTER_KIND, NB_DB_CNPG_CLUSTER_NAME, NB_DB_CNPG_HEALTHY_STATUS.)
+NOOBAA_DB_RW_SERVICE = "noobaa-db-pg-cluster-rw"
+NOOBAA_DB_NAME = "nbcore"
+
+# --- NooBaa background workers (noobaa-bg-workers pod) ---------------------
+# The scheduler logs "Registering <name> bg worker" for every worker it
+# registers at startup (noobaa-core src/util/background_scheduler.js
+# register_bg_worker). The registration line is a deterministic,
+# run-frequency-independent proof that a worker is wired into the bg-workers
+# process - unlike a runtime line, which only appears when the worker happens
+# to fire. The names below are the exact worker names registered in
+# src/server/bg_workers.js.
+#
+# Always-registered workers (also verified running on a live cluster, so their
+# registration is guaranteed). Matched case-insensitively.
+NOOBAA_BG_WORKERS_REGISTERED_EXPECTED = {
+    "md_aggregator",
+    "scrubber",
+    "mirror_writer",
+    "bucket_reclaimer",
+    "object_reclaimer",
+    "lifecycle_reclaimer",
+    "tier_ttf_worker",
+    "tier_spillover_worker",
+    "db_cleaner",
+    "agent_blocks_reclaimer",
+    "restore_worker",
+    "cluster_heartbeat_writer",
+    "replication scanner",
+    "log replication scanner",
+    "Bucket Log Uploader",
+    "system_server_stats_aggregator",
+}
+# Workers bg_workers.js only registers when a matching workload/config exists
+# (namespacestores, dedup, notifications, etc.). Reported, not asserted.
+NOOBAA_BG_WORKERS_REGISTERED_CONDITIONAL = {
+    "namespace_monitor",
+    "usage_aggregator",
+    "dedup_indexer",
+    "agent_blocks_verifier",
+    "lifecycle",
+    "statistics_collector",
+    "key rotator",
+    "tiering_ttl_worker",
+    "Notificator",
+    "message_queue_cleaner",
+}
+# Matches the scheduler's per-worker registration line; group 1 is the name.
+NOOBAA_WORKER_REGISTRATION_REGEX = r"Registering (.+?) bg worker"
+# Matches a worker log line of ANY kind (registration or runtime). Used to
+# prove that ZERO workers run or register inside the noobaa-core pods after
+# the bg-workers split.
+NOOBAA_ANY_WORKER_LOG_REGEX = (
+    r"Registering .+? bg worker"
+    r"|core\.server\.bg_services\.[a-z_]+::"
+    r"|CONSOLE:: Tiering(TTF|Spillback)Worker"
+    r"|core\.server\.system_services\.stats_aggregator"
+)
+# Runtime log module names for the bucket-replication background workers. From
+# ODF 5.1 these run in the noobaa-bg-workers pod, not noobaa-core:
+#   replication_scanner      - object (push) replication
+#   log_replication_scanner  - log-based replication / deletion sync
+NOOBAA_REPLICATION_RUNTIME_WORKERS = (
+    "replication_scanner",
+    "log_replication_scanner",
+)
+NOOBAA_REPLICATION_LOG_REGEX = (
+    r"core\.server\.bg_services\.("
+    + "|".join(NOOBAA_REPLICATION_RUNTIME_WORKERS)
+    + r")::"
+)
 NOOBAA_S3_SERVING_CERT = "noobaa-s3-serving-cert"
 
 # Noobaa metrics secret
@@ -1104,6 +1282,8 @@ PV_BACKINGSTORE_YAML = os.path.join(TEMPLATE_MCG_DIR, "PVBackingStore.yaml")
 
 MCG_BUCKETCLASS_YAML = os.path.join(TEMPLATE_MCG_DIR, "BucketClass.yaml")
 
+NSFS_RESTORE_XATTR_SCRIPT = os.path.join(TEMPLATE_MCG_DIR, "nsfs_restore_xattr.py")
+
 AWS_BUCKET_LOG_TEMPLATE = os.path.join(TEMPLATE_MCG_DIR, "aws-bucket-log-template")
 
 CSI_RBD_POD_YAML = os.path.join(TEMPLATE_CSI_RBD_DIR, "pod.yaml")
@@ -1136,6 +1316,10 @@ CSI_RBD_PVC_RESTORE_YAML = os.path.join(TEMPLATE_CSI_RBD_DIR, "pvc-restore.yaml"
 CSI_RBD_SNAPSHOT_YAML = os.path.join(TEMPLATE_CSI_RBD_DIR, "snapshot.yaml")
 
 CSI_RBD_SNAPSHOTCLASS_YAML = os.path.join(TEMPLATE_CSI_RBD_DIR, "snapshotclass.yaml")
+
+CSI_VOLUMEGROUPSNAPSHOT_YAML = os.path.join(
+    TEMPLATE_CSI_DIR, "volumegroupsnapshot.yaml"
+)
 
 CONFIGURE_PVC_ON_MONITORING_POD = os.path.join(
     TEMPLATE_CONFIGURE_PVC_MONITORING_POD, "configuring_pvc.yaml"
@@ -1712,13 +1896,17 @@ RDR_OSD_MODE_GREENFIELD = "greenfield"
 RDR_OSD_MODE_BROWNFIELD = "brownfield"
 RDR_VOLSYNC_CEPHFILESYSTEM_SC = "ocs-storagecluster-cephfs-vrg"
 RDR_CUSTOM_RBD_POOL = "rdr-test-storage-pool"
+CUSTOM_CEPHFS_POOL = "rdr-test-cephfs-storage-pool"
 RDR_CUSTOM_RBD_STORAGECLASS = "rbd-cnv-custom-sc"
+CUSTOM_CEPHFS_STORAGECLASS = "cephfs-custom-sc"
 RDR_CUSTOM_RBD_DR_POLICY = "custom-pool-dr-policy"
 
 # Ramen DR labels on StorageClass
 RAMEN_GROUP_REPLICATION_ID_LABEL = "ramendr.openshift.io/groupreplicationid"
 RAMEN_REPLICATION_ID_LABEL = "ramendr.openshift.io/replicationid"
 RAMEN_STORAGE_ID_LABEL = "ramendr.openshift.io/storageid"
+RAMEN_OFFLOADED_LABEL = "ramendr.openshift.io/offloaded"
+RAMEN_GLOBAL_LABEL = "ramendr.openshift.io/global"
 RDR_VM_PROTECTION_LABEL = "ramendr.openshift.io/k8s-resource-selector"
 
 # constants
@@ -1771,10 +1959,10 @@ ALERT_OSDDISKNOTRESPONDING = "CephOSDDiskNotResponding"
 ALERT_OSDDISKUNAVAILABLE = "CephOSDDiskUnavailable"
 ALERT_PGREPAIRTAKINGTOOLONG = "CephPGRepairTakingTooLong"
 ALERT_PROMETHEUSRULEFAILURES = "PrometheusRuleFailures"
-ALERT_BUCKETREACHINGQUOTASTATE = "NooBaaBucketReachingQuotaState"
+ALERT_BUCKETREACHINGQUOTASTATE = "NooBaaBucketReachingQuantityQuotaState"
 ALERT_BUCKETREACHINGSIZEQUOTASTATE = "NooBaaBucketReachingSizeQuotaState"
 ALERT_BUCKETERRORSTATE = "NooBaaBucketErrorState"
-ALERT_BUCKETEXCEEDINGQUOTASTATE = "NooBaaBucketExceedingQuotaState"
+ALERT_BUCKETEXCEEDINGQUOTASTATE = "NooBaaBucketExceedingQuantityQuotaState"
 ALERT_BUCKETEXCEEDINGSIZEQUOTASTATE = "NooBaaBucketExceedingSizeQuotaState"
 ALERT_NAMESPACERESOURCEERRORSTATE = "NooBaaNamespaceResourceErrorState"
 ALERT_NAMESPACEBUCKETERRORSTATE = "NooBaaNamespaceBucketErrorState"
@@ -1811,6 +1999,7 @@ ALERT_ODF_MIRROR_DAEMON_STATUS = "OdfMirrorDaemonStatus"
 ALERT_ODF_MIRRORING_IMAGE_HEALTH = "OdfPoolMirroringImageHealth"
 ALERT_CEPH_OSD_FLAPPING = "CephOSDFlapping"
 ALERT_CEPH_OSD_NEAR_FULL = "CephOSDNearFull"
+ALERT_CEPH_OSD_DOWN = "CephOSDDown"
 ALERT_PERSISTENT_VOLUME_USAGE_NEAR_FULL = "PersistentVolumeUsageNearFull"
 ALERT_ODF_PERSISTENT_VOLUME_MIRROR_STATUS = "ODFPersistentVolumeMirrorStatus"
 ALERT_OBC_QUOTA_BYTES_ALERT = "ObcQuotaBytesAlert"
@@ -1829,18 +2018,153 @@ ALERT_ODF_NODE_LATENCY_HIGH_NON_OSD_NODES = "ODFNodeLatencyHighOnNonOSDNodes"
 ALERT_ODF_NODE_NIC_BANDWIDTH_SATURATION = "ODFNodeNICBandwidthSaturation"
 ALERT_ODF_NODE_MTU_LESS_THAN_9000 = "ODFNodeMTULessThan9000"
 ALERT_CEPHFS_ORPHANED_SNAPSHOT = "CephFSOrphanedSnapshot"
+ALERT_CEPHFS_STALE_SUBVOLUME = "CephFSStaleSubvolume"
 CEPHFS_SNAPSHOT_STATE_ORPHANED = "orphaned"
 CEPHFS_SNAPSHOT_STATE_BOUND = "bound"
 ALERT_MDSXATTR = "CephXattrSetLatency"
 ALERT_CEPHX_KEY_GENERATION_FAILED = "CephxKeyGenerationFailed"
 OCS_CEPHX_DAEMON_KEY_ROTATION_MISMATCH_METRIC = "ocs_cephx_daemon_key_rotation_mismatch"
 CEPHX_CREATED_WITH_FEATURES_ANNOTATION = "ocs.openshift.io/created-with-cephx-features"
+ALERT_OCSCephBlockPoolPhaseFailure = "OCSCephBlockPoolPhaseFailure"
+ALERT_OCSCephBlockPoolRadosNamespacePhaseFailure = (
+    "OCSCephBlockPoolRadosNamespacePhaseFailure"
+)
+ALERT_OCSCephFilesystemPhaseFailure = "OCSCephFilesystemPhaseFailure"
+ALERT_OCSCephFilesystemSubVolumeGroupPhaseFailure = (
+    "OCSCephFilesystemSubVolumeGroupPhaseFailure"
+)
+ALERT_OCSCephClusterPhaseFailure = "OCSCephClusterPhaseFailure"
+ALERT_OCSCephNFSPhaseFailure = "OCSCephNFSPhaseFailure"
+ALERT_OCSCephNVMeOFGatewayPhaseFailure = "OCSCephNVMeOFGatewayPhaseFailure"
+ALERT_OCSCephRBDMirrorPhaseFailure = "OCSCephRBDMirrorPhaseFailure"
+ALERT_OCSCephObjectStoreUserPhaseFailure = "OCSCephObjectStoreUserPhaseFailure"
+ALERT_OCSNooBaaPhaseFailure = "OCSNooBaaPhaseFailure"
 CEPHX_CREATED_AT_DF_VERSION_ANNOTATION = "ocs.openshift.io/created-at-df-version"
 DESIRED_CEPHX_KEY_GEN_ENV = "DESIRED_CEPHX_KEY_GEN"
 DEFAULT_DESIRED_CEPHX_KEY_GEN = 2
 CEPHX_KEY_GENERATION_DECREASE_ERROR = "keyGeneration cannot be decreased"
 CEPHX_KEY_GENERATION_REMOVE_ERROR = "keyGeneration cannot be removed once set"
 CEPHX_KEY_GENERATION_TYPE_ERROR = "must be of type integer"
+# Boolean ``true`` on an int64 CRD field is rejected as ``must be of type int64``
+# with an empty value, not ``must be of type integer: "boolean"``.
+CEPHX_KEY_GENERATION_TYPE_ERRORS = (
+    CEPHX_KEY_GENERATION_TYPE_ERROR,
+    "must be of type int64",
+)
+
+# OCP platform alert labels
+ALERT_WATCHDOG = "Watchdog"
+ALERT_ALERTMANAGER_RECEIVERS_NOT_CONFIGURED = "AlertmanagerReceiversNotConfigured"
+ALERT_INSIGHTS_RECOMMENDATION_ACTIVE = "InsightsRecommendationActive"
+ALERT_UPDATE_AVAILABLE = "UpdateAvailable"
+ALERT_CLUSTER_NOT_UPGRADEABLE = "ClusterNotUpgradeable"
+ALERT_CLUSTER_OPERATOR_DOWN = "ClusterOperatorDown"
+ALERT_CLUSTER_OPERATOR_DEGRADED = "ClusterOperatorDegraded"
+ALERT_KUBE_DAEMONSET_ROLLOUT_STUCK = "KubeDaemonSetRolloutStuck"
+ALERT_KUBE_DEPLOYMENT_REPLICAS_MISMATCH = "KubeDeploymentReplicasMismatch"
+ALERT_KUBE_STATEFULSET_REPLICAS_MISMATCH = "KubeStatefulSetReplicasMismatch"
+ALERT_KUBE_POD_NOT_READY = "KubePodNotReady"
+ALERT_KUBE_CONTAINER_WAITING = "KubeContainerWaiting"
+ALERT_TARGET_DOWN = "TargetDown"
+ALERT_POD_DISRUPTION_BUDGET_AT_LIMIT = "PodDisruptionBudgetAtLimit"
+ALERT_POD_DISRUPTION_BUDGET_LIMIT = "PodDisruptionBudgetLimit"
+ALERT_KUBE_NODE_NOT_READY = "KubeNodeNotReady"
+ALERT_KUBE_NODE_UNREACHABLE = "KubeNodeUnreachable"
+ALERT_KUBE_API_ERROR_BUDGET_BURN = "KubeAPIErrorBudgetBurn"
+ALERT_ETCD_HIGH_NUMBER_OF_LEADER_CHANGES = "etcdHighNumberOfLeaderChanges"
+ALERT_ETCD_GRPC_REQUESTS_SLOW = "etcdGRPCRequestsSlow"
+ALERT_ETCD_GRPC_READ_REQUESTS_SLOW = "etcdGRPCReadRequestsSlow"
+ALERT_ETCD_GRPC_WRITE_REQUESTS_SLOW = "etcdGRPCWriteRequestsSlow"
+ALERT_ETCD_MEMBER_COMMUNICATION_SLOW = "etcdMemberCommunicationSlow"
+ALERT_CSV_ABNORMAL_FAILED_OVER_2_MIN = "CsvAbnormalFailedOver2Min"
+ALERT_CANNOT_RETRIEVE_UPDATES = "CannotRetrieveUpdates"
+ALERT_INSTALL_PLAN_STEP_APPLIED_WITH_WARNINGS = "InstallPlanStepAppliedWithWarnings"
+
+# Alerts that are known to be fired during OCP or ODF upgrade because pods,
+# nodes and operators are restarted in a rolling manner. Alerts collected
+# during an upgrade that are not listed here are reported as unexpected by
+# post upgrade alert check. The list can be extended for a particular run by
+# UPGRADE/expected_alerts config option.
+EXPECTED_UPGRADE_ALERTS = [
+    # dead man's switch alert that is firing all the time by design
+    ALERT_WATCHDOG,
+    # informational alerts not related to the health of the cluster
+    ALERT_ALERTMANAGER_RECEIVERS_NOT_CONFIGURED,
+    ALERT_INSIGHTS_RECOMMENDATION_ACTIVE,
+    ALERT_UPDATE_AVAILABLE,
+    ALERT_CLUSTER_NOT_UPGRADEABLE,
+    # test clusters run pre-release builds that are not present in the update
+    # channel, so the cluster version operator cannot retrieve updates for
+    # them (reason VersionNotFound) regardless of the upgrade
+    ALERT_CANNOT_RETRIEVE_UPDATES,
+    # workloads and operators are restarted during upgrade
+    ALERT_CLUSTER_OPERATOR_DOWN,
+    ALERT_CLUSTER_OPERATOR_DEGRADED,
+    ALERT_KUBE_DAEMONSET_ROLLOUT_STUCK,
+    ALERT_KUBE_DEPLOYMENT_REPLICAS_MISMATCH,
+    ALERT_KUBE_STATEFULSET_REPLICAS_MISMATCH,
+    ALERT_KUBE_POD_NOT_READY,
+    ALERT_KUBE_CONTAINER_WAITING,
+    ALERT_TARGET_DOWN,
+    ALERT_POD_DISRUPTION_BUDGET_AT_LIMIT,
+    ALERT_POD_DISRUPTION_BUDGET_LIMIT,
+    # nodes are drained and rebooted during OCP upgrade
+    ALERT_KUBE_NODE_NOT_READY,
+    ALERT_KUBE_NODE_UNREACHABLE,
+    ALERT_NODEDOWN,
+    # control plane components are restarted during OCP upgrade
+    ALERT_KUBE_API_ERROR_BUDGET_BURN,
+    ALERT_ETCD_HIGH_NUMBER_OF_LEADER_CHANGES,
+    # etcd members are restarted one by one and the remaining members serve
+    # the whole load, which increases the request latency and the round trip
+    # time between the members
+    ALERT_ETCD_GRPC_REQUESTS_SLOW,
+    ALERT_ETCD_GRPC_READ_REQUESTS_SLOW,
+    ALERT_ETCD_GRPC_WRITE_REQUESTS_SLOW,
+    ALERT_ETCD_MEMBER_COMMUNICATION_SLOW,
+    # CSVs go through Failed/Replacing phases while operators are upgraded
+    ALERT_CSV_ABNORMAL_FAILED_OVER_2_MIN,
+    # Ceph daemons are restarted one by one and run mixed versions until the
+    # ODF upgrade is finished
+    ALERT_CLUSTERWARNINGSTATE,
+    ALERT_CEPH_OSD_VERSION_MISMATCH,
+    ALERT_CEPH_MON_VERSION_MISMATCH,
+    ALERT_CEPH_MON_HIGH_NUMBER_OF_LEADER_CHANGES,
+    ALERT_MGRISABSENT,
+    ALERT_MGRISMISSINGREPLICAS,
+    ALERT_CEPH_MDS_MISSING_REPLICAS,
+    ALERT_ODF_CORE_POD_RESTART,
+    # the provider server and the client operator are restarted during the
+    # upgrade, so the client heartbeat is missed for a while
+    ALERT_STORAGECLIENTHEARTBEATMISSED,
+    # CephFS subvolumes left behind by previously deleted volumes are counted
+    # as stale. They are not removed by the upgrade, so the alert is tolerated
+    # regardless of whether it is still firing when the upgrade is finished.
+    ALERT_CEPHFS_STALE_SUBVOLUME,
+]
+
+# Alerts that are tolerated only when they are not firing anymore at the time
+# of the post upgrade alert check. They are fired during an upgrade for a
+# legitimate reason, but the condition that fired them has to be resolved by
+# the end of the upgrade. When such an alert is still firing, it is reported
+# as unexpected even though it is listed here.
+EXPECTED_UPGRADE_ALERTS_IF_RECOVERED = [
+    # OSDs running on a drained or rebooted node are down for a while, but all
+    # of them have to be up again once the upgrade is finished. A single OSD
+    # that stays down keeps the cluster in HEALTH_WARN, which is not detected
+    # by the Ceph health monitor running during the upgrade because the
+    # monitor only reacts to HEALTH_ERR.
+    ALERT_CEPH_OSD_DOWN,
+    # OLM reports warnings returned by the API server when install plan steps
+    # of the upgraded operators are applied
+    ALERT_INSTALL_PLAN_STEP_APPLIED_WITH_WARNINGS,
+    # the ODF operator is marked as not upgradeable while the storage cluster
+    # is being reconciled to the new version
+    ALERT_ODFOPERATORNOTUPGRADABLE,
+    # the client operator is upgraded after the provider, so the versions of
+    # the two differ by more than one minor version for a while
+    ALERT_STORAGECLIENTINCOMPATIBLEOPERATORVERSION,
+]
 
 # DR Pending Cleanup Alert (OCS 4.22+)
 ALERT_APPLICATION_CLEANUP_PENDING = "ApplicationCleanupPending"
@@ -1849,6 +2173,7 @@ ALERT_APPLICATION_CLEANUP_PENDING_THRESHOLD = 15 * 60  # 15 minutes in seconds
 # OCS Deployment related constants
 OPERATOR_NODE_LABEL = "cluster.ocs.openshift.io/openshift-storage=''"
 INFRA_NODE_LABEL = "node-role.kubernetes.io/infra=''"
+GPU_NODE_LABEL = "gpu.isf.ibm.com=''"
 NODE_SELECTOR_ANNOTATION = "openshift.io/node-selector="
 TOPOLOGY_ROOK_LABEL = "topology.rook.io/rack"
 OPERATOR_NODE_TAINT = "node.ocs.openshift.io/storage=true:NoSchedule"
@@ -2025,6 +2350,8 @@ ROSA_PLATFORM = "rosa"
 FUSIONAAS_PLATFORM = "fusion_aas"
 ROSA_HCP_PLATFORM = "rosa_hcp"
 IBM_HCI_PLATFORM = "ibm_hci"
+CLASSIC_INFRA_TYPE = "classic"
+VPC_INFRA_TYPE = "vpc"
 ROSA_PLATFORMS = [ROSA_PLATFORM, ROSA_HCP_PLATFORM]
 ROSA_HCP_DS_NAMESPACE = "kube-system"
 ROSA_HCP_DS_LABEL = "app=roks-icsp"
@@ -2101,7 +2428,7 @@ HCI_PROVIDER_CLIENT_PLATFORMS = [
     IBM_HCI_PLATFORM,
 ]
 
-IBM_REGIONS = ["us-east", "us-south", "us"]
+IBM_REGIONS = ["us-east", "us-south", "ca-tor", "us"]
 IBM_CLOUD_SUBNETS = {
     # Washington D.C.
     "us-east": {
@@ -2109,11 +2436,17 @@ IBM_CLOUD_SUBNETS = {
         "us-east-2": "10.241.64.0/18",
         "us-east-3": "10.241.128.0/18",
     },
-    # Dalas
+    # Dallas
     "us-south": {
         "us-south-1": "10.240.0.0/18",
         "us-south-2": "10.240.64.0/18",
         "us-south-3": "10.240.128.0/18",
+    },
+    # Toronto
+    "ca-tor": {
+        "ca-tor-1": "10.242.0.0/18",
+        "ca-tor-2": "10.242.64.0/18",
+        "ca-tor-3": "10.242.128.0/18",
     },
 }
 
@@ -2190,6 +2523,16 @@ VM_DEFAULT_NETWORK = "VM Network"
 # terraform haproxy service
 TERRAFORM_HAPROXY_SERVICE = os.path.join(VSPHERE_DIR, "lb/haproxy.service")
 
+# haproxy image used by the openshift-installer for the vSphere UPI load
+# balancer unit (upi/vsphere/lb/haproxy.service). Used up to OCP 4.17, it is
+# part of the OCP release payload (mirrored together with other release
+# images via `oc adm release mirror`).
+HAPROXY_LB_IMAGE_LEGACY = "quay.io/openshift/origin-haproxy-router"
+# Used from OCP 4.18 onwards (backported across all active release branches
+# around 2026-11-17). It is a standalone image, not part of the OCP release
+# payload, so for disconnected deployments it has to be mirrored separately.
+HAPROXY_LB_IMAGE = "registry.access.redhat.com/hi/haproxy:latest"
+
 # vSphere IPI related constants
 NUM_OF_VIPS = 2
 
@@ -2242,6 +2585,10 @@ ORDER_AFTER_OCS_UPGRADE = 70
 ORDER_BEFORE_FDF_UPGRADE = 50
 ORDER_FDF_UPGRADE = 60
 ORDER_AFTER_FDF_UPGRADE = 70
+# ODF to FDF migration (distinct from FDF-to-FDF upgrade)
+ORDER_BEFORE_FDF_MIGRATION = 72
+ORDER_FDF_MIGRATION = 75
+ORDER_AFTER_FDF_MIGRATION = 78
 ORDER_AFTER_UPGRADE = 80
 
 # Deployment constants
@@ -2267,6 +2614,7 @@ MIRROR_OPENSHIFT_USER_FILE = "mirror_openshift_user"
 MIRROR_OPENSHIFT_PASSWORD_FILE = "mirror_openshift_password"
 NOOBAA_POSTGRES_CONFIGMAP = "noobaa-postgres-config"
 NOOBAA_CONFIGMAP = "noobaa-config"
+NOOBAA_CORE_LEASE_NAME = "noobaa-core-lease"
 NOOBAA_POSTGRES_SECRET = "noobaa-pgsql-secret"
 NOOBAA_POSTGRES_12_VERSION = 12
 ROOK_CEPH_OPERATOR = "rook-ceph-operator"
@@ -2644,6 +2992,10 @@ NOOBAA_DB_SERVICE_ACCOUNT = NB_SERVICE_ACCOUNT_BASE.format(
 RGW_SERVICE_INTERNAL_MODE = "rook-ceph-rgw-ocs-storagecluster-cephobjectstore"
 RGW_SERVICE_EXTERNAL_MODE = "rook-ceph-rgw-ocs-external-storagecluster-cephobjectstore"
 
+# S3 UI Provider Types (matches odf-console S3ProviderType enum)
+S3_PROVIDER_NOOBAA = "noobaa"
+S3_PROVIDER_RGW_INTERNAL = "rgwInternal"
+
 # Routes
 RGW_ROUTE_INTERNAL_MODE = "ocs-storagecluster-cephobjectstore"
 RGW_ROUTE_INTERNAL_MODE_SECURE = "ocs-storagecluster-cephobjectstore-secure"
@@ -2671,9 +3023,17 @@ STRESSCLI_SERVICE_CA_CM_NAME = "stress-cli-service-ca"
 AWSCLI_SERVICE_CA_CONFIGMAP_NAME = "awscli-service-ca"
 AWSCLI_TEST_OBJ_DIR = "/test_objects/"
 MCG_CLI_DEV_IMAGE = "quay.io/rhceph-dev/mcg-cli"
+# mcg-cli official image is used only for live deployments of ODF 4.13 and 4.14
+# (from 4.15 on, the odf-cli image is used instead), so the odf4 namespace is
+# permanently correct here.
 MCG_CLI_OFFICIAL_IMAGE = "registry.redhat.io/odf4/mcg-cli-rhel9"
-ODF_CLI_DEV_IMAGE = "quay.io/rhceph-dev/odf4-odf-cli-rhel9"
-ODF_CLI_OFFICIAL_IMAGE = "registry.redhat.io/odf4/odf-cli-rhel9"
+# The ODF image namespace follows the ODF major version (odf4 for ODF 4.y.z,
+# odf5 for ODF 5.y.z), see ocs_ci.utility.version.get_odf_image_namespace()
+ODF_CLI_DEV_IMAGE_TEMPLATE = "quay.io/rhceph-dev/{namespace}-odf-cli-rhel9"
+ODF_CLI_OFFICIAL_IMAGE_TEMPLATE = "registry.redhat.io/{namespace}/odf-cli-rhel9"
+# The ODF CLI image also ships the standalone noobaa CLI, as one tarball per
+# platform under this directory.
+CLI_IMAGE_RELEASES_DIR = "/releases"
 ACM_CATSRC_IMAGE = "quay.io:443/acm-d/acm-dev-catalog"
 MCE_CATSRC_IMAGE = "quay.io:443/acm-d/mce-dev-catalog"
 
@@ -2689,6 +3049,17 @@ OCS_PROVISIONERS = [
 ]
 RBD_PROVISIONER = "openshift-storage.rbd.csi.ceph.com"
 CEPHFS_PROVISIONER = "openshift-storage.cephfs.csi.ceph.com"
+
+# CephFS MDS pinning through VolumeAttributesClass (RHSTOR-9488)
+VAC_NAME_PREFIX = "cephfs-mds-pin"
+VAC_KIND = "VolumeAttributesClass"
+VAC_API_VERSION = "storage.k8s.io/v1"
+PIN_EXPORT_KEY = "mds-pin-export"
+PIN_DISTRIBUTED_KEY = "mds-pin-distributed"
+UPGRADE_NAMESPACE = "cephfs-vac-mds-pin-upgrade"
+UPGRADE_UNPINNED_PVC = "vac-pin-unpinned"
+UPGRADE_PINNED_PVC = "vac-pin-prepinned"
+UPGRADE_PREPINNED_RANK = 1
 
 # Bucket Policy action lists
 bucket_website_action_list = ["PutBucketWebsite", "GetBucketWebsite", "PutObject"]
@@ -2721,6 +3092,9 @@ FLEXY_ENV_FILE_UPDATED_PATH = os.path.join(
 )
 REGISTRY_SVC = "registry.ci.openshift.org/ocp/release"
 REGISTRY_SVC_V5 = "registry.ci.openshift.org/ocp/release-5"
+# GA release repo on quay. Unlike the CI registry (which splits 4.x -> release
+# and 5.x -> release-5), quay hosts both 4.x and 5.x GA payloads in this single
+# repo, tagged with the version + arch suffix (e.g. 4.18.56-x86_64, 5.0.1-x86_64).
 QUAY_REGISTRY_SVC = "quay.io/openshift-release-dev/ocp-release"
 FLEXY_USER_LOCAL_UID = 101000
 
@@ -2897,6 +3271,7 @@ NOOBAA_POD_NAMES = [
     NOOBAA_ENDPOINT_DEPLOYMENT,
     NOOBAA_DB_STATEFULSET,
     NOOBAA_CORE_STATEFULSET,
+    NOOBAA_BG_WORKERS_STATEFULSET,
 ]
 MON_POD_NAMES = "rook-ceph-mon"
 OSD_POD_NAMES = "rook-ceph-osd"
@@ -2935,6 +3310,87 @@ RHCOS = "RHCOS"
 
 # Scale constants
 IBM_STORAGE_SCALE_NAMESPACE = "ibm-spectrum-scale"
+IBM_STORAGE_SCALE_CLUSTER_NAME = "ibm-spectrum-scale"
+IBM_STORAGE_SCALE_CLUSTER_KIND = "Cluster.scale.spectrum.ibm.com"
+IBM_STORAGE_SCALE_REMOTECLUSTER_KIND = "RemoteCluster.scale.spectrum.ibm.com"
+IBM_STORAGE_SCALE_FILESYSTEM_KIND = "Filesystem.scale.spectrum.ibm.com"
+IBM_STORAGE_SCALE_DAEMON_KIND = "Daemon.scale.spectrum.ibm.com"
+IBM_STORAGE_SCALE_DAEMON_NAME = "ibm-spectrum-scale"
+IBM_STORAGE_SCALE_FSRD_KIND = "FilesystemRecoveryData.scale.spectrum.ibm.com"
+IBM_STORAGE_SCALE_CSI_PROVISIONER = "spectrumscale.csi.ibm.com"
+
+# VolumeGroupReplication (VGR) resources created by Ramen for every IBM Storage
+# Scale consistency group (Fusion Access Metro-DR)
+GLOBAL_VGR_PREFIX = "global-"
+# Replication states of a VGR (``spec.replicationState`` / ``status.state``)
+VGR_STATE_PRIMARY = "Primary"
+VGR_STATE_SECONDARY = "Secondary"
+VGR_VALID_STATES = (VGR_STATE_PRIMARY, VGR_STATE_SECONDARY)
+# VGR labels set by the IBM Storage Scale DR integration
+VGR_DR_STATE_LABEL = "scale.spectrum.ibm.com/dr-state"
+VGR_DR_PRIMARY_LABEL = "scale.spectrum.ibm.com/dr-primary"
+VGR_DR_PRIMARY_RELOCATED = "relocated"
+VGR_VALID_DR_STATES = (
+    "unmounting",
+    "unmounted",
+    "recovering",
+    "active",
+    "passive",
+)
+
+IBM_STORAGE_SCALE_LOCALDISK_KIND = "LocalDisk.scale.spectrum.ibm.com"
+
+# ``spec.local.replication`` of the Filesystem CR. A filesystem created by the
+# Fusion Access LUN group wizard starts out with Scale owning the replication.
+# Metro-DR hands that over to the SAN, so the filesystem has to be moved to
+# external before it can be protected, and external is the only replication a
+# Fusion Access Metro-DR setup supports.
+SCALE_FS_REPLICATION_EXTERNAL = "external"
+
+# status.conditions that have to be True before a Filesystem or a LocalDisk is
+# fit for a DR test to build on
+SCALE_FS_CONDITION_MOUNTED = "Mounted"
+SCALE_FS_HEALTHY_CONDITIONS = (
+    "Success",
+    "Healthy",
+    SCALE_FS_CONDITION_MOUNTED,
+    "StorageClass",
+)
+SCALE_LOCALDISK_HEALTHY_CONDITIONS = (
+    "Healthy",
+    "Available",
+    "Ready",
+    "LocalDiskIO",
+)
+SCALE_LOCALDISK_FS_LABEL = "scale.spectrum.ibm.com/filesystem"
+
+# ``ramendr.openshift.io/storageid`` is ``<scale cluster id>-<filesystem id>``.
+# applyFsRecoveryData.sh rewrites the cluster id of the primary to this
+# placeholder, expecting the Ramen relocation controller to substitute the one
+# of the recovery cluster. Until it does, the label is not a usable storage id,
+# and a DRPolicy cannot build its peerClasses out of it.
+SCALE_STORAGE_ID_PLACEHOLDER = "XXX"
+
+# Filesystem recovery data scripts for FA-MDR, maintained by IBM at
+# https://github.com/IBM/storage-fusion/tree/master/fusion-access
+# Pinned to a commit on purpose: the scripts apply resources to a live recovery
+# cluster, so picking up an upstream change has to be a reviewed bump here
+# rather than something a CI run inherits silently. Override the ref with
+# ENV_DATA['fa_mdr_recovery_scripts_ref'] to test an unreleased version.
+FA_MDR_RECOVERY_SCRIPTS_REF = "d967d0563f774370359d06476de707c4a221a6fb"
+FA_MDR_RECOVERY_SCRIPTS_URL = (
+    "https://raw.githubusercontent.com/IBM/storage-fusion/{ref}/fusion-access/{script}"
+)
+FA_MDR_COLLECT_RECOVERY_DATA_SCRIPT = "collectFsRecoveryData.sh"
+FA_MDR_APPLY_RECOVERY_DATA_SCRIPT = "applyFsRecoveryData.sh"
+# Pinned commit URL for the IBM Storage Scale MCO (Machine Config Operator)
+# manifest. The URL is not stable and is expected to change over time.
+IBM_STORAGE_SCALE_MCO_URL = (
+    "https://raw.githubusercontent.com/IBM/ibm-spectrum-scale-container-native/"
+    "502fbcbe968651d2c94bd6b8419958c835383696/generated/scale/mco/mco.yaml"
+)
+IBM_STORAGE_SCALE_OPERATOR_PACKAGE = "ibm-spectrum-scale-operator"
+IBM_STORAGE_SCALE_OPERATOR_CHANNEL = "stable-v60.2"
 IBM_ENTITLEMENT_SECRET_NAME = "ibm-entitlement-key"
 IBM_QUAYIO_SECRET_NAME = "quayio-secret"
 REMOTE_CLUSTER = "RemoteCluster"
@@ -3068,6 +3524,7 @@ RHV_DISK_INTERFACE_VIRTIO_SCSI = "VIRTIO_SCSI"
 PLACEMENT_BUCKETCLASS = "placement-bucketclass"
 AWS_S3_ENDPOINT = "https://s3.amazonaws.com"
 NAMESPACE_FILESYSTEM = "nsfs"
+ARCHIVE_PLATFORM = "archive"
 
 
 # Cosbench constants
@@ -3155,6 +3612,7 @@ SQUADS = {
     "Black": ["/ui/"],
     "Yellow": ["/managed-service/"],
     "Turquoise": ["/disaster-recovery/"],
+    "White": ["/resilience/", "/krkn_chaos/"],
 }
 SQUAD_CHECK_IGNORED_MARKERS = ["ignore_owner", "libtest"]
 
@@ -3210,6 +3668,7 @@ LOGICALVOLUME = "logicalvolume"
 
 PERF_IMAGE = "quay.io/ocsci/perf:latest"
 NGINX_FIO_IMAGE = "quay.io/ocsci/nginx:fio"
+FEDORA_FIO_IMAGE = "quay.io/ocsci/fedora:fio"
 
 ROOK_CEPH_CONFIG_VALUES = """
 [global]
@@ -3639,13 +4098,6 @@ SUBMARINER_BROKER_YAML = os.path.join(
     TEMPLATE_DIR, "acm-deployment", "submariner_broker.yaml"
 )
 CLUSTERSET_YAML = os.path.join(TEMPLATE_DIR, "acm-deployment", "clusterset.yaml")
-# GitOps
-# Temporary workaround CatalogSource applied before GitOps/OADP deployment on
-# OCP >= 5.0
-TEMP_GITOPS_WA_YAML = os.path.join(
-    TEMPLATE_DIR, "gitops-deployment", "temp-gitops-wa.yaml"
-)
-TEMP_GITOPS_WA_CATSRC_NAME = "temp-gitops-wa"
 GITOPS_NAMESPACE = "openshift-gitops"
 GITOPS_OPERATOR_NAME = "openshift-gitops-operator"
 GITOPS_CLUSTER_NAME = "gitops-cluster"
@@ -3914,6 +4366,59 @@ LOGWRITER_CEPHFS_NAME = "logwriter-cephfs"
 LOGWRITER_RBD_NAME = "logwriter-rbd"
 LOGREADER_CEPHFS_NAME = "logreader-cephfs"
 
+# Fusion Access stretch cluster
+# Zone labels used by a Fusion Access stretch cluster. Unlike the ODF arbiter
+# stretch cluster the data zones are not named 'data-1'/'data-2', so the data
+# zones are discovered at runtime and only the arbiter label is fixed here.
+FUSION_ACCESS_ARBITER_ZONE_LABEL = "arbiter"
+
+# Default storage class backed by the IBM Storage Scale (CNSA) filesystem.
+# Overridable through ENV_DATA['fusion_access_storageclass'].
+FUSION_ACCESS_SC = "san-fs1"
+
+# Storage class for CNV VM disks backed by the same filesystem. The Spectrum
+# Scale CSI driver does not support 'volumeMode: Block', which is what the VM
+# disk PVC requests, so this dedicated storage class is needed instead of
+# FUSION_ACCESS_SC. Overridable through ENV_DATA['fusion_access_vm_storageclass'].
+FUSION_ACCESS_SC_VM = "san-fs1-vm"
+
+# Fusion Access workload templates
+FUSION_ACCESS_WORKLOAD_DIR = os.path.join(TEMPLATE_WORKLOAD_DIR, "fusion_access")
+BUSYBOX_FUSION_PATH = os.path.join(FUSION_ACCESS_WORKLOAD_DIR, "busybox.fusion.yaml")
+FILE_UPLOADER_FUSION_PATH = os.path.join(
+    FUSION_ACCESS_WORKLOAD_DIR, "file-uploader.fusion.yaml"
+)
+
+# Fusion Access workload labels and names
+BUSYBOX_FUSION_LABEL = "workload=busybox-fusion"
+FILE_UPLOADER_FUSION_LABEL = "workload=file-uploader-fusion"
+BUSYBOX_FUSION_NAME = "busybox-fusion"
+FILE_UPLOADER_FUSION_NAME = "file-uploader-fusion"
+
+# File written into every workload volume before a failure is induced, used to
+# assert data integrity once the workloads have moved to the surviving zone
+FUSION_ACCESS_BASELINE_FILE = "zonetest-baseline.txt"
+
+# IBM Storage Scale (CNSA) core pods. There is one per node of the Scale
+# cluster, each named after the node it runs on, and on a container native
+# deployment they are the only place the 'mm' admin commands can be run from
+SCALE_CORE_POD_LABEL = "app.kubernetes.io/name=core"
+SCALE_CORE_CONTAINER = "gpfs"
+SCALE_MM_BIN_PATH = "/usr/lpp/mmfs/bin"
+
+# State 'mmgetstate' reports for a node whose GPFS daemon is up and has
+# rejoined the cluster
+SCALE_NODE_STATE_ACTIVE = "active"
+
+# Daemon CR of the Scale cluster and the annotation its Quorum controller keeps
+# the current set of quorum nodes in. The operator moves the quorum role off a
+# node whose daemon goes down and moves it back once the node returns, so this
+# annotation, and not 'mmgetstate', is what tells a test whether a node has
+# really rejoined the quorum
+SCALE_DAEMON_KIND = "Daemon"
+SCALE_DAEMON_NAME = "ibm-spectrum-scale"
+SCALE_QUORUM_NODES_ANNOTATION = "scale.spectrum.ibm.com/quorum-nodes"
+
 # prometheus metrics queries
 PVC_NAMESPACES_BY_USED = (
     "sum by (namespace, persistentvolumeclaim) "
@@ -4091,8 +4596,13 @@ NFS_CSI_PLUGIN_LABEL = "app=csi-nfsplugin"
 NFS_CSI_CTRLPLUGIN_LABEL_419 = "app=openshift-storage.nfs.csi.ceph.com-ctrlplugin"
 NFS_CSI_NODEPLUGIN_LABEL_419 = "app=openshift-storage.nfs.csi.ceph.com-nodeplugin"
 NFS_DEFAULT_SERVICE_NAME = "ocs-storagecluster-cephnfs-service"
+NFS_SNAPSHOT_CLASS_NAME = "ocs-storagecluster-nfsplugin-snapclass"
 DAEMONSET_CSI_CEPHFS = "openshift-storage.cephfs.csi.ceph.com-nodeplugin"
 DAEMONSET_CSI_RBD = "openshift-storage.rbd.csi.ceph.com-nodeplugin"
+# CSI nodeplugin daemonset names used before ODF 4.19, where the daemonsets
+# were created by rook-ceph operator instead of cephcsi-operator
+DAEMONSET_CSI_CEPHFS_PRE_419 = "csi-cephfsplugin"
+DAEMONSET_CSI_RBD_PRE_419 = "csi-rbdplugin"
 DAEMONSET_CSI_RBD_CSI_ADDONS = (
     "openshift-storage.rbd.csi.ceph.com-nodeplugin-csi-addons"
 )
@@ -4184,9 +4694,7 @@ KRKN_RESTART_KUBELET = "restart_kubelet_scenario"
 KRKN_NODE_CRASH = "node_crash_scenario"
 
 # krknclt chaos constants
-KRKNCTL_BINARY_TAR = (
-    "https://krkn-chaos.gateway.scarf.sh/krknctl-v0.10.22-beta-linux-amd64.tar.gz"
-)
+KRKNCTL_BINARY_TAR = "https://krkn-chaos.gateway.scarf.sh/krknctl-v0.14.2-beta-linux-amd64-centos9.tar.gz"
 KRKNCTL = os.path.join(DATA_DIR, "krknctl")
 KRKNCTL_PLAN_TEMPLATE = os.path.join(
     KRKN_SCENARIO_TEMPLATE_DIR, "scenarios", "keknctl", "plan.json.j2"
@@ -4211,6 +4719,7 @@ FILL_POOL_PVC_YAML = os.path.join(TEMPLATE_FIO_DIR, "fill_pool_pvc.yaml")
 CBT_LISTER_POD_YAML = os.path.join(TEMPLATE_CBT_DIR, "lister_pod.yaml")
 CBT_VERIFIER_POD_YAML = os.path.join(TEMPLATE_CBT_DIR, "verifier_pod.yaml")
 CBT_CONFIGMAP_NAME = "openshift-storage.rbd.csi.ceph.com"
+CBT_SERVICE_NAME = "openshift-storage-rbd-snapshot-metadata"
 
 # KEDA and RGW HA
 KEDACORE_REPO_URL = "https://kedacore.github.io/charts"
@@ -4262,3 +4771,143 @@ FUSION_ACCESS_CR_YAML = os.path.join(
 )
 
 CONFIRM_DELETION_ANNOTATION = "uninstall.ocs.openshift.io/confirm-deletion"
+
+# Deployment names
+OCS_OPERATOR_DEPLOYMENT = "ocs-operator"
+
+# MCG Performance Profiles
+# Profiles accepted by the StorageCluster CRD enum. The NooBaa CRD additionally
+# accepts "dev-env" and "mini-env", which must be rejected on the StorageCluster CR.
+MCG_PROFILES = ("default", "mixed-workload", "small-objects")
+MCG_ONLY_PROFILES = ("dev-env", "mini-env")
+
+# Volume count the default pv-pool backingstore is created with, per profile.
+# Stamped at creation only - getPVPoolNumVolumes never lowers an existing count.
+MCG_PV_POOL_NUM_VOLUMES = {
+    "default": 3,
+    "mixed-workload": 3,
+    "small-objects": 3,
+    "dev-env": 1,
+    "mini-env": 1,
+}
+
+# MCG core image hardening (RHSTOR-9530): the hardened mcg-core-rhel9 image, the
+# components expected to run it, and the tools/paths it removed vs. must keep.
+
+# Image-name substring used to find the pods/containers running the mcg-core image
+MCG_CORE_IMAGE_NAME_SUBSTRING = "mcg-core-rhel9"
+
+# Pod-name substrings of the components expected to run the mcg-core image
+MCG_CORE_IMAGE_EXPECTED_POD_COMPONENTS = [
+    "noobaa-core",
+    "noobaa-endpoint",
+    "noobaa-bg-workers",
+]
+
+# The noobaa-core module tree inside the image, and the compiled add-ons it holds
+MCG_CORE_IMAGE_NOOBAA_CORE_DIR = "/root/node_modules/noobaa-core"
+MCG_CORE_IMAGE_NATIVE_ADDON_DIR = f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/build/Release"
+
+# Vendored librdkafka tree; the hardening dropped its build leftovers (below) but
+# kept the tree itself, so its presence is a positive control for those checks
+MCG_CORE_IMAGE_NODE_RDKAFKA_DIR = (
+    f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/node_modules/node-rdkafka"
+)
+MCG_CORE_IMAGE_LIBRDKAFKA_DIR = f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/deps/librdkafka"
+
+# Non-essential tools the hardening removed
+MCG_CORE_HARDENING_FORBIDDEN_BINARIES = [
+    "npm",
+    "strace",
+    "wget",
+    "nc",
+    "oc",
+    "kubectl",
+    "tar",
+]
+
+# librdkafka build leftovers (C sources and examples) the hardening removed
+MCG_CORE_HARDENING_FORBIDDEN_ARTIFACT_DIRS = [
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/src",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/examples",
+]
+
+# Packaging archive left in /tmp after extraction, which the hardening removed
+MCG_CORE_HARDENING_NVA_TAR_GLOB = "/tmp/noobaa-NVA.tar*"
+
+# Essential tools that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_BINARIES = [
+    "bash",
+    "sh",
+    "node",
+    "cat",
+    "grep",
+    "awk",
+    "sed",
+    "date",
+    "mv",
+    "rm",
+    "cp",
+    "mkdir",
+    "chmod",
+    "touch",
+    "ls",
+    "find",
+    "kill",
+    "sleep",
+    "base64",
+    "openssl",
+    "ps",
+    "less",
+]
+
+# Essential paths that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_PATHS = [
+    "/usr/sbin/rsyslogd",
+    "/usr/sbin/logrotate",
+    "/usr/local/bin/node",
+    MCG_CORE_IMAGE_NATIVE_ADDON_DIR,
+]
+
+# Essential configuration files that must survive the hardening
+MCG_CORE_HARDENING_REQUIRED_FILES = [
+    "/etc/rsyslog.conf",
+    "/etc/logrotate.d/noobaa-logrotate",
+]
+
+# MCG core image size reduction (RHSTOR-9572): the extra build leftovers and
+# debug tools the slim ODF 5.1 image dropped, on top of the hardening lists
+# above.
+MCG_CORE_SLIM_REMOVED_PATHS = [
+    "/usr/bin/vim",
+    "/usr/share/vim",
+    "/usr/bin/lsof",
+    "/usr/local/bin/npm",
+    "/usr/share/doc/nodejs",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+]
+
+# Paths RHSTOR-9572 listed but the 5.1 image still ships, tracked by
+# DFBUGS-13253. Excluded from the removed-path check so it reports real
+# regressions rather than a known defect. Delete entries here as the fix lands
+# to put them back under test; when the list is empty, delete it and its uses.
+MCG_CORE_SLIM_KNOWN_LEFTOVERS_DFBUGS_13253 = [
+    "/usr/bin/lsof",
+    "/usr/share/doc/nodejs",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+]
+
+# Directory roots holding the leftover compiler output DFBUGS-13253 covers.
+# Filters the open artifact search so it still catches new leftovers appearing
+# anywhere else.
+MCG_CORE_SLIM_KNOWN_LEFTOVER_DIRS_DFBUGS_13253 = [
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/obj.target",
+    f"{MCG_CORE_IMAGE_NATIVE_ADDON_DIR}/.deps",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/obj.target",
+    f"{MCG_CORE_IMAGE_NODE_RDKAFKA_DIR}/build/Release/.deps",
+    f"{MCG_CORE_IMAGE_NOOBAA_CORE_DIR}/node_modules/heapdump/build/Release",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/src-cpp",
+    f"{MCG_CORE_IMAGE_LIBRDKAFKA_DIR}/tests",
+]

@@ -15,8 +15,10 @@ from ocs_ci.framework.testlib import (
     ManageTest,
 )
 from ocs_ci.framework.pytest_customization.marks import (
-    magenta_squad,
+    fa_functional,
+    yellow_squad,
     ignore_leftovers,
+    pre_fdf_upgrade,
 )
 from ocs_ci.helpers.helpers import create_unique_resource_name, create_project
 from ocs_ci.ocs.ui.page_objects.virtualmachine_ui import VirtualMachineUI
@@ -25,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 @ui
-@magenta_squad
+@yellow_squad
 @ignore_leftovers
 class TestVirtualMachineLifecycle(ManageTest):
     """
@@ -46,6 +48,8 @@ class TestVirtualMachineLifecycle(ManageTest):
         self.vm_ui = VirtualMachineUI()
 
     @pytest.mark.polarion_id("OCS-8066")
+    @fa_functional
+    @pre_fdf_upgrade
     def test_create_virtualmachine_from_instancetype(self):
         """
         Test to create a VirtualMachine via the new UI wizard.

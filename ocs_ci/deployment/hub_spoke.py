@@ -18,6 +18,7 @@ from ocs_ci.deployment.cnv import CNVInstaller
 from ocs_ci.deployment.hyperconverged import HyperConverged
 from ocs_ci.deployment.mce import MCEInstaller, set_mirror_registry_configmap
 from ocs_ci.deployment.deployment import Deployment
+from ocs_ci.deployment.fdf_standalone import is_fdf_standalone_deployment
 from ocs_ci.deployment.helpers.hypershift_base import (
     HyperShiftBase,
     get_hosted_cluster_names,
@@ -27,6 +28,8 @@ from ocs_ci.deployment.helpers.hypershift_base import (
     get_available_hosted_clusters_to_ocp_ver_dict,
     create_cluster_dir,
     fix_hypershift_webhook_ca_bundle,
+    worker_nodes_deployed,
+    wait_for_worker_nodes_to_be_ready,
 )
 from ocs_ci.deployment.metallb import MetalLBInstaller
 from ocs_ci.framework.logger_helper import log_step, reset_current_module_log_steps
@@ -93,7 +96,10 @@ from botocore.exceptions import ClientError
 from ocs_ci.ocs.resources.storage_client import StorageClient
 from ocs_ci.utility.ssl_certs import (
     create_ocs_ca_bundle,
+    generate_client_mtls_material,
+    get_provider_server_cert_sans,
     get_root_ca_cert,
+    get_service_ca_certificate,
 )
 from ocs_ci.utility.version import (
     get_running_odf_version,
@@ -260,6 +266,197 @@ def apply_cluster_roles_wa(cluster_names):
             )
         except CommandFailed:
             logger.warning("rbac w/a already exist")
+
+
+def _get_kubevirtmachine_crd_if_minlength_bug():
+    """
+    Fetch the KubevirtMachine CRD and check for the minLength: 1 bug.
+
+    Returns:
+        dict: The CRD data dict if the bug is present, None otherwise
+
+    """
+    crd_name = "kubevirtmachines.infrastructure.cluster.x-k8s.io"
+    try:
+        crd_json = exec_cmd(f"oc get crd {crd_name} -o json", silent=True)
+        crd_data = json.loads(crd_json.stdout)
+    except (CommandFailed, json.JSONDecodeError):
+        return None
+
+    for version_entry in crd_data.get("spec", {}).get("versions", []):
+        conditions = (
+            version_entry.get("schema", {})
+            .get("openAPIV3Schema", {})
+            .get("properties", {})
+            .get("status", {})
+            .get("properties", {})
+            .get("conditions", {})
+            .get("items", {})
+            .get("properties", {})
+        )
+        if not conditions:
+            continue
+        for field_name in ("message", "reason"):
+            if conditions.get(field_name, {}).get("minLength") == 1:
+                return crd_data
+    return None
+
+
+# Grace period (seconds) to allow rolling updates to self-heal before
+# checking for the DFBUGS-12445 CRD bug
+KUBEVIRTMACHINE_CRD_WA_GRACE_PERIOD = 180
+# Timeout (seconds) to wait for worker nodes to recover after applying
+# the CRD patch workaround
+KUBEVIRTMACHINE_CRD_WA_RECOVERY_TIMEOUT = 900
+
+
+def apply_kubevirtmachine_crd_wa(cluster_names):
+    """
+    Workaround for DFBUGS-12445 / OCPBUGS-132920:
+    Patch KubevirtMachine CRD to fix minLength validation on status conditions.
+
+    Only applied when:
+    - At least one cluster uses KubeVirt platform
+    - Worker nodes are stuck (status.replicas != spec.replicas) after waiting
+    - The CRD actually has the minLength: 1 bug
+
+    The CAPK controller writes empty strings for status.conditions[].message and
+    status.conditions[].reason, but the CRD shipped in MCE 5.0 enforces
+    minLength: 1. This causes all machine condition updates to be rejected,
+    blocking rolling updates.
+
+    Fix is in MCE 5.1 only (https://github.com/openshift/hypershift/pull/10082).
+    Remove this workaround when MCE 5.0 is no longer supported.
+
+    Args:
+        cluster_names (list of str): Hosted cluster names to check and fix
+
+    Returns:
+        bool: True if workaround was applied and nodes recovered, False otherwise
+
+    """
+    kubevirt_clusters = [
+        name
+        for name in cluster_names
+        if config.ENV_DATA.get("clusters", {})
+        .get(name, {})
+        .get("hosted_cluster_platform", "kubevirt")
+        == "kubevirt"
+    ]
+    if not kubevirt_clusters:
+        logger.debug(
+            "No KubeVirt platform clusters found, " "skipping DFBUGS-12445 workaround"
+        )
+        return False
+
+    stuck_clusters = [
+        name for name in kubevirt_clusters if not worker_nodes_deployed(name)
+    ]
+    if not stuck_clusters:
+        logger.info(
+            "All KubeVirt hosted cluster worker nodes match desired "
+            "replica count, DFBUGS-12445 workaround not needed"
+        )
+        return False
+
+    logger.warning(
+        f"Worker nodes stuck on clusters: {stuck_clusters}. "
+        f"Waiting {KUBEVIRTMACHINE_CRD_WA_GRACE_PERIOD}s before checking "
+        f"for DFBUGS-12445 CRD issue..."
+    )
+    time.sleep(KUBEVIRTMACHINE_CRD_WA_GRACE_PERIOD)
+
+    stuck_clusters = [
+        name for name in stuck_clusters if not worker_nodes_deployed(name)
+    ]
+    if not stuck_clusters:
+        logger.info("Worker nodes recovered during wait period, workaround not needed")
+        return False
+
+    crd_data = _get_kubevirtmachine_crd_if_minlength_bug()
+    if crd_data is None:
+        logger.info(
+            "KubevirtMachine CRD does not have minLength: 1 bug, "
+            "stuck nodes are due to a different issue"
+        )
+        return False
+
+    crd_name = "kubevirtmachines.infrastructure.cluster.x-k8s.io"
+    logger.warning(
+        f"!!! Workaround for DFBUGS-12445 / OCPBUGS-132920: "
+        f"patching {crd_name} minLength validation !!!"
+    )
+    logger.warning("!!! Remove when MCE 5.0 is no longer supported !!!")
+
+    for version_entry in crd_data.get("spec", {}).get("versions", []):
+        conditions = (
+            version_entry.get("schema", {})
+            .get("openAPIV3Schema", {})
+            .get("properties", {})
+            .get("status", {})
+            .get("properties", {})
+            .get("conditions", {})
+            .get("items", {})
+            .get("properties", {})
+        )
+        if not conditions:
+            continue
+        for field_name in ("message", "reason"):
+            field = conditions.get(field_name, {})
+            if field.get("minLength") == 1:
+                field["minLength"] = 0
+                logger.info(
+                    f"Patched {crd_name} status.conditions[].{field_name}: "
+                    f"minLength 1 -> 0"
+                )
+
+    patched_file = tempfile.NamedTemporaryFile(
+        mode="w",
+        prefix="kubevirtmachine_crd_patched_",
+        suffix=".json",
+        delete=False,
+    )
+    json.dump(crd_data, patched_file)
+    patched_file.close()
+
+    try:
+        exec_cmd(f"oc replace -f {patched_file.name}", silent=True)
+        logger.info(f"Successfully replaced {crd_name} CRD with patched version")
+    except CommandFailed as e:
+        logger.error(f"Failed to replace {crd_name} CRD: {e}")
+        return False
+    finally:
+        os.unlink(patched_file.name)
+
+    for cluster_name in stuck_clusters:
+        ns = f"clusters-{cluster_name}"
+        try:
+            exec_cmd(
+                f"oc rollout restart deploy/capi-provider -n {ns}",
+                silent=True,
+            )
+            logger.info(f"Restarted capi-provider in namespace {ns}")
+        except CommandFailed as e:
+            logger.warning(f"Could not restart capi-provider in {ns}: {e}")
+
+    logger.info(
+        "DFBUGS-12445 workaround applied. " "Waiting for worker nodes to recover..."
+    )
+    recovered = True
+    for cluster_name in stuck_clusters:
+        if not wait_for_worker_nodes_to_be_ready(
+            cluster_name, timeout=KUBEVIRTMACHINE_CRD_WA_RECOVERY_TIMEOUT
+        ):
+            logger.error(
+                f"Cluster '{cluster_name}' worker nodes did not recover "
+                f"after DFBUGS-12445 workaround"
+            )
+            recovered = False
+        else:
+            logger.info(
+                f"Cluster '{cluster_name}' worker nodes recovered " f"after workaround"
+            )
+    return recovered
 
 
 def skip_if_not_hcp_provider(func):
@@ -469,6 +666,55 @@ def get_provider_address():
     return storage_provider_endpoint
 
 
+def _extract_version_from_channel_string(version_string, cluster_name):
+    """
+    Extract a numeric version from a channel-prefixed version string.
+
+    Strips known channel prefixes ("latest", "stable") and returns the
+    remaining numeric version. Falls back to the cluster's odf_version
+    config when the channel string has no numeric component.
+
+    Args:
+        version_string (str): Version string, possibly prefixed with channel
+            tags like "stable-4.23", "latest-stable-4.23", or bare "4.23.0-41".
+        cluster_name (str): Cluster name for fallback lookup.
+
+    Returns:
+        str: A version string suitable for semantic version parsing.
+
+    Raises:
+        ValueError: If no numeric version can be determined.
+
+    """
+    if any(tag in version_string for tag in ["latest", "stable"]):
+        parts = [
+            p for p in version_string.split("-") if p not in ("latest", "stable", "")
+        ]
+        if parts:
+            version_string = "-".join(parts)
+        else:
+            fallback = (
+                config.ENV_DATA.get("clusters", {})
+                .get(cluster_name, {})
+                .get("odf_version")
+            )
+            if fallback:
+                logger.warning(
+                    "hosted_odf_version '%s' has no numeric version, "
+                    "falling back to odf_version '%s'",
+                    version_string,
+                    fallback,
+                )
+                version_string = fallback
+            else:
+                raise ValueError(
+                    f"hosted_odf_version '{version_string}' for cluster "
+                    f"'{cluster_name}' contains no numeric version and no "
+                    f"odf_version fallback is available"
+                )
+    return version_string
+
+
 def config_has_hosted_odf_image(cluster_name):
     """
     Check if the config has hosted ODF image set for the cluster
@@ -561,6 +807,12 @@ def get_fdf_catalog_image():
     pullable from spoke clusters.
     Result is cached to avoid redundant API calls across HostedFDF instances.
 
+    For a standard FDF / Fusion deployment the CatalogSource is named
+    ``isf-data-foundation-catalog`` (``defaults.FUSION_CATALOG_NAME``).
+    For a standalone FDF deployment (``fdf_standalone_deployment: true``)
+    the CatalogSource is named ``ibm-operators``
+    (``constants.FDF_STANDALONE_CATALOG_SOURCE_NAME``).
+
     Returns:
         str: The pullable image reference for the FDF CatalogSource
 
@@ -572,22 +824,26 @@ def get_fdf_catalog_image():
     if _fdf_catalog_image_cache:
         return _fdf_catalog_image_cache
 
+    catalog_name = (
+        constants.FDF_STANDALONE_CATALOG_SOURCE_NAME
+        if is_fdf_standalone_deployment()
+        else defaults.FUSION_CATALOG_NAME
+    )
+
     ocp_obj = OCP(
         kind=constants.CATSRC,
         namespace=constants.MARKETPLACE_NAMESPACE,
     )
     try:
-        catsrc = ocp_obj.get(resource_name=defaults.FUSION_CATALOG_NAME)
+        catsrc = ocp_obj.get(resource_name=catalog_name)
     except CommandFailed as e:
         raise ValueError(
-            f"FDF CatalogSource '{defaults.FUSION_CATALOG_NAME}' not found "
+            f"FDF CatalogSource '{catalog_name}' not found "
             f"on management cluster: {e}"
         )
     image = catsrc.get("spec", {}).get("image", "")
     if not image:
-        raise ValueError(
-            f"FDF CatalogSource '{defaults.FUSION_CATALOG_NAME}' has no image in spec"
-        )
+        raise ValueError(f"FDF CatalogSource '{catalog_name}' has no image in spec")
 
     image = _resolve_image_through_itms(image)
 
@@ -684,20 +940,55 @@ def check_odf_prerequisites():
         )
 
 
+@catch_exceptions(Exception)
+def get_aws_hosted_cluster_names_from_hub():
+    """
+    Discover AWS HostedClusters on the live hub (management) cluster.
+
+    The hub is considered an AWS cluster when ``infrastructure/cluster`` has
+    ``spec.platformSpec.type`` (or ``spec.platformSpec.aws``) set to AWS. In that case
+    every HostedCluster with ``spec.platform.type`` equal to AWS is returned.
+
+    Returns:
+        list: Names of AWS HostedClusters found on the hub, empty list if the hub is not
+            an AWS cluster. None if the discovery failed
+    """
+    infra = OCP(kind="infrastructure", resource_name="cluster").get()
+    platform_spec = infra.get("spec", {}).get("platformSpec", {})
+    hub_is_aws = (
+        str(platform_spec.get("type", "")).lower() == constants.AWS_PLATFORM
+        or constants.AWS_PLATFORM in platform_spec
+    )
+    if not hub_is_aws:
+        logger.info("Hub cluster platform is not AWS, skipping HostedCluster scan")
+        return []
+    hosted_clusters = OCP(kind=constants.HOSTED_CLUSTERS).get(all_namespaces=True)
+    return [
+        hc["metadata"]["name"]
+        for hc in hosted_clusters.get("items", [])
+        if str(hc.get("spec", {}).get("platform", {}).get("type", "")).lower()
+        == constants.AWS_PLATFORM
+    ]
+
+
+@catch_exceptions(Exception)
 def destroy_aws_hcp_clusters(cluster_names_list=None):
     """
     Destroy all AWS HCP hosted clusters and clean up their AWS resources.
 
-    Uses ``get_hosted_cluster_names()`` and ``get_client_type_by_name()`` to
-    discover AWS HCP clusters and calls ``destroy_aws_hcp_cluster()``
-    on each one. Must be called before the management cluster is destroyed.
+    AWS HCP clusters are collected from two sources: ``config.ENV_DATA["clusters"]``
+    (``hosted_cluster_platform`` is aws) and the live hub cluster, where AWS
+    HostedClusters are discovered when the hub itself runs on AWS. Calls
+    ``destroy_aws_hcp_cluster()`` on each one. Must be called before the management
+    cluster is destroyed.
 
     Args:
         cluster_names_list (list): Optional list of cluster names to destroy.
             If not provided, discovers all hosted clusters from the hub.
 
     Returns:
-        bool: True if all clusters destroyed successfully, False otherwise
+        bool: True if all clusters destroyed successfully, False otherwise. None if an
+            unexpected exception was caught
     """
     if not cluster_names_list:
         cluster_names_list = get_hosted_cluster_names()
@@ -707,6 +998,11 @@ def destroy_aws_hcp_clusters(cluster_names_list=None):
         for name in cluster_names_list
         if clusters_config.get(name, {}).get("hosted_cluster_platform")
         == constants.AWS_PLATFORM
+    ]
+    aws_hcp_names += [
+        name
+        for name in get_aws_hosted_cluster_names_from_hub() or []
+        if name in cluster_names_list and name not in aws_hcp_names
     ]
 
     if not aws_hcp_names:
@@ -726,7 +1022,7 @@ def destroy_aws_hcp_clusters(cluster_names_list=None):
                 all_success = False
             else:
                 logger.info(f"Successfully destroyed '{cluster_name}'")
-        except (ClientError, CommandFailed, ValueError, OSError) as e:
+        except Exception as e:
             logger.error(f"Failed to destroy '{cluster_name}': {e}")
             all_success = False
 
@@ -1174,7 +1470,7 @@ class HostedClients(HyperShiftBase):
             )
 
         # stage 2 download all available kubeconfig files
-        log_step("Download kubeconfig for all clusters")
+        logger.test_step("Download kubeconfig for all clusters")
         kubeconfig_paths = self.download_hosted_clusters_kubeconfig_files()
         password_paths = self.download_hosted_clusters_kubeadmin_password_files()
         if not password_paths or not all(password_paths):
@@ -1184,7 +1480,7 @@ class HostedClients(HyperShiftBase):
             )
 
         # stage 3 verify OCP clusters are ready
-        log_step(
+        logger.test_step(
             "Ensure clusters were deployed successfully, wait for them to be ready"
         )
         hosted_ocp_verification_passed = self.verify_hosted_ocp_clusters_from_provider()
@@ -1196,6 +1492,13 @@ class HostedClients(HyperShiftBase):
             logger.warning("Going through the verification process again")
             hosted_ocp_verification_passed = (
                 self.verify_hosted_ocp_clusters_from_provider()
+            )
+
+        if not hosted_ocp_verification_passed:
+            logger.warning(
+                "OCP verification did not pass for all hosted clusters. "
+                "Continuing with storage deployment stages since API server "
+                "may still be available."
             )
 
         # configure proxy object with trusted ca bundle for custom ingress ssl certificate
@@ -1218,39 +1521,47 @@ class HostedClients(HyperShiftBase):
                             "Skipping and continuing with remaining clusters."
                         )
 
+        any_cluster_needs_storage = any(
+            config_has_hosted_odf_image(n) for n in cluster_names
+        )
+
         # Need to create networkpolicy as mentioned in bug 2281536,
         # https://bugzilla.redhat.com/show_bug.cgi?id=2281536#c21
+        if any_cluster_needs_storage:
+            storage_client = StorageClient()
+            failed_network_policy = []
+            for cluster_name in [
+                n for n in cluster_names if config_has_hosted_odf_image(n)
+            ]:
+                try:
+                    storage_client.create_network_policy(
+                        namespace_to_create_storage_client=f"clusters-{cluster_name}"
+                    )
+                except (CommandFailed, AssertionError) as e:
+                    logger.error(
+                        f"Failed to create network policy for cluster '{cluster_name}': {e}. "
+                        "Dropping cluster from storage deployment stages."
+                    )
+                    failed_network_policy.append(cluster_name)
 
-        # Create Network Policy
-        storage_client = StorageClient()
-        failed_network_policy = []
-        for cluster_name in cluster_names:
-            try:
-                storage_client.create_network_policy(
-                    namespace_to_create_storage_client=f"clusters-{cluster_name}"
+            if failed_network_policy:
+                cluster_names = [
+                    name for name in cluster_names if name not in failed_network_policy
+                ]
+                logger.warning(
+                    f"Clusters dropped due to network policy failure: {failed_network_policy}. "
+                    f"Remaining clusters: {cluster_names}"
                 )
-            except (CommandFailed, AssertionError) as e:
-                logger.error(
-                    f"Failed to create network policy for cluster '{cluster_name}': {e}. "
-                    "Dropping cluster from further deployment stages."
-                )
-                failed_network_policy.append(cluster_name)
 
-        if failed_network_policy:
-            cluster_names = [
-                name for name in cluster_names if name not in failed_network_policy
-            ]
-            logger.warning(
-                f"Clusters dropped due to network policy failure: {failed_network_policy}. "
-                f"Remaining clusters: {cluster_names}"
+        if any_cluster_needs_storage:
+            any_cluster_needs_storage = any(
+                config_has_hosted_odf_image(n) for n in cluster_names
             )
-
-        check_odf_prerequisites()
 
         # stage 3.5: Setup data replication separation network configuration
         # This must be done before ODF deployment to avoid node reboots after ODF is deployed
         if config.DEPLOYMENT.get("enable_data_replication_separation_public"):
-            log_step(
+            logger.test_step(
                 "Setup data replication separation (MachineConfig and NetworkAttachmentDefinition)"
             )
             create_drs_machine_config()
@@ -1259,7 +1570,7 @@ class HostedClients(HyperShiftBase):
 
             # Re-verify only this job's hosted clusters after MachineConfig-induced node reboots
             # to avoid race conditions with parallel jobs
-            log_step(
+            logger.test_step(
                 "Re-verify hosted OCP clusters after data replication separation setup"
             )
             logger.info(
@@ -1278,7 +1589,7 @@ class HostedClients(HyperShiftBase):
 
         # stage 3.6: Setup VPC peering, routing, and security groups for AWS HCP clusters
         # This must be done before ODF deployment to ensure network connectivity
-        log_step(
+        logger.test_step(
             "Setup network for AWS HCP clusters (VPC peering, routing, security groups)"
         )
         for cluster_name in cluster_names:
@@ -1301,32 +1612,50 @@ class HostedClients(HyperShiftBase):
                         "Continuing with deployment, but network connectivity may fail"
                     )
 
+        # Workaround DFBUGS-12445: if rolling updates are stuck on KubeVirt clusters
+        # due to KubevirtMachine CRD minLength bug (MCE 5.0), patch and recover
+        if not hosted_ocp_verification_passed or any(
+            not worker_nodes_deployed(name) for name in cluster_names
+        ):
+            wa_result = apply_kubevirtmachine_crd_wa(cluster_names)
+            if wa_result:
+                hosted_ocp_verification_passed = True
+
         # stage 4 deploy ODF/FDF client on all hosted clusters if not already deployed
-        fdf_on_provider = is_fdf_on_provider()
-        if fdf_on_provider:
-            logger.info(
-                "FDF detected on provider, will deploy FDF Client on spoke clusters"
-            )
-        log_step("Deploy storage client on hosted OCP clusters")
-        for cluster_name in cluster_names:
-
-            if not config_has_hosted_odf_image(cluster_name):
-                logger.info(
-                    f"Hosted ODF image not set for cluster '{cluster_name}', skipping deployment"
-                )
-                continue
-
+        fdf_on_provider = False
+        logger.test_step("Deploy storage client on hosted OCP clusters")
+        if any_cluster_needs_storage:
+            check_odf_prerequisites()
+            fdf_on_provider = is_fdf_on_provider()
             if fdf_on_provider:
-                logger.info(f"Setup FDF client on hosted OCP cluster '{cluster_name}'")
-                hosted_odf = HostedFDF(cluster_name)
-            else:
-                logger.info(f"Setup ODF client on hosted OCP cluster '{cluster_name}'")
-                hosted_odf = HostedODF(cluster_name)
-            hosted_odf.do_deploy()
+                logger.info(
+                    "FDF detected on provider, will deploy FDF Client on spoke clusters"
+                )
+            for cluster_name in cluster_names:
+
+                if not config_has_hosted_odf_image(cluster_name):
+                    logger.info(
+                        f"Hosted ODF image not set for cluster '{cluster_name}', skipping deployment"
+                    )
+                    continue
+
+                if fdf_on_provider:
+                    logger.info(
+                        f"Setup FDF client on hosted OCP cluster '{cluster_name}'"
+                    )
+                    hosted_odf = HostedFDF(cluster_name)
+                else:
+                    logger.info(
+                        f"Setup ODF client on hosted OCP cluster '{cluster_name}'"
+                    )
+                    hosted_odf = HostedODF(cluster_name)
+                hosted_odf.do_deploy()
 
         # stage 5 verify ODF/FDF client is installed on all hosted clusters
         odf_installed = []
-        log_step("Verify storage client is installed on all hosted OCP clusters")
+        logger.test_step(
+            "Verify storage client is installed on all hosted OCP clusters"
+        )
         for cluster_name in cluster_names:
             if config_has_hosted_odf_image(cluster_name):
                 logger.info(
@@ -1347,11 +1676,13 @@ class HostedClients(HyperShiftBase):
                 odf_installed.append(hosted_odf.odf_client_installed())
 
         # stage 6 setup storage client on all requested hosted clusters
-        log_step("Setup storage client on hosted OCP clusters")
+        logger.test_step("Setup storage client on hosted OCP clusters")
         client_setup_res = []
         hosted_odf_clusters_installed = []
         for cluster_name in cluster_names:
-            if storage_installation_requested(cluster_name):
+            if storage_installation_requested(
+                cluster_name
+            ) and config_has_hosted_odf_image(cluster_name):
                 logger.info(
                     f"Setting up Storage client on hosted OCP cluster '{cluster_name}'"
                 )
@@ -1388,17 +1719,19 @@ class HostedClients(HyperShiftBase):
             )
         )
 
-        log_step("Verify storage is available on all hosted ODF clusters")
+        logger.test_step("Verify storage is available on all hosted ODF clusters")
         hosted_odf_storage_verified = []
 
         for name in cluster_names:
-            hosted_odf = HostedODF(name)
+            hosted_odf = HostedFDF(name) if fdf_on_provider else HostedODF(name)
             if storage_installation_requested(name):
                 hosted_odf_storage_verified.append(
                     hosted_odf.verify_storage_classes_on_client()
                 )
 
-        log_step("Verify storage consumers and configmaps for newly deployed clients")
+        logger.test_step(
+            "Verify storage consumers and configmaps for newly deployed clients"
+        )
         storage_consumers_verified = []
         for hosted_odf_obj in hosted_odf_clusters_installed:
             cluster_name = hosted_odf_obj.name
@@ -1418,42 +1751,46 @@ class HostedClients(HyperShiftBase):
                 )
                 storage_consumers_verified.append(False)
 
-        log_step("verify backing Ceph storage for newly deployed clients")
-
-        rns_for_consumer_verified, svg_for_consumer_verified = check_ceph_resources(
-            cluster_names
-        )
-
+        rns_for_consumer_verified = []
+        svg_for_consumer_verified = []
         heartbeat_stable = []
-        for cluster_name in cluster_names:
-            if storage_installation_requested(cluster_name):
-                heartbeat_stable.append(verify_last_heartbeat_timestamp(cluster_name))
+        if any_cluster_needs_storage:
+            logger.test_step("verify backing Ceph storage for newly deployed clients")
+            rns_for_consumer_verified, svg_for_consumer_verified = check_ceph_resources(
+                cluster_names
+            )
+            for cluster_name in cluster_names:
+                if storage_installation_requested(cluster_name):
+                    heartbeat_stable.append(
+                        verify_last_heartbeat_timestamp(cluster_name)
+                    )
 
         assert (
             hosted_ocp_verification_passed
         ), "Some of the hosted OCP clusters are not ready"
-        assert all(
-            odf_installed
-        ), "ODF client was not deployed on all hosted OCP clusters"
-        assert all(
-            client_setup_res
-        ), "Storage client was not set up on all hosted ODF clusters"
-        assert all(
-            hosted_odf_storage_verified
-        ), "Storage is not available on all hosted ODF clusters"
-        assert all(
-            rns_for_consumer_verified
-        ), "RNS for consumers of deployed clusters failed verification"
-        assert all(
-            svg_for_consumer_verified
-        ), "SVG for consumers of deployed clusters failed verification"
-        assert all(
-            storage_consumers_verified
-        ), "Storage consumer resources verification failed for some of the clusters"
 
-        assert all(
-            heartbeat_stable
-        ), "Last heartbeat timestamp verification failed on some of the consumer clusters"
+        if any_cluster_needs_storage:
+            assert all(
+                odf_installed
+            ), "ODF client was not deployed on all hosted OCP clusters"
+            assert all(
+                client_setup_res
+            ), "Storage client was not set up on all hosted ODF clusters"
+            assert all(
+                hosted_odf_storage_verified
+            ), "Storage is not available on all hosted ODF clusters"
+            assert all(
+                rns_for_consumer_verified
+            ), "RNS for consumers of deployed clusters failed verification"
+            assert all(
+                svg_for_consumer_verified
+            ), "SVG for consumers of deployed clusters failed verification"
+            assert all(
+                storage_consumers_verified
+            ), "Storage consumer resources verification failed for some of the clusters"
+            assert all(
+                heartbeat_stable
+            ), "Last heartbeat timestamp verification failed on some of the consumer clusters"
 
         return hosted_odf_clusters_installed
 
@@ -2317,6 +2654,12 @@ class HypershiftHostedOCP(
             f"deploy_metallb={deploy_metallb}, download_hcp_binary={download_hcp_binary}, "
             f"deploy_mce={deploy_mce}, deploy_hyperconverged={deploy_hyperconverged}"
         )
+
+        # local import to avoid circular import issues
+        from ocs_ci.deployment.deployment import enable_wildcard_routes
+
+        enable_wildcard_routes()
+
         initial_default_sc = helpers.get_default_storage_class()
         logger.info(f"Initial default StorageClass: {initial_default_sc}")
         if not initial_default_sc == constants.CEPHBLOCKPOOL_SC:
@@ -4274,9 +4617,11 @@ class HypershiftAWSHostedOCP(SpokeOCP, HyperShiftBase, Deployment, MCEInstaller,
         """
         all_clean = True
 
+        self._discover_hosted_cluster_config()
         self._discover_oidc_config()
 
-        hypershift_cli_available = self._ensure_sts_credentials()
+        hypershift_cli_available = bool(self._ensure_hypershift_binary())
+        sts_credentials_available = self._ensure_sts_credentials()
 
         if not self.role_arn:
             try:
@@ -4295,7 +4640,7 @@ class HypershiftAWSHostedOCP(SpokeOCP, HyperShiftBase, Deployment, MCEInstaller,
         if not self._cleanup_vpc_peering():
             all_clean = False
 
-        if hypershift_cli_available:
+        if hypershift_cli_available and sts_credentials_available:
             if not self._destroy_cluster_via_hypershift(timeout=timeout):
                 all_clean = False
 
@@ -4313,7 +4658,7 @@ class HypershiftAWSHostedOCP(SpokeOCP, HyperShiftBase, Deployment, MCEInstaller,
                             all_clean = False
         else:
             logger.warning(
-                "Hypershift CLI not available (STS creds or role ARN missing). "
+                "Hypershift CLI not available or STS creds or role ARN missing. "
                 "Skipping CLI-based destroy, proceeding with manual cleanup."
             )
             if not self._terminate_cluster_ec2_instances():
@@ -4360,6 +4705,43 @@ class HypershiftAWSHostedOCP(SpokeOCP, HyperShiftBase, Deployment, MCEInstaller,
                 )
 
         return verified
+
+    @catch_exceptions(Exception)
+    def _ensure_hypershift_binary(self):
+        """
+        Ensure hcp and hypershift binaries exist before destroying the cluster.
+
+        The destroy flow may run in a different workspace than the deployment, so the binaries
+        are downloaded when missing. On failure the destroy continues with the manual cleanup.
+
+        Returns:
+            bool: True if the hypershift binary is available, None if the check failed
+        """
+        self.ensure_hcp_binaries()
+        return self.hypershift_binary_exists()
+
+    @catch_exceptions(Exception)
+    def _discover_hosted_cluster_config(self):
+        """
+        Discover infra ID and base domain from the live HostedCluster CR.
+
+        Clusters not deployed by ocs-ci have no entry in ``ENV_DATA["clusters"]``,
+        so ``self.infra_id`` and ``self.base_domain`` are taken from
+        ``spec.infraID`` and ``spec.dns.baseDomain`` of the HostedCluster when it exists.
+        On failure the existing values are kept.
+        """
+        hosted_cluster = OCP(
+            kind=constants.HOSTED_CLUSTERS,
+            namespace=get_hosted_cluster_namespace(self.name),
+            resource_name=self.name,
+        ).get()
+        spec = hosted_cluster.get("spec", {})
+        self.infra_id = spec.get("infraID") or self.infra_id
+        self.base_domain = spec.get("dns", {}).get("baseDomain") or self.base_domain
+        logger.info(
+            f"Using infra_id '{self.infra_id}' and base_domain '{self.base_domain}' "
+            f"from HostedCluster '{self.name}'"
+        )
 
     def _discover_oidc_config(self):
         """
@@ -7187,12 +7569,50 @@ class SpokeODF(SpokeOCP, ABC):
             get_autodistributed_volumegroup_snapshot_classes()
         )
 
+        # External-mode client mTLS material (opt-in via ENV_DATA client_mtls).
+        # Generated once here so the same CA/SAN wires both the provider-side
+        # StorageConsumer and the client-side StorageClient.
+        consumer_mtls_kwargs = {}
+        client_mtls_kwargs = None
+        if config.ENV_DATA.get("client_mtls"):
+            logger.test_step("Generating client mTLS material")
+            client_san = f"{storage_consumer_name}.client.ocs.openshift.io"
+            client_cert_valid_days = config.ENV_DATA.get("client_mtls_valid_days", 365)
+            material = generate_client_mtls_material(
+                client_san, valid_days=client_cert_valid_days
+            )
+            with config.RunWithProviderConfigContextIfAvailable():
+                provider_ns = config.ENV_DATA["cluster_namespace"]
+                server_ca_pem = get_service_ca_certificate()
+                server_cert_sans = get_provider_server_cert_sans(provider_ns)
+            server_san = f"ocs-provider-server.{provider_ns}.svc"
+            if server_san not in server_cert_sans:
+                raise ValueError(
+                    f"Expected provider server SAN '{server_san}' not found in "
+                    f"ocs-provider-server serving certificate SANs: "
+                    f"{server_cert_sans}"
+                )
+            consumer_mtls_kwargs = {
+                "client_ca_pem": material.ca_pem,
+                "client_san": material.san,
+                "client_ca_configmap_name": f"{storage_consumer_name}-client-ca",
+            }
+            client_mtls_kwargs = {
+                "client_cert_pem": material.cert_pem,
+                "client_key_pem": material.key_pem,
+                "server_ca_pem": server_ca_pem,
+                "server_san": server_san,
+                "client_cert_secret_name": f"{storage_consumer_name}-mtls-client-cert",
+                "server_ca_configmap_name": f"{storage_consumer_name}-provider-ca",
+            }
+
         start_time = time.time()
         storage_consumer_obj = create_storage_consumer_on_default_cluster(
             storage_consumer_name,
             storage_classes=storage_class_names,
             volume_snapshot_classes=volumesnapshot_class_names,
             volume_group_snapshot_classes=volumegroup_snapshot_classes,
+            **consumer_mtls_kwargs,
         )
         secret_name = storage_consumer_obj.get_onboarding_ticket_secret()
 
@@ -7207,7 +7627,7 @@ class SpokeODF(SpokeOCP, ABC):
         log_step("Creating storage client")
         try:
             storage_client_created = self.create_storage_client(
-                onboarding_key_decrypted
+                onboarding_key_decrypted, mtls_kwargs=client_mtls_kwargs
             )
         except TimeoutExpiredError as e:
             logger.error(f"Error during storage client creation: {e}")
@@ -7292,13 +7712,45 @@ class SpokeODF(SpokeOCP, ABC):
         )
 
     @retry((CommandFailed, TimeoutError), tries=3, delay=30, backoff=1)
-    def apply_storage_client_cr(self, onboarding_key_decrypted):
+    def apply_storage_client_cr(
+        self,
+        onboarding_key_decrypted,
+        client_cert_pem=None,
+        client_key_pem=None,
+        server_ca_pem=None,
+        server_san=None,
+        client_cert_secret_name=None,
+        server_ca_configmap_name=None,
+    ):
         """
         Internal function to apply storage client CR
+
+        Args:
+            onboarding_key_decrypted (str): decrypted onboarding key
+            client_cert_pem (str): PEM-encoded client certificate (external-mode
+                mTLS). When set, client_key_pem, server_ca_pem,
+                client_cert_secret_name and server_ca_configmap_name are required.
+            client_key_pem (str): PEM-encoded client private key
+            server_ca_pem (str): PEM-encoded provider server CA
+            server_san (str): expected provider server certificate SAN
+            client_cert_secret_name (str): name of the kubernetes.io/tls secret
+            server_ca_configmap_name (str): name of the provider-CA ConfigMap
 
         Returns:
             bool: True if storage client CR is applied and exists on cluster, False otherwise
         """
+        if client_cert_pem and not (
+            client_key_pem
+            and server_ca_pem
+            and client_cert_secret_name
+            and server_ca_configmap_name
+        ):
+            raise ValueError(
+                "client_key_pem, server_ca_pem, client_cert_secret_name and "
+                "server_ca_configmap_name are required when client_cert_pem "
+                "is provided"
+            )
+
         storage_client_data = templating.load_yaml(
             constants.PROVIDER_MODE_STORAGE_CLIENT
         )
@@ -7312,6 +7764,23 @@ class SpokeODF(SpokeOCP, ABC):
 
         storage_client_data["spec"]["onboardingTicket"] = onboarding_key_decrypted
 
+        if client_cert_pem:
+            self._apply_client_mtls_resources(
+                client_cert_pem=client_cert_pem,
+                client_key_pem=client_key_pem,
+                server_ca_pem=server_ca_pem,
+                client_cert_secret_name=client_cert_secret_name,
+                server_ca_configmap_name=server_ca_configmap_name,
+            )
+            storage_client_data["spec"]["clientCertSecret"] = {
+                "name": client_cert_secret_name
+            }
+            storage_client_data["spec"]["serverCAConfigMap"] = {
+                "name": server_ca_configmap_name,
+                "key": "ca.crt",
+            }
+            storage_client_data["spec"]["serverSAN"] = server_san
+
         self.storage_client_name = storage_client_data["metadata"]["name"]
 
         storage_client_file = tempfile.NamedTemporaryFile(
@@ -7321,6 +7790,51 @@ class SpokeODF(SpokeOCP, ABC):
         self.exec_oc_cmd(f"apply -f {storage_client_file.name}", timeout=120)
 
         return self.storage_client_exists()
+
+    def _apply_client_mtls_resources(
+        self,
+        client_cert_pem,
+        client_key_pem,
+        server_ca_pem,
+        client_cert_secret_name,
+        server_ca_configmap_name,
+    ):
+        """
+        Create the client mTLS tls secret and provider-CA ConfigMap on the
+        spoke (client) cluster using the spoke kubeconfig.
+        """
+        tls_secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "kubernetes.io/tls",
+            "metadata": {
+                "name": client_cert_secret_name,
+                "namespace": self.namespace_client,
+            },
+            "data": {
+                "tls.crt": base64.b64encode(client_cert_pem.encode()).decode(),
+                "tls.key": base64.b64encode(client_key_pem.encode()).decode(),
+            },
+        }
+        server_ca_cm = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": server_ca_configmap_name,
+                "namespace": self.namespace_client,
+            },
+            "data": {"ca.crt": server_ca_pem},
+        }
+        for resource in (tls_secret, server_ca_cm):
+            resource_file = tempfile.NamedTemporaryFile(
+                mode="w+", prefix="client_mtls", suffix=".yaml", delete=False
+            )
+            try:
+                templating.dump_data_to_temp_yaml(resource, resource_file.name)
+                self.exec_oc_cmd(f"apply -f {resource_file.name}", timeout=120)
+            finally:
+                resource_file.close()
+                os.remove(resource_file.name)
 
     @kubeconfig_exists_decorator
     def get_storage_client_status(self):
@@ -7576,8 +8090,9 @@ class SpokeODF(SpokeOCP, ABC):
         hosted_odf_version = (
             config.ENV_DATA.get("clusters").get(self.name).get("hosted_odf_version")
         )
-        if any(tag in hosted_odf_version for tag in ["latest", "stable"]):
-            hosted_odf_version = hosted_odf_version.split("-")[-1]
+        hosted_odf_version = _extract_version_from_channel_string(
+            hosted_odf_version, self.name
+        )
 
         version_semantic = version.get_semantic_version(hosted_odf_version)
 
@@ -7732,7 +8247,7 @@ class SpokeODF(SpokeOCP, ABC):
         self.create_subscription()
 
     @kubeconfig_exists_decorator
-    def create_storage_client(self, onboarding_key_decrypted=None):
+    def create_storage_client(self, onboarding_key_decrypted=None, mtls_kwargs=None):
         """
         Create storage client
 
@@ -7740,6 +8255,10 @@ class SpokeODF(SpokeOCP, ABC):
             onboarding_key_decrypted (str): Onboarding key for the storage client.
             After version 4.18 onboarding key is generated and stored in secret.
             Get secret name from configmap created with storageconsumer
+            mtls_kwargs (dict): optional external-mode mTLS material forwarded to
+            apply_storage_client_cr (client_cert_pem, client_key_pem,
+            server_ca_pem, server_san, client_cert_secret_name,
+            server_ca_configmap_name)
 
         Returns:
             bool: True if storage client is created, False otherwise
@@ -7751,7 +8270,9 @@ class SpokeODF(SpokeOCP, ABC):
             logger.info("Storage client already exists")
             return True
 
-        if not self.apply_storage_client_cr(onboarding_key_decrypted):
+        if not self.apply_storage_client_cr(
+            onboarding_key_decrypted, **(mtls_kwargs or {})
+        ):
             logger.info("Storage client create Failed")
             return False
 
@@ -7876,12 +8397,18 @@ class HostedFDF(HypershiftHostedOCP, SpokeODF):
     FDF CatalogSource image from the management cluster.
     """
 
-    FDF_CATALOGSOURCE_NAME = defaults.FUSION_CATALOG_NAME
-
     def __init__(self, name: str):
         HypershiftHostedOCP.__init__(self, name)
         SpokeODF.__init__(self, name)
         self.catsrc_image = get_fdf_catalog_image()
+        # Resolve the catalog name at runtime: standalone FDF uses "ibm-operators",
+        # standard FDF / Fusion uses "isf-data-foundation-catalog".  This drives
+        # create_catalog_source, catalog_source_exists, and create_subscription.
+        self.FDF_CATALOGSOURCE_NAME = (
+            constants.FDF_STANDALONE_CATALOG_SOURCE_NAME
+            if is_fdf_standalone_deployment()
+            else defaults.FUSION_CATALOG_NAME
+        )
 
     @kubeconfig_exists_decorator
     def create_catalog_source(self, reapply=False, odf_version_tag=None):
@@ -7960,6 +8487,13 @@ class HostedFDF(HypershiftHostedOCP, SpokeODF):
     def create_subscription(self):
         """
         Create subscription for FDF Client operator, sourcing from the FDF CatalogSource.
+
+        The OLM channel is resolved in order of preference:
+        1. ``hosted_odf_version`` from ``ENV_DATA.clusters.<name>`` — used by
+           the standard Fusion/FDF path where the version is explicit in config.
+        2. The tag component of ``self.catsrc_image`` — used by the FDF standalone
+           path where ``hosted_odf_version`` is not set and the version is encoded
+           in the catalog image tag (e.g. ``4.23.0-41`` → channel ``stable-4.23``).
         """
         if self.subscription_exists():
             logger.info("FDF Client Subscription already exists")
@@ -7972,8 +8506,30 @@ class HostedFDF(HypershiftHostedOCP, SpokeODF):
         hosted_odf_version = (
             config.ENV_DATA.get("clusters").get(self.name).get("hosted_odf_version")
         )
-        if any(tag in hosted_odf_version for tag in ["latest", "stable"]):
-            hosted_odf_version = hosted_odf_version.split("-")[-1]
+
+        if not hosted_odf_version:
+            if "@" in self.catsrc_image:
+                raise ValueError(
+                    f"Cannot determine ODF channel: 'hosted_odf_version' is not set "
+                    f"and the catalog image '{self.catsrc_image}' is a digest reference."
+                )
+            tag = (
+                self.catsrc_image.rsplit(":", 1)[-1] if ":" in self.catsrc_image else ""
+            )
+            if not tag:
+                raise ValueError(
+                    f"Cannot determine ODF channel: 'hosted_odf_version' is not set "
+                    f"and the catalog image '{self.catsrc_image}' has no tag."
+                )
+            logger.info(
+                f"'hosted_odf_version' not set for cluster '{self.name}'; "
+                f"deriving channel from catalog image tag '{tag}'"
+            )
+            hosted_odf_version = tag
+
+        hosted_odf_version = _extract_version_from_channel_string(
+            hosted_odf_version, self.name
+        )
 
         version_semantic = version.get_semantic_version(hosted_odf_version)
         hosted_odf_version = f"{version_semantic.major}.{version_semantic.minor}"

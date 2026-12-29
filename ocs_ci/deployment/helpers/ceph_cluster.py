@@ -3,7 +3,7 @@ import re
 import logging
 from pathlib import Path
 
-from ocs_ci.deployment.baremetal import (
+from ocs_ci.deployment.helpers.baremetal_disk_helpers import (
     detect_simulation_disk_on_node,
     disks_available_to_cleanup,
 )

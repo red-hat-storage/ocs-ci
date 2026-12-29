@@ -12,7 +12,7 @@ from ocs_ci.ocs.exceptions import CephHealthException
 from ocs_ci.ocs.node import get_nodes_in_statuses
 from ocs_ci.ocs.ocp import check_cluster_operator_versions
 from ocs_ci.ocs.resources.pod import get_ceph_tools_pod
-from ocs_ci.deployment.disconnected import mirror_ocp_release_images
+from ocs_ci.deployment.disconnected import apply_idms, mirror_ocp_release_images
 from ocs_ci.framework import config
 from ocs_ci.utility.rosa import upgrade_rosa_cluster
 from ocs_ci.utility.utils import (
@@ -57,6 +57,7 @@ from ocs_ci.utility.version import (
 from ocs_ci.framework.pytest_customization.marks import (
     purple_squad,
     multicluster_roles,
+    skip_polarion_id_check,
 )
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,7 @@ class TestUpgradeOCP(ManageTest):
                 f" {version_before_upgrade}, new config file will not be loaded"
             )
 
+    @skip_polarion_id_check
     def test_upgrade_ocp(
         self, zone_rank, role_rank, config_index, reduce_and_resume_cluster_load
     ):
@@ -139,7 +141,10 @@ class TestUpgradeOCP(ManageTest):
                 local_zone_odf = get_primary_cluster_config()
             ceph_cluster = CephClusterMultiCluster(local_zone_odf)
             health_monitor = MulticlusterCephHealthMonitor
-        elif config.DEPLOYMENT.get("ocp_only_upgrade"):
+        elif config.DEPLOYMENT.get("ocp_only_upgrade") or config.DEPLOYMENT.get(
+            "fusion_access"
+        ):
+            # No CephCluster on OCP-only or Fusion Access clusters
             ceph_cluster = None
             health_monitor = DummyCephHealthMonitor
         else:
@@ -246,9 +251,17 @@ class TestUpgradeOCP(ManageTest):
             # disconnected environment prerequisites
             if config.DEPLOYMENT.get("disconnected"):
                 # mirror OCP release images to mirror registry
-                image_path, target_image, _, _ = mirror_ocp_release_images(
+                image_path, target_image, _, idms = mirror_ocp_release_images(
                     image_path, target_image
                 )
+                if idms:
+                    version_match = re.match(r"^(\d+\.\d+)", ocp_upgrade_version or "")
+                    idms_name_suffix = (
+                        version_match.group(1).replace(".", "-")
+                        if version_match
+                        else config.RUN["run_id"]
+                    )
+                    apply_idms(idms, idms_name_suffix)
 
             # Verify Upgrade subscription channel:
             if not rosa_platform:
@@ -373,6 +386,7 @@ class TestUpgradeOCP(ManageTest):
             and not acm_cluster
             and not hci_client
             and not config.DEPLOYMENT.get("ocp_only_upgrade")
+            and not config.DEPLOYMENT.get("fusion_access")
         ):
             new_ceph_cluster = CephCluster()
             # Increased timeout because of this bug:

@@ -17,6 +17,7 @@ from ocs_ci.helpers.helpers import (
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.bucket_utils import (
     delete_all_objects_in_batches,
+    remove_object_lock_from_objects_in_bucket,
     retrieve_verification_mode,
 )
 from ocs_ci.ocs.exceptions import (
@@ -500,8 +501,17 @@ class MCGS3Bucket(ObjectBucket):
         else:
             self.s3resource = self.mcg.s3_resource
         self.s3client = self.mcg.s3_client
+
+        object_lock = kwargs.pop("object_lock", False)
+
         try:
-            self.s3resource.create_bucket(Bucket=self.name)
+            if object_lock:
+                logger.info(f"Creating bucket {self.name} with Object Lock enabled")
+                self.s3client.create_bucket(
+                    Bucket=self.name, ObjectLockEnabledForBucket=True
+                )
+            else:
+                self.s3resource.create_bucket(Bucket=self.name)
         except botocore.exceptions.ClientError as e:
             if e.response["Error"]["Code"] == "BucketAlreadyOwnedByYou":
                 logger.info(f"Bucket {self.name} already exists")
@@ -518,6 +528,34 @@ class MCGS3Bucket(ObjectBucket):
             response = self.s3client.get_bucket_versioning(Bucket=self.name)
             logger.info(response)
             if "Status" in response and response["Status"] == "Enabled":
+                # Check if bucket has Object Lock enabled
+                has_object_lock = False
+                try:
+                    lock_config = self.s3client.get_object_lock_configuration(
+                        Bucket=self.name
+                    )
+                    has_object_lock = (
+                        lock_config.get("ObjectLockConfiguration", {}).get(
+                            "ObjectLockEnabled"
+                        )
+                        == "Enabled"
+                    )
+                    if has_object_lock:
+                        logger.info(
+                            f"Bucket {self.name} has Object Lock enabled, removing object locks before deletion"
+                        )
+                except botocore.exceptions.ClientError as e:
+                    if (
+                        e.response["Error"]["Code"]
+                        != "ObjectLockConfigurationNotFoundError"
+                    ):
+                        logger.warning(f"Error checking Object Lock configuration: {e}")
+
+                if has_object_lock:
+                    # Remove any object locks so the version cleanup below
+                    # isn't blocked by retention/legal holds
+                    remove_object_lock_from_objects_in_bucket(self.name)
+
                 for obj_version in self.s3resource.Bucket(
                     self.name
                 ).object_versions.all():
@@ -528,7 +566,10 @@ class MCGS3Bucket(ObjectBucket):
                 )
             if any("scale" in mark for mark in get_current_test_marks()):
                 sleep(1800)
+
             self.s3resource.Bucket(self.name).delete()
+            logger.info(f"Bucket {self.name} deleted successfully")
+
         except botocore.exceptions.ClientError as e:
             if e.response["Error"]["Code"] == "NoSuchBucket":
                 logger.info(f"Bucket {self.name} doesn't exist")

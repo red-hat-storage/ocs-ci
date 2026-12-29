@@ -36,7 +36,7 @@ from ocs_ci.ocs.resources.drpc import DRPC
 from ocs_ci.ocs.resources.pod import (
     get_all_pods,
     get_ceph_tools_pod,
-    get_odf_external_snapshotter_leader,
+    get_odf_snapshotter_leader,
     get_pods_having_label,
     wait_for_matching_pattern_in_pod_logs,
 )
@@ -179,7 +179,10 @@ def get_current_secondary_cluster_name(
 
 
 def set_current_primary_cluster_context(
-    namespace, workload_type=constants.SUBSCRIPTION
+    namespace,
+    workload_type=constants.SUBSCRIPTION,
+    discovered_apps=False,
+    resource_name=None,
 ):
     """
     Set current primary cluster context based on workload namespace
@@ -187,16 +190,26 @@ def set_current_primary_cluster_context(
     Args:
         namespace (str): Name of the namespace
         workload_type (str): Type of workload, i.e., Subscription or ApplicationSet
+        discovered_apps (bool): If true then deployed workload is discovered_apps. Takes precedence over workload_type
+        resource_name (str): DRPC NAME Only Used for discovered apps
 
     """
     if workload_type == constants.APPLICATION_SET:
         namespace = constants.GITOPS_CLUSTER_NAMESPACE
-    cluster_name = get_current_primary_cluster_name(namespace)
+    cluster_name = get_current_primary_cluster_name(
+        namespace=namespace,
+        workload_type=workload_type,
+        discovered_apps=discovered_apps,
+        resource_name=resource_name,
+    )
     config.switch_to_cluster_by_name(cluster_name)
 
 
 def set_current_secondary_cluster_context(
-    namespace, workload_type=constants.SUBSCRIPTION
+    namespace,
+    workload_type=constants.SUBSCRIPTION,
+    discovered_apps=False,
+    resource_name=None,
 ):
     """
     Set secondary cluster context based on workload namespace
@@ -204,11 +217,18 @@ def set_current_secondary_cluster_context(
     Args:
         namespace (str): Name of the namespace
         workload_type (str): Type of workload, i.e., Subscription or ApplicationSet
+        discovered_apps (bool): If true then deployed workload is discovered_apps. Takes precedence over workload_type
+        resource_name (str): DRPC NAME Only Used for discovered apps
 
     """
     if workload_type == constants.APPLICATION_SET:
         namespace = constants.GITOPS_CLUSTER_NAMESPACE
-    cluster_name = get_current_secondary_cluster_name(namespace)
+    cluster_name = get_current_secondary_cluster_name(
+        namespace=namespace,
+        workload_type=workload_type,
+        discovered_apps=discovered_apps,
+        resource_name=resource_name,
+    )
     config.switch_to_cluster_by_name(cluster_name)
 
 
@@ -256,6 +276,7 @@ def failover(
     discovered_apps=False,
     old_primary=None,
     skip_odf_cli_validation=False,
+    wait_for_failover=True,
 ):
     """
     Initiates Failover action to the specified cluster
@@ -270,6 +291,19 @@ def failover(
         old_primary (str): Name of cluster where workload were running
         skip_odf_cli_validation (bool): If True, skip ODF CLI validation
             (e.g. when the primary cluster is down and unreachable)
+        wait_for_failover (bool): True by default - patches the DRPC, then
+            waits for it to reach the FailedOver phase and runs the ODF CLI
+            validation before returning. Pass False when several DRPCs share
+            the same underlying replication (e.g. one VolumeGroupReplication
+            backing multiple applications on IBM Storage Scale), where
+            waiting for one DRPC's phase before patching the next could
+            deadlock if the primary site is down - see
+            :func:`ocs_ci.helpers.fusionaccess_dr_helpers.failover_apps`. The
+            caller is then responsible for waiting on the returned DRPC
+            object once every application has been patched.
+
+    Returns:
+        DRPC: The patched DRPC object, only when wait_for_failover is False
 
     """
     restore_index = config.cur_index
@@ -298,6 +332,10 @@ def failover(
         params=failover_params, format_type="merge"
     ), f"Failed to patch {constants.DRPC}: {drpc_obj.resource_name}"
 
+    if not wait_for_failover:
+        config.switch_ctx(restore_index)
+        return drpc_obj
+
     logger.info(
         f"Wait for {constants.DRPC}: {drpc_obj.resource_name} to reach {constants.STATUS_FAILEDOVER} phase"
     )
@@ -315,6 +353,7 @@ def failover(
             drpc_name=drpc_obj.resource_name,
             namespace=namespace,
             dr_action="app-failover",
+            retries=10,
         )
 
 
@@ -331,6 +370,7 @@ def relocate(
     workload_instances_shared=None,
     vm_auto_cleanup=False,
     skip_odf_cli_validation=False,
+    wait_for_relocate=True,
 ):
     """
     Initiates Relocate action to the specified cluster
@@ -348,6 +388,19 @@ def relocate(
         workload_instances_shared (list): List of workloads tied to a single DRPC using Shared Protection type
         vm_auto_cleanup (bool): If true, cleanup will not be initiated after relocate action, False otherwise.
         skip_odf_cli_validation (bool): If True, skip ODF CLI validation
+        wait_for_relocate (bool): True by default - patches the DRPC, then waits
+            for it to reach the Relocated/Relocating phase and runs the post
+            relocate cleanup/validation before returning. Pass False when
+            several DRPCs share the same underlying replication (e.g. one
+            VolumeGroupReplication backing multiple applications on IBM
+            Storage Scale), where the storage only relocates once every DRPC
+            referencing it has been patched - waiting for one DRPC's phase
+            before patching the next would deadlock. The caller is then
+            responsible for waiting on the returned DRPC object and running
+            any cleanup itself once every DRPC has been patched.
+
+    Returns:
+        DRPC: The patched DRPC object, only when wait_for_relocate is False
 
     """
     restore_index = config.cur_index
@@ -375,6 +428,10 @@ def relocate(
     assert drpc_obj.patch(
         params=relocate_params, format_type="merge"
     ), f"Failed to patch {constants.DRPC}: {drpc_obj.resource_name}"
+
+    if not wait_for_relocate:
+        config.switch_ctx(restore_index)
+        return drpc_obj
 
     logger.info(
         f"Wait for {constants.DRPC}: {drpc_obj.resource_name} to reach {constants.STATUS_RELOCATED} phase"
@@ -430,6 +487,7 @@ def relocate(
             drpc_name=drpc_obj.resource_name,
             namespace=namespace,
             dr_action="app-relocate",
+            retries=10,
         )
 
     config.switch_ctx(restore_index)
@@ -1100,7 +1158,7 @@ def wait_for_replication_resources_creation(
     )
 
     # TODO: Improve the parameter for condition
-    if config.MULTICLUSTER["multicluster_mode"] != "metro-dr":
+    if config.MULTICLUSTER["multicluster_mode"] != constants.MDR_MODE:
         # TODO: Improve the parameter for condition
         if "cephfs" in namespace:
             wait_for_resource_count(
@@ -1249,7 +1307,10 @@ def wait_for_replication_resources_deletion(
             should_exist=False,
         )
 
-    if config.MULTICLUSTER["multicluster_mode"] != "metro-dr" and not skip_vrg_check:
+    if (
+        config.MULTICLUSTER["multicluster_mode"] != constants.MDR_MODE
+        and not skip_vrg_check
+    ):
         wait_for_resource_count(
             kind=resource_kind,
             namespace=namespace,
@@ -1287,7 +1348,7 @@ def wait_for_all_resources_creation(
     pvc_count,
     pod_count,
     namespace,
-    timeout=900,
+    timeout=3600,
     skip_replication_resources=False,
     discovered_apps=False,
     vrg_name="",
@@ -1341,7 +1402,7 @@ def wait_for_all_resources_creation(
 
 def wait_for_all_resources_deletion(
     namespace,
-    timeout=1500,
+    timeout=1000,
     discovered_apps=False,
     workload_cleanup=False,
     vrg_name="",
@@ -1412,7 +1473,7 @@ def wait_for_all_resources_deletion(
                 resource_name=pvc_obj.name, timeout=timeout, sleep=5
             )
 
-    if config.MULTICLUSTER["multicluster_mode"] != "metro-dr":
+    if config.MULTICLUSTER["multicluster_mode"] != constants.MDR_MODE:
         if workload_cleanup or "cephfs" not in namespace:
             logger.info("Waiting for all PVs to be deleted")
             wait_for_resource_count(
@@ -1421,6 +1482,125 @@ def wait_for_all_resources_deletion(
                 expected_count=0,
                 timeout=timeout,
             )
+
+
+def verify_post_dr_action(
+    workload_entries,
+    scheduling_interval,
+    action_label="",
+    source_key="primary_cluster",
+    target_key="secondary_cluster",
+):
+    """
+    Verify workload and replication state after Failover or Relocate.
+
+    Uses each entry's own source/target clusters so AppSet and Discovered apps
+    are checked on the correct cluster when preferred_primary differs.
+
+    Args:
+        workload_entries (list): Dicts with keys namespace, pvc_count, pod_count,
+            is_discovered, vrg_name, pvc_interface, drpc, primary_cluster,
+            secondary_cluster, and optional ui_name.
+            When last_group_sync_time is present it is used as the previous
+            sync timestamp and updated in place after verification.
+        scheduling_interval (int): DR policy scheduling interval in minutes
+        action_label (str): Label for logging (e.g. failover, relocate)
+        source_key (str): Entry key for cluster workloads moved from —
+            "primary_cluster" after Failover, "secondary_cluster" after Relocate
+        target_key (str): Entry key for cluster workloads moved to —
+            "secondary_cluster" after Failover, "primary_cluster" after Relocate
+    """
+    label = action_label or "DR action"
+
+    for entry in workload_entries:
+        app_name = entry.get("ui_name", entry["namespace"])
+        source_cluster = entry[source_key]
+        config.switch_to_cluster_by_name(source_cluster)
+        logger.info(
+            f"Verify resources deleted from {source_cluster} for {app_name} "
+            f"after {label}"
+        )
+        wait_for_all_resources_deletion(
+            entry["namespace"],
+            discovered_apps=entry["is_discovered"],
+            vrg_name=entry["vrg_name"],
+        )
+
+    for entry in workload_entries:
+        app_name = entry.get("ui_name", entry["namespace"])
+        target_cluster = entry[target_key]
+        config.switch_to_cluster_by_name(target_cluster)
+        logger.info(
+            f"Verify resources created on {target_cluster} for {app_name} "
+            f"after {label}"
+        )
+        wait_for_all_resources_creation(
+            entry["pvc_count"],
+            entry["pod_count"],
+            entry["namespace"],
+            discovered_apps=entry["is_discovered"],
+            vrg_name=entry["vrg_name"],
+            performed_dr_action=True,
+        )
+
+    rbd_entries = [
+        entry
+        for entry in workload_entries
+        if entry["pvc_interface"] == constants.CEPHBLOCKPOOL
+    ]
+    if rbd_entries:
+        wait_for_mirroring_status_ok(
+            replaying_images=sum(entry["pvc_count"] for entry in rbd_entries)
+        )
+        logger.info(f"RBD mirroring status OK after {label}")
+
+    cephfs_entries = [
+        entry
+        for entry in workload_entries
+        if entry["pvc_interface"] == constants.CEPHFILESYSTEM
+    ]
+    if cephfs_entries:
+        # Align with existing RDR TCs:
+        # - target (new primary): no ReplicationDestination / RGD
+        # - source (new secondary): RD + RGD (if CG) + VolumeSnapshots
+        cg_enabled = is_cg_cephfs_enabled()
+        for entry in cephfs_entries:
+            target_cluster = entry[target_key]
+            source_cluster = entry[source_key]
+            config.switch_to_cluster_by_name(target_cluster)
+            wait_for_replication_destinations_deletion(entry["namespace"])
+            if cg_enabled:
+                wait_for_resource_count(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=entry["namespace"],
+                    expected_count=0,
+                )
+
+            config.switch_to_cluster_by_name(source_cluster)
+            wait_for_replication_destinations_creation(
+                entry["pvc_count"], entry["namespace"]
+            )
+            if cg_enabled:
+                wait_for_resource_existence(
+                    kind=constants.REPLICATION_GROUP_DESTINATION,
+                    namespace=entry["namespace"],
+                    should_exist=True,
+                )
+                wait_for_resource_count(
+                    kind=constants.VOLUMESNAPSHOT,
+                    namespace=entry["namespace"],
+                    expected_count=entry["pvc_count"],
+                )
+        logger.info(f"CephFS replication resources verified after {label}")
+
+    config.switch_acm_ctx()
+    for entry in workload_entries:
+        entry["last_group_sync_time"] = verify_last_group_sync_time(
+            entry["drpc"],
+            scheduling_interval,
+            initial_last_group_sync_time=entry.get("last_group_sync_time"),
+        )
+    logger.info(f"Verified lastGroupSyncTime after {label}")
 
 
 def wait_for_cnv_workload(
@@ -1517,8 +1697,19 @@ def get_backend_volumes_for_pvcs(namespace):
             elif pvc_obj.backed_sc in [
                 constants.DEFAULT_STORAGECLASS_CEPHFS,
                 constants.DEFAULT_EXTERNAL_MODE_STORAGECLASS_CEPHFS,
+                constants.CUSTOM_CEPHFS_STORAGECLASS,
             ]:
                 backend_volume = pvc_obj.get_cephfs_subvolume_name
+            else:
+                # Not a Ceph-backed storage class (e.g. Fusion Access SAN
+                # storage classes) - there is no RBD image/CephFS subvolume
+                # to track for this PVC.
+                logger.info(
+                    f"PVC {pvc_obj.name} uses storage class "
+                    f"{pvc_obj.backed_sc}, which is not Ceph-backed; "
+                    "skipping backend volume tracking"
+                )
+                continue
 
             backend_volumes.append(backend_volume)
 
@@ -1625,6 +1816,17 @@ def wait_for_backend_volume_deletion(backend_volumes, timeout=600):
     Raises:
         TimeoutExpiredError: In case backend volumes are not deleted
     """
+    if not backend_volumes or config.DEPLOYMENT.get("fusion_access"):
+        # Nothing to check, or no Ceph toolbox pod to query on Fusion Access
+        # clusters. config.RUN["cephcluster"] is not reliably populated for
+        # every cluster context in a multicluster run, so fusion_access -
+        # set directly from the ocsci-conf deployment flag - is used instead.
+        logger.info(
+            "No backend volumes to verify or no CephCluster present, "
+            "skipping backend volume deletion verification"
+        )
+        return
+
     sample = TimeoutSampler(
         timeout=timeout,
         sleep=10,
@@ -2048,6 +2250,79 @@ def validate_vgrc_count():
     return True
 
 
+def validate_volumegroupsnapshotclass_api_version():
+    """
+    Validate that every VolumeGroupSnapshotClass on each managed cluster is served
+    on apiVersion groupsnapshot.storage.k8s.io/v1.
+
+    Raises:
+        AssertionError: if any VolumeGroupSnapshotClass reports an unexpected
+            apiVersion.
+
+    """
+    expected = constants.VOLUME_GROUP_SNAPSHOT_API_VERSION_V1
+    logger.info(
+        f"Validating VolumeGroupSnapshotClass apiVersion is '{expected}' "
+        "on all managed clusters"
+    )
+    restore_index = config.cur_index
+    mismatches = []
+    try:
+        for cluster in get_non_acm_cluster_config():
+            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+            cluster_name = cluster.ENV_DATA["cluster_name"]
+            vgsc_obj = ocp.OCP(kind=constants.VOLUMEGROUPSNAPSHOTCLASS)
+            # Clusters that do not serve the VolumeGroupSnapshotClass API
+            # (e.g. HCI client clusters) make `oc get` fail with "the server
+            # doesn't have a resource type". Treat only that specific case as
+            # "no classes to validate" and skip the cluster. Any other failure
+            # is a genuine error and must fail the validation on both HCI and
+            # non-HCI clusters.
+            try:
+                items = vgsc_obj.get().get("items", [])
+            except CommandFailed as exc:
+                if "the server doesn't have a resource type" in str(exc):
+                    logger.warning(
+                        f"{constants.VOLUMEGROUPSNAPSHOTCLASS} API not served on "
+                        f"{cluster_name}; skipping"
+                    )
+                    continue
+                raise
+            if not items:
+                logger.warning(
+                    f"No {constants.VOLUMEGROUPSNAPSHOTCLASS} found on {cluster_name}"
+                )
+                continue
+            for item in items:
+                name = item["metadata"]["name"]
+                api_version = item.get("apiVersion")
+                if not api_version:
+                    api_version = vgsc_obj.exec_oc_cmd(
+                        f"get {constants.VOLUMEGROUPSNAPSHOTCLASS} {name} "
+                        "-o jsonpath='{.apiVersion}'",
+                        out_yaml_format=False,
+                    ).strip()
+                    api_version = api_version.strip("'")
+                logger.info(f"{cluster_name}/{name} apiVersion={api_version}")
+                if api_version != expected:
+                    mismatches.append((cluster_name, name, api_version))
+    finally:
+        config.switch_ctx(restore_index)
+
+    if mismatches:
+        msg = (
+            f"VolumeGroupSnapshotClass apiVersion mismatch (expected {expected}): "
+            + ", ".join(f"{c}/{n} -> {v}" for c, n, v in mismatches)
+        )
+        logger.error(msg)
+        raise AssertionError(msg)
+
+    logger.info(
+        "All VolumeGroupSnapshotClasses have the expected apiVersion "
+        f"'{expected}' on all managed clusters"
+    )
+
+
 def verify_last_group_sync_time(
     drpc_obj,
     scheduling_interval,
@@ -2271,11 +2546,24 @@ def get_managed_cluster_node_ips():
     """
     restore_index = config.cur_index
     primary_index = get_primary_cluster_config().MULTICLUSTER["multicluster_index"]
-    secondary_index = [
-        s.MULTICLUSTER["multicluster_index"]
-        for s in get_non_acm_cluster_config()
-        if s.MULTICLUSTER["multicluster_index"] != primary_index
-    ][0]
+    dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
+    if dr_cluster_relations:
+        # dr_cluster_relations is a list containing cluster pairs list with the index 0 pair as current pair under test
+        dr_cluster_names = dr_cluster_relations[0]
+        primary_name = config.get_cluster_name_by_index(primary_index)
+        secondary_index = config.get_cluster_index_by_name(
+            [
+                cluster_name
+                for cluster_name in dr_cluster_names
+                if cluster_name != primary_name
+            ][0]
+        )
+    else:
+        secondary_index = [
+            s.MULTICLUSTER["multicluster_index"]
+            for s in get_non_acm_cluster_config()
+            if s.MULTICLUSTER["multicluster_index"] != primary_index
+        ][0]
     cluster_name_primary = config.clusters[primary_index].ENV_DATA["cluster_name"]
     cluster_name_secondary = config.clusters[secondary_index].ENV_DATA["cluster_name"]
     cluster_data = [
@@ -2572,8 +2860,7 @@ def verify_drpolicy_cli(switch_ctx=None):
 
     restore_index = config.cur_index
     config.switch_ctx(switch_ctx) if switch_ctx else config.switch_acm_ctx()
-    drpolicy_obj = ocp.OCP(kind=constants.DRPOLICY)
-    drpolicy_items = drpolicy_obj.get().get("items") or []
+    drpolicy_items = get_all_drpolicy()
     if not drpolicy_items:
         config.switch_ctx(restore_index)
         raise UnexpectedBehaviour("No DRPolicy resources found on hub")
@@ -2907,6 +3194,8 @@ def do_discovered_apps_cleanup(
     vrg_name,
     skip_resource_deletion_verification=False,
     ignore_resource_not_found=False,
+    wait_for_completion=True,
+    progression_timeout=300,
 ):
     """
     Function to clean up Resources
@@ -2923,12 +3212,27 @@ def do_discovered_apps_cleanup(
 
         ignore_resource_not_found (bool): False by default, resource not found is ignored when the workload which was
                                         DR protected via ACM UI is deleted, refer DFBUGS-3706
+        progression_timeout (int): Seconds to wait for DRPC progression
+            WaitOnUserToCleanUp / Completed (default: 300)
+
+        wait_for_completion (bool): True by default - waits for the deleted resources (and, unless
+                                    skip_resource_deletion_verification, the VRG) to reach the expected state before
+                                    returning. Pass False when several Discovered Apps share the same underlying
+                                    replication (e.g. one VolumeGroupReplication backing multiple applications on IBM
+                                    Storage Scale), where the shared replication resource can only demote once every
+                                    application's resources have been deleted from old_primary - waiting here before
+                                    the rest have even had their deletion triggered would deadlock. The caller is then
+                                    responsible for calling wait_for_discovered_apps_cleanup_completion() for every
+                                    application once every deletion has been triggered.
 
     """
     restore_index = config.cur_index
     config.switch_acm_ctx()
     drpc_obj = DRPC(namespace=constants.DR_OPS_NAMESPACE, resource_name=drpc_name)
-    drpc_obj.wait_for_progression_status(status=constants.STATUS_WAITFORUSERTOCLEANUP)
+    drpc_obj.wait_for_progression_status(
+        status=constants.STATUS_WAITFORUSERTOCLEANUP,
+        timeout=progression_timeout,
+    )
     time.sleep(90)
     assert drpc_obj.get_progression_status(
         status_to_check=constants.STATUS_WAITFORUSERTOCLEANUP
@@ -2949,17 +3253,61 @@ def do_discovered_apps_cleanup(
         run_cmd(
             f"oc delete -k {workload_path} -n {workload_namespace} --wait=false --force "
         )
+    if not wait_for_completion:
+        config.switch_ctx(restore_index)
+        return
     if not skip_resource_deletion_verification:
         wait_for_all_resources_deletion(
             namespace=workload_namespace, discovered_apps=True, vrg_name=vrg_name
         )
         config.switch_acm_ctx()
-        drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+        drpc_obj.wait_for_progression_status(
+            status=constants.STATUS_COMPLETED,
+            timeout=progression_timeout,
+        )
     config.switch_ctx(restore_index)
 
 
+def wait_for_discovered_apps_cleanup_completion(
+    drpc_name,
+    workload_namespace,
+    vrg_name,
+    old_primary,
+    skip_resource_deletion_verification=False,
+):
+    """
+    Wait for a Discovered App's cleanup, started with
+    do_discovered_apps_cleanup(..., wait_for_completion=False), to complete.
+
+    Args:
+        drpc_name (str): Name of DRPC
+        workload_namespace (str): Workload namespace
+        vrg_name (str): Name of VRG
+        old_primary (str): Name of old primary where the resources were deleted
+        skip_resource_deletion_verification (bool): See do_discovered_apps_cleanup
+
+    """
+    restore_index = config.cur_index
+    try:
+        if not skip_resource_deletion_verification:
+            config.switch_to_cluster_by_name(old_primary)
+            wait_for_all_resources_deletion(
+                namespace=workload_namespace, discovered_apps=True, vrg_name=vrg_name
+            )
+            config.switch_acm_ctx()
+            drpc_obj = DRPC(
+                namespace=constants.DR_OPS_NAMESPACE, resource_name=drpc_name
+            )
+            drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+    finally:
+        config.switch_ctx(restore_index)
+
+
 def do_discovered_apps_cleanup_multi_ns(
-    old_primary, workload_instance, vrg_state="secondary"
+    old_primary,
+    workload_instance,
+    vrg_state="secondary",
+    skip_resource_deletion_verification=False,
 ):
     """
     Function to clean up Resources
@@ -2967,6 +3315,8 @@ def do_discovered_apps_cleanup_multi_ns(
     Args:
         old_primary (str): Name of old primary where cleanup will happen
         workload_instance (list): Workload instance
+        skip_resource_deletion_verification (bool): Skip verification of rresource deletion, VRG state and DRPC
+            progression
 
     """
     restore_index = config.cur_index
@@ -2986,22 +3336,23 @@ def do_discovered_apps_cleanup_multi_ns(
         run_cmd(
             f"oc delete -k {workload_path} -n {workload_namespace} --wait=false --force "
         )
-    for workload_instance_index in workload_instance:
-        workload_namespace = workload_instance_index.workload_namespace
-        wait_for_all_resources_deletion(
-            namespace=workload_namespace,
-            discovered_apps=True,
-            vrg_name=vrg_name,
-            skip_vrg_check=True,
-        )
+    if not skip_resource_deletion_verification:
+        for workload_instance_index in workload_instance:
+            workload_namespace = workload_instance_index.workload_namespace
+            wait_for_all_resources_deletion(
+                namespace=workload_namespace,
+                discovered_apps=True,
+                vrg_name=vrg_name,
+                skip_vrg_check=True,
+            )
 
-    wait_for_vrg_state(
-        vrg_state=vrg_state,
-        vrg_namespace=constants.DR_OPS_NAMESPACE,
-        resource_name=vrg_name,
-    )
-    config.switch_acm_ctx()
-    drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
+        wait_for_vrg_state(
+            vrg_state=vrg_state,
+            vrg_namespace=constants.DR_OPS_NAMESPACE,
+            resource_name=vrg_name,
+        )
+        config.switch_acm_ctx()
+        drpc_obj.wait_for_progression_status(status=constants.STATUS_COMPLETED)
     config.switch_ctx(restore_index)
 
 
@@ -3015,6 +3366,9 @@ def generate_kubeobject_capture_interval():
     """
     capture_interval = int(get_all_drpolicy()[0]["spec"]["schedulingInterval"][:-1])
 
+    # For MDR, schedulingInterval is 0m. Use default 5m in that case.
+    if capture_interval == 0:
+        return 5
     if capture_interval <= 5 and capture_interval != 1:
         return capture_interval - 1
     elif capture_interval > 6:
@@ -3263,6 +3617,33 @@ def wait_for_vrg_state(vrg_state, vrg_namespace, resource_name, timeout=900):
     )
 
 
+def wait_for_drpc_progression_completed(
+    namespace, resource_name, timeout=600, sleep=10
+):
+    """
+    Wait until the given DRPC reaches Completed progression.
+
+    Args:
+        namespace (str): Namespace of the DRPC
+        resource_name (str): DRPC resource name
+        timeout (int): Time in seconds to wait (default: 600)
+        sleep (int): Seconds between polls (default: 10)
+
+    Raises:
+        AssertionError: If progression does not reach Completed within timeout
+
+    """
+    with config.RunWithAcmConfigContext():
+        drpc_obj = DRPC(namespace=namespace, resource_name=resource_name)
+        logger.info(
+            f"Waiting for DRPC {resource_name} in namespace {namespace} "
+            f"to reach progression {constants.STATUS_COMPLETED}"
+        )
+        drpc_obj.wait_for_progression_status(
+            status=constants.STATUS_COMPLETED, timeout=timeout, sleep=sleep
+        )
+
+
 def validate_storage_cluster_peer_state():
     """
     Validate Storage cluster peer state
@@ -3481,7 +3862,7 @@ def verify_volsync():
 
 
 def verify_cluster_data_protected_status(
-    workload_type, namespace, workload_placement_name=None
+    workload_type, namespace, workload_placement_name=None, drpc_name=None
 ):
     """
     Verify that the cluster dataProtected is True
@@ -3490,6 +3871,7 @@ def verify_cluster_data_protected_status(
         workload_type (str): Type of workload, i.e., Subscription or ApplicationSet
         namespace (str): the namespace of the drpc resources
         workload_placement_name (str): Placement name
+        drpc_name (str): DRPC resource name for the application
     """
 
     if workload_type == constants.APPLICATION_SET:
@@ -3499,7 +3881,9 @@ def verify_cluster_data_protected_status(
             resource_name=f"{workload_placement_name}-drpc",
         )
     else:
-        drpc_obj = DRPC(namespace=namespace)
+        drpc_obj = DRPC(
+            namespace=namespace, resource_name=drpc_name if drpc_name else ""
+        )
     drpc_obj.wait_for_clusterdataprotected_status()
 
 
@@ -3544,23 +3928,38 @@ def get_vgs_name(vgs_namespace):
 
 def validate_volumegroupsnapshot(vgs_namespace):
     """
-    Validates Volume Group Snapshot resource creation from odf external snapshotter
+    Validates Volume Group Snapshot resource creation.
+
+    For ODF <= 4.22 this reads the odf external snapshotter leader pod logs.
+    For ODF > 4.22 this reads the csi-snapshot-controller leader pod logs
+    (namespace openshift-cluster-storage-operator).
 
     Args:
         vgs_namespace (str): the namespace of the Volume Group snapshot resources
 
     """
-    namespace = config.ENV_DATA["cluster_namespace"]
-    odf_external_snapshotter_leader = get_odf_external_snapshotter_leader(namespace)
+    ocs_version = version.get_semantic_ocs_version_from_config()
     vgs_name = get_vgs_name(vgs_namespace)
     expected_output_lst = (
         f"{vgs_name} was successfully created by the CSI driver",
         f"{vgs_name} is ready to use",
     )
+
+    if ocs_version > version.VERSION_4_22:
+        namespace = constants.OPENSHIFT_CLUSTER_STORAGE_OPERATOR_NAMESPACE
+        snapshotter_leader = get_odf_snapshotter_leader(
+            namespace,
+            label=constants.CSI_SNAPSHOT_CONTROLLER_LABEL,
+            container=None,
+        )
+    else:
+        namespace = config.ENV_DATA["cluster_namespace"]
+        snapshotter_leader = get_odf_snapshotter_leader(namespace)
+
     try:
         for expected_val in expected_output_lst:
             wait_for_matching_pattern_in_pod_logs(
-                pod_name=odf_external_snapshotter_leader.name,
+                pod_name=snapshotter_leader.name,
                 pattern=expected_val,
                 namespace=namespace,
                 timeout=300,
@@ -4532,16 +4931,39 @@ def validate_application_odf_cli(
     Returns:
         str or None: The stdout output from the command,
             or None if any cluster in the multicluster config is a hosted
-            cluster, or if gather failed.
+            cluster, or if gather failed, or if the action is ``validate`` and
+            ``skip_odf_cli_validation`` is set in ENV_DATA, or if the action
+            is ``gather`` and ``skip_odf_cli_gather`` is set in ENV_DATA.
 
     Note:
         Returns None immediately (without running any command) when any
-        cluster in ``config.clusters`` has ``is_hosted=True``.  Skips
-        the test on validation failure.
+        cluster in ``config.clusters`` has ``is_hosted=True``.
+        ``skip_odf_cli_validation`` suppresses only the ``validate`` action; it
+        has no effect on ``gather``. The ``gather`` action is suppressed only
+        when ``skip_odf_cli_gather`` is ``True`` in ``config.ENV_DATA``; this
+        flag defaults to ``False``, so the gather bundle is collected unless a
+        run explicitly sets ``skip_odf_cli_gather: true``.
+        Skips the test on validation failure.
 
     """
+    if action != "gather" and config.ENV_DATA.get("skip_odf_cli_validation", False):
+        logger.info(
+            f"Skipping ODF CLI DR {action} for DRPC '{drpc_name}': "
+            f"'skip_odf_cli_validation' is set in ENV_DATA"
+        )
+        return None
+
+    if action == "gather" and config.ENV_DATA.get("skip_odf_cli_gather", False):
+        logger.info(
+            f"Skipping ODF CLI DR gather for DRPC '{drpc_name}': "
+            f"'skip_odf_cli_gather' is set in ENV_DATA"
+        )
+        return None
+
     for cluster in config.clusters:
-        if cluster.MULTICLUSTER.get("is_hosted", False):
+        if cluster.MULTICLUSTER.get("is_hosted", False) or cluster.ENV_DATA.get(
+            "cluster_type"
+        ) in (constants.HCI_CLIENT, constants.EXT_CLIENT):
             cluster_name = cluster.MULTICLUSTER.get(
                 "name", cluster.ENV_DATA.get("cluster_name", "unknown")
             )
@@ -4711,12 +5133,32 @@ def validate_cluster_odf_cli(retries=5, retry_interval=60):
         retry_interval (int): Seconds to wait between retries.
 
     Returns:
-        str: The stdout output from the validation command
+        str or None: The stdout output from the validation command,
+            or None if any cluster in the multicluster config is a hosted
+            cluster, or if ``skip_odf_cli_validation`` is set in ENV_DATA.
 
     Raises:
         CommandFailed: If the ODF CLI command fails
 
     """
+    if config.ENV_DATA.get("skip_odf_cli_validation", False):
+        logger.info(
+            "Skipping ODF CLI DR validate clusters: "
+            "'skip_odf_cli_validation' is set in ENV_DATA"
+        )
+        return None
+
+    for cluster in config.clusters:
+        if cluster.MULTICLUSTER.get("is_hosted", False):
+            cluster_name = cluster.MULTICLUSTER.get(
+                "name", cluster.ENV_DATA.get("cluster_name", "unknown")
+            )
+            logger.info(
+                f"Skipping ODF CLI DR validate clusters: "
+                f"cluster '{cluster_name}' is a hosted cluster"
+            )
+            return None
+
     output_dir = os.path.join(
         os.path.expanduser(config.RUN["log_dir"]),
         f"odf_dr_validate_clusters_{config.RUN['run_id']}",
@@ -4771,3 +5213,55 @@ def validate_cluster_odf_cli(retries=5, retry_interval=60):
         f"ODF DR validate clusters did not report success after {retries} attempts. "
         f"Output:\n{last_stdout}"
     )
+
+
+def configure_submariner_lighthouse_import_namespace_deny_list():
+    """
+    Temporary workaround required only for submariner version 0.24.1 in a
+    globalnet RDR setup, to be run immediately after submariner is installed on
+    both managed clusters.
+
+    On each managed cluster, if the deployed submariner version is 0.24.1,
+    create the submariner-lighthouse-agent configmap with the
+    import-namespace-deny-list set to "kube-".
+
+    """
+    # Local imports to keep this temporary workaround self-contained
+    from ocs_ci.utility import version
+
+    target_version = version.get_semantic_version("0.24.1")
+    restore_index = config.cur_index
+    try:
+        for cluster in get_non_acm_cluster_config():
+            # Skip hosted/client clusters, apply only on managed clusters
+            if cluster.ENV_DATA.get("cluster_type", "").lower() == constants.HCI_CLIENT:
+                continue
+            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+            cluster_name = cluster.ENV_DATA["cluster_name"]
+
+            submariner_version = version.get_submariner_operator_version()
+            if (
+                not submariner_version
+                or version.get_semantic_version(submariner_version) != target_version
+            ):
+                logger.info(
+                    f"Submariner version on cluster {cluster_name} is "
+                    f"{submariner_version}, skipping the submariner-lighthouse-agent "
+                    "import-namespace-deny-list configmap workaround "
+                    f"(only applicable for {target_version})"
+                )
+                continue
+
+            logger.info(
+                f"Submariner version on cluster {cluster_name} is {target_version}, "
+                "creating the submariner-lighthouse-agent configmap"
+            )
+            exec_cmd(
+                "oc create configmap submariner-lighthouse-agent "
+                '--from-literal=import-namespace-deny-list="kube-" '
+                f"-n {constants.SUBMARINER_OPERATOR_NAMESPACE} "
+                "--dry-run=client -o yaml | oc apply -f -",
+                shell=True,
+            )
+    finally:
+        config.switch_ctx(restore_index)

@@ -2,10 +2,12 @@ import logging
 import platform
 import os
 import tempfile
+import time
 from ocs_ci.deployment.ocp import download_pull_secret
 from ocs_ci.utility import templating
 import pytest
 
+from ocs_ci.ocs.cluster import get_ec_metadata_pool_name
 from ocs_ci.framework import config
 from ocs_ci.helpers.virtctl import get_virtctl_tool
 from ocs_ci.ocs import constants
@@ -62,16 +64,28 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture(autouse=True, scope="session")
-def setup_odf_cli_binary():
+def setup_odf_cli_binary(request):
     if config.MULTICLUSTER.get("multicluster_mode") != constants.RDR_MODE:
         return
+    if request.session.items:
+        for item in request.session.items:
+            if "test_deploy_rdr" in item.nodeid:
+                log.info("Skipping setup_odf_cli_binary fixture for test_deploy_rdr")
+                return
     odf_cli_setup_helper()
 
 
 @pytest.fixture(autouse=True, scope="session")
-def update_odf_cli_dr_kubeconfigs(setup_odf_cli_binary):
+def update_odf_cli_dr_kubeconfigs(request, setup_odf_cli_binary):
     if config.MULTICLUSTER.get("multicluster_mode") != constants.RDR_MODE:
         return
+    if request.session.items:
+        for item in request.session.items:
+            if "test_deploy_rdr" in item.nodeid:
+                log.info(
+                    "Skipping update_odf_cli_dr_kubeconfigs fixture for test_deploy_rdr"
+                )
+                return
     update_odf_cli_dr_config_kubeconfigs()
 
 
@@ -104,6 +118,12 @@ def rdr_health_check(request):
 
     if config.MULTICLUSTER.get("multicluster_mode") != constants.RDR_MODE:
         return
+
+    if request.session.items:
+        for item in request.session.items:
+            if "test_deploy_rdr" in item.nodeid:
+                log.info("Skipping rdr_health_check fixture for test_deploy_rdr")
+                return
 
     if config.RUN["cli_params"].get("dev_mode"):
         log.info("Skipping RDR health checks for development mode")
@@ -221,13 +241,15 @@ def cnv_custom_storage_class(
 
     """
 
-    def factory(replica, compression):
+    def factory(replica, compression, erasure_coded=False):
         """
         Create custom pool, SC, and DRPolicy on both managed clusters.
 
         Args:
             replica (int): Replica count for the CephBlockPool
             compression (str): Compression type for the pool, or None
+            erasure_coded (bool): True to create an erasure coded pool instead of replicated.
+                If True, arguments that are not related to erasure coding will be invalidated.
 
         Returns:
             str: Name of the newly created DRPolicy
@@ -254,9 +276,9 @@ def cnv_custom_storage_class(
                 resource_name=pool_name,
             )
             if pool_ocp.is_exist(resource_name=pool_name):
-                log.info(
-                    f"Pool {pool_name} already exists on {cluster_name},"
-                    f" skipping creation"
+                log.warning(
+                    f"CephBlockPool {pool_name} already exists on the cluster {cluster_name}. "
+                    f"CephBlockPool configuration is not validated"
                 )
             else:
                 log.info(
@@ -268,6 +290,7 @@ def cnv_custom_storage_class(
                     replica=replica,
                     compression=compression,
                     pool_name=pool_name,
+                    erasure_coded=erasure_coded,
                 )
                 for sample in TimeoutSampler(600, 10, pool_ocp.get):
                     phase = sample.get("status", {}).get("phase") if sample else None
@@ -280,10 +303,13 @@ def cnv_custom_storage_class(
         log.test_step(
             "Wait for CephBlockPoolRadosNamespace to reach Ready" " on both clusters"
         )
-        radosns_name = f"{pool_name}-builtin-implicit"
         for cluster in get_non_acm_cluster_config():
             config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
             cluster_name = config.ENV_DATA.get("cluster_name")
+            if erasure_coded:
+                radosns_name = f"{get_ec_metadata_pool_name()}-builtin-implicit"
+            else:
+                radosns_name = f"{pool_name}-builtin-implicit"
             existing_sc_list = get_all_storageclass()
             if sc_name in existing_sc_list:
                 continue
@@ -293,6 +319,13 @@ def cnv_custom_storage_class(
                 namespace=namespace,
                 resource_name=radosns_name,
             )
+            radosns_created = radosns_ocp.check_resource_existence(
+                should_exist=True, timeout=120, resource_name=radosns_name
+            )
+            if not radosns_created:
+                raise ResourceNotFoundError(
+                    f"CephBlockPoolRadosNamespace {radosns_name} is not created."
+                )
             radosns_data = radosns_ocp.get()
             radosns_phase = (
                 radosns_data.get("status", {}).get("phase") if radosns_data else None
@@ -331,13 +364,18 @@ def cnv_custom_storage_class(
             cluster_name = config.ENV_DATA.get("cluster_name")
             existing_sc_list = get_all_storageclass()
             if sc_name in existing_sc_list:
-                log.info(f"Storage class {sc_name} already exists on {cluster_name}")
+                log.warning(
+                    f"Storage class {sc_name} already exists on {cluster_name}. "
+                    f"StorageClass configuration is not validated."
+                )
                 continue
             try:
                 sc_obj = storageclass_factory(
                     sc_name=sc_name,
                     pool_name=pool_name,
                     mapOptions="krbd:rxbounce",
+                    new_rbd_pool=False,
+                    erasure_coded=erasure_coded,
                 )
                 if sc_obj is None or sc_obj.name != sc_name:
                     log.error(
@@ -499,6 +537,72 @@ def cnv_custom_storage_class(
         config.reset_ctx()
 
     request.addfinalizer(teardown)
+    return factory
+
+
+@pytest.fixture()
+def cephfs_custom_storage_class(request, storageclass_factory):
+    """
+    Fixture that returns a factory for creating a custom CephFS storage class
+    with a custom data pool on all non-ACM managed clusters.
+
+    The factory creates the storage class and pool on each cluster if they do
+    not already exist, then resets the cluster context.
+
+    Raises:
+        Exception: If storage class creation fails on any of the managed clusters
+
+    Returns:
+        callable: factory(replica, compression) that creates the custom SC
+    """
+
+    def factory(replica=None, compression=None, erasure_coded=False):
+        """
+        Create the custom CephFS storage class and data pool on all clusters.
+
+        Args:
+            replica (int): Replica count for the CephFS data pool
+            compression (str): Compression mode for the pool
+                (e.g. None, 'aggressive', 'passive', 'force')
+            erasure_coded (bool): True to create erasure coded pool
+        """
+
+        cephfs_sc_name = constants.CUSTOM_CEPHFS_STORAGECLASS
+
+        for cluster in get_non_acm_cluster_config():
+            config.switch_ctx(cluster.MULTICLUSTER["multicluster_index"])
+            # Create or verify existing SC in all clusters
+            existing_sc_list = get_all_storageclass()
+            if cephfs_sc_name in [
+                sc_info["metadata"]["name"] for sc_info in existing_sc_list
+            ]:
+                log.info(f"Storage class {cephfs_sc_name} already exists")
+            else:
+                try:
+                    sc_obj = storageclass_factory(
+                        interface=constants.CEPHFILESYSTEM,
+                        sc_name=cephfs_sc_name,
+                        replica=replica,
+                        compression=compression,
+                        erasure_coded=erasure_coded,
+                    )
+                    if sc_obj is None or sc_obj.name != cephfs_sc_name:
+                        log.error(
+                            f"Failed to create SC '{cephfs_sc_name}' or name mismatch: "
+                            f"Created '{sc_obj.name if sc_obj else 'None'}'"
+                        )
+                    else:
+                        log.info(
+                            f"Successfully created custom CephFS SC: {cephfs_sc_name}"
+                        )
+                        time.sleep(60)
+
+                except Exception as e:
+                    log.error(f"Error creating SC '{cephfs_sc_name}': {e}")
+                    config.reset_ctx()
+                    raise
+        config.reset_ctx()
+
     return factory
 
 

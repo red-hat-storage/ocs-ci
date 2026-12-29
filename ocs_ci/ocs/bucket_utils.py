@@ -2,13 +2,19 @@
 Helper functions file for working with object buckets
 """
 
+import base64
+import hashlib
 import json
 import logging
 import os
 import shlex
 import time
+from string import Template
+
+from subprocess import TimeoutExpired
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import boto3
@@ -34,10 +40,18 @@ from ocs_ci.utility.utils import (
     exec_cmd,
 )
 from ocs_ci.helpers.helpers import create_resource, remove_port_from_url
+from ocs_ci.ocs.resources.pod import (
+    get_pods_having_label,
+    Pod,
+)
 from ocs_ci.utility import version
 from ocs_ci.utility.prometheus import PrometheusAPI
 
 logger = logging.getLogger(__name__)
+
+# The noobaa CLI waits for the backingstore to become healthy by itself. It only needs
+# to stay alive long enough to create the CR, so cap its share of the create timeout
+PV_BACKINGSTORE_CLI_CREATE_TIMEOUT = 120
 
 
 def craft_s3_command(
@@ -763,6 +777,7 @@ def cli_create_aws_backingstore(mcg_obj, cld_mgr, backingstore_name, uls_name, r
         region (str): which region to create backingstore (should be the same as uls)
 
     """
+    region = region or "us-east-1"
     mcg_obj.exec_mcg_cmd(
         f"backingstore create aws-s3 {backingstore_name} "
         f"--secret-name {cld_mgr.aws_client.secret.name} "
@@ -785,6 +800,7 @@ def cli_create_aws_sts_backingstore(
         region (str): which region to create backingstore (should be the same as uls)
 
     """
+    region = region or "us-east-1"
     mcg_obj.exec_mcg_cmd(
         f"backingstore create aws-sts-s3 {backingstore_name} "
         f"--aws-sts-arn {cld_mgr.aws_sts_client.role_arn} "
@@ -813,6 +829,33 @@ def cli_create_azure_sts_backingstore(
         f"--tenant-id {cld_mgr.azure_sts_client.tenant_id} "
         f"--client-id {cld_mgr.azure_sts_client.client_id} "
         f"--account-name {cld_mgr.azure_sts_client.account_name}",
+        use_yes=True,
+    )
+
+
+def cli_create_gcp_sts_backingstore(
+    mcg_obj, cld_mgr, backingstore_name, uls_name, region
+):
+    """
+    Create a new backingstore of type google-cloud-storage-sts via the NooBaa
+    CLI, passing the four WIF parameters inline so NooBaa auto-creates a new
+    secret with external_account credentials.
+
+    Args:
+        mcg_obj (MCG): Used for execution for the NooBaa CLI command
+        cld_mgr (CloudManager): holds GCP STS (WIF) credentials for backingstore creation
+        backingstore_name (str): backingstore name
+        uls_name (str): underlying storage name
+        region (str): which region to create backingstore (should be the same as uls)
+
+    """
+    mcg_obj.exec_mcg_cmd(
+        f"backingstore create google-cloud-storage-sts {backingstore_name} "
+        f"--target-bucket {uls_name} "
+        f"--project-number {cld_mgr.gcp_sts_client.project_number} "
+        f"--pool-id {cld_mgr.gcp_sts_client.pool_id} "
+        f"--provider-id {cld_mgr.gcp_sts_client.provider_id} "
+        f"--service-account-email {cld_mgr.gcp_sts_client.service_account_email}",
         use_yes=True,
     )
 
@@ -1144,7 +1187,16 @@ def cli_create_self_ref_mcg_backingstore(
     )
 
 
-def oc_create_pv_backingstore(backingstore_name, vol_num, size, storage_class):
+def oc_create_pv_backingstore(
+    backingstore_name,
+    vol_num,
+    size,
+    storage_class,
+    req_cpu=None,
+    req_mem=None,
+    lim_cpu=None,
+    lim_mem=None,
+):
     """
     Create a new backingstore with pv underlying storage using oc create command
 
@@ -1153,6 +1205,10 @@ def oc_create_pv_backingstore(backingstore_name, vol_num, size, storage_class):
         vol_num (int): number of pv volumes
         size (int): each volume size in GB
         storage_class (str): which storage class to use
+        req_cpu (str): requested cpu value for the agent pods
+        req_mem (str): requested memory value for the agent pods
+        lim_cpu (str): cpu limit for the agent pods
+        lim_mem (str): memory limit for the agent pods
 
     """
     bs_data = templating.load_yaml(constants.PV_BACKINGSTORE_YAML)
@@ -1162,6 +1218,21 @@ def oc_create_pv_backingstore(backingstore_name, vol_num, size, storage_class):
     bs_data["spec"]["pvPool"]["numVolumes"] = vol_num
     if storage_class:
         bs_data["spec"]["pvPool"]["storageClass"] = storage_class
+    # spec.pvPool.resources is a VolumeResources: its cpu/memory keys override
+    # the performance profile's pvPoolResources for the agent pods, while its
+    # storage key sizes the PVC. requests.storage is always set above, which is
+    # required - the noobaa admission webhook rejects a backingstore whose
+    # volume size is unset or below the minimum.
+    if req_cpu:
+        bs_data["spec"]["pvPool"]["resources"]["requests"]["cpu"] = req_cpu
+    if req_mem:
+        bs_data["spec"]["pvPool"]["resources"]["requests"]["memory"] = req_mem
+    if lim_cpu or lim_mem:
+        limits = bs_data["spec"]["pvPool"]["resources"].setdefault("limits", {})
+        if lim_cpu:
+            limits["cpu"] = lim_cpu
+        if lim_mem:
+            limits["memory"] = lim_mem
     create_resource(**bs_data)
     wait_for_pv_backingstore(backingstore_name, config.ENV_DATA["cluster_namespace"])
 
@@ -1176,6 +1247,7 @@ def cli_create_pv_backingstore(
     req_mem=None,
     lim_cpu=None,
     lim_mem=None,
+    timeout=600,
 ):
     """
     Create a new backingstore with pv underlying storage using noobaa cli command
@@ -1189,6 +1261,7 @@ def cli_create_pv_backingstore(
         req_mem (str): requested memory value
         lim_cpu (str): limit cpu value
         lim_mem (str): limit memory value
+        timeout (int): total time to wait for the backingstore to become healthy
 
     """
     cmd = (
@@ -1205,23 +1278,41 @@ def cli_create_pv_backingstore(
         cmd += f" --limit-cpu {lim_cpu}"
     if lim_mem:
         cmd += f" --limit-memory {lim_mem}"
-    mcg_obj.exec_mcg_cmd(cmd)
-    wait_for_pv_backingstore(backingstore_name, config.ENV_DATA["cluster_namespace"])
+
+    # The noobaa CLI blocks until the backingstore is healthy, so on a slow cluster
+    # the subprocess timeout kills it and raises an opaque TimeoutExpired even though
+    # the backingstore CR itself was created. Keep the CLI on a short leash and let
+    # wait_for_pv_backingstore decide whether the creation actually succeeded.
+    cli_timeout = min(PV_BACKINGSTORE_CLI_CREATE_TIMEOUT, timeout // 2)
+    try:
+        mcg_obj.exec_mcg_cmd(cmd, timeout=cli_timeout)
+    except TimeoutExpired:
+        logger.warning(
+            f"The noobaa CLI did not return within {cli_timeout} seconds while waiting "
+            f"for backingstore {backingstore_name} to become healthy. Falling back to "
+            "polling the backingstore CR."
+        )
+    wait_for_pv_backingstore(
+        backingstore_name,
+        config.ENV_DATA["cluster_namespace"],
+        timeout=max(timeout - cli_timeout, 60),
+    )
 
 
-def wait_for_pv_backingstore(backingstore_name, namespace=None):
+def wait_for_pv_backingstore(backingstore_name, namespace=None, timeout=360):
     """
     wait for existing pv backing store to reach OPTIMAL state
 
     Args:
         backingstore_name (str): backingstore name
         namespace (str): backing store's namespace
+        timeout (int): time to wait for the backing store to become healthy
 
     """
 
     namespace = namespace or config.ENV_DATA["cluster_namespace"]
     sample = TimeoutSampler(
-        timeout=360,
+        timeout=timeout,
         sleep=15,
         func=check_pv_backingstore_status,
         backingstore_name=backingstore_name,
@@ -1229,10 +1320,67 @@ def wait_for_pv_backingstore(backingstore_name, namespace=None):
     )
     if not sample.wait_for_func_status(result=True):
         raise TimeoutExpiredError(
-            f"Backing Store {backingstore_name} never reached OPTIMAL state"
+            f"Backing Store {backingstore_name} never reached OPTIMAL state. "
+            f"{get_pv_backingstore_unhealthy_reason(backingstore_name, namespace)}"
         )
     else:
         logger.info(f"Backing Store {backingstore_name} created successfully")
+
+
+def get_pv_backingstore_unhealthy_reason(backingstore_name, namespace=None):
+    """
+    Collect why a pv backing store hasn't become healthy.
+
+    Meant for enriching timeout messages, so it never raises - a failure to collect
+    the details is reported in the returned string instead.
+
+    Args:
+        backingstore_name (str): backingstore name
+        namespace (str): backing store's namespace
+
+    Returns:
+        str: The backing store phase and conditions, plus the phase and the
+            scheduling reason of every pv pool pod that isn't running
+
+    """
+    namespace = namespace or config.ENV_DATA["cluster_namespace"]
+    details = []
+    try:
+        status = (
+            OCP(
+                kind=constants.BACKINGSTORE,
+                namespace=namespace,
+                resource_name=backingstore_name,
+            )
+            .get()
+            .get("status", {})
+        )
+        details.append(f"Backing store phase: {status.get('phase')}")
+        for condition in status.get("conditions", []):
+            details.append(
+                f"condition {condition.get('type')}={condition.get('status')} "
+                f"({condition.get('reason')}): {condition.get('message')}"
+            )
+
+        pods = OCP(kind=constants.POD, namespace=namespace).get(
+            selector=f"pool={backingstore_name}"
+        )["items"]
+        for pod_data in pods:
+            pod_status = pod_data.get("status", {})
+            if pod_status.get("phase") == constants.STATUS_RUNNING:
+                continue
+            reasons = [
+                f"{cond.get('reason')}: {cond.get('message')}"
+                for cond in pod_status.get("conditions", [])
+                if cond.get("reason")
+            ]
+            details.append(
+                f"pod {pod_data['metadata']['name']} is "
+                f"{pod_status.get('phase')} - {'; '.join(reasons) or 'no reason given'}"
+            )
+    except Exception as ex:
+        details.append(f"Could not collect the backing store details: {ex}")
+    return " | ".join(details)
 
 
 def check_pv_backingstore_status(
@@ -1304,7 +1452,7 @@ def check_pv_backingstore_type(
     return res.stdout.decode()
 
 
-def create_multipart_upload(s3_obj, bucketname, object_key):
+def create_multipart_upload(s3_obj, bucketname, object_key, **kwargs):
     """
     Initiates Multipart Upload
 
@@ -1312,12 +1460,16 @@ def create_multipart_upload(s3_obj, bucketname, object_key):
         s3_obj (obj): MCG or OBC object
         bucketname (str): Name of the bucket on which multipart upload to be initiated on
         object_key (str): Unique object Identifier
+        **kwargs: Additional boto3 create_multipart_upload parameters, e.g.
+            ChecksumAlgorithm="SHA512"
 
     Returns:
         str : Multipart Upload-ID
 
     """
-    mpu = s3_obj.s3_client.create_multipart_upload(Bucket=bucketname, Key=object_key)
+    mpu = s3_obj.s3_client.create_multipart_upload(
+        Bucket=bucketname, Key=object_key, **kwargs
+    )
     upload_id = mpu["UploadId"]
     return upload_id
 
@@ -1505,9 +1657,55 @@ def delete_bucket_policy(s3_obj, bucketname):
     return s3_obj.s3_client.delete_bucket_policy(Bucket=bucketname)
 
 
+def sha512_b64(data):
+    """
+    Compute the base64-encoded SHA512 digest of ``data``.
+
+    S3 flexible-checksum headers (``x-amz-checksum-sha512``) carry the base64
+    encoding of the raw binary digest, which is exactly the form S3 echoes back
+    in ``ChecksumSHA512`` on PUT/HEAD/GetObjectAttributes responses.
+
+    Args:
+        data (bytes): The content to hash
+
+    Returns:
+        str: base64-encoded SHA512 digest
+
+    """
+    return base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
+
+
+def composite_sha512_b64(part_digests):
+    """
+    Compute the S3 COMPOSITE object-level SHA512 checksum from the raw per-part
+    digests.
+
+    For a multipart upload created with ``ChecksumType=COMPOSITE`` (the default
+    when a ChecksumAlgorithm is supplied), the object-level checksum is the
+    checksum-of-checksums: SHA512 of the concatenation of the raw part digests,
+    base64-encoded, with a ``-<number-of-parts>`` suffix.
+
+    Args:
+        part_digests (list): Ordered list of raw (bytes) SHA512 part digests
+
+    Returns:
+        str: base64-encoded composite digest with the ``-N`` part-count suffix
+
+    """
+    concatenated = b"".join(part_digests)
+    digest = base64.b64encode(hashlib.sha512(concatenated).digest()).decode("ascii")
+    return f"{digest}-{len(part_digests)}"
+
+
 @retry(boto3exception.ClientError, tries=4, delay=15)
 def s3_put_object(
-    s3_obj, bucketname, object_key, data, content_type="", content_encoding=""
+    s3_obj,
+    bucketname,
+    object_key,
+    data,
+    content_type="",
+    content_encoding="",
+    **kwargs,
 ):
     """
     Simple Boto3 client based Put object
@@ -1518,6 +1716,9 @@ def s3_put_object(
         object_key (str): Unique object Identifier
         data (str): string content to write to a new S3 object
         content_type (str): Type of object data. eg: html, txt etc,
+        content_encoding (str): Content encoding of the object data
+        **kwargs: Additional boto3 put_object parameters, e.g.
+            StorageClass="DEEP_ARCHIVE"
 
     Returns:
         dict : Put object response
@@ -1529,6 +1730,7 @@ def s3_put_object(
         Body=data,
         ContentType=content_type,
         ContentEncoding=content_encoding,
+        **kwargs,
     )
 
 
@@ -1554,7 +1756,7 @@ def s3_get_object(s3_obj, bucketname, object_key, versionid=""):
         return s3_obj.s3_client.get_object(Bucket=bucketname, Key=object_key)
 
 
-def s3_delete_object(s3_obj, bucketname, object_key, versionid=None):
+def s3_delete_object(s3_obj, bucketname, object_key, versionid=None, **kwargs):
     """
     Simple Boto3 client based Delete object
 
@@ -1563,17 +1765,90 @@ def s3_delete_object(s3_obj, bucketname, object_key, versionid=None):
         bucketname (str): Name of the bucket
         object_key (str): Unique object Identifier
         versionid (str): Unique version number of an object
+        **kwargs: Additional boto3 delete_object parameters, e.g.
+            BypassGovernanceRetention=True
 
     Returns:
         dict : Delete object response
 
     """
+    call_kwargs = {"Bucket": bucketname, "Key": object_key, **kwargs}
     if versionid:
-        return s3_obj.s3_client.delete_object(
-            Bucket=bucketname, Key=object_key, VersionId=versionid
-        )
-    else:
-        return s3_obj.s3_client.delete_object(Bucket=bucketname, Key=object_key)
+        call_kwargs["VersionId"] = versionid
+    return s3_obj.s3_client.delete_object(**call_kwargs)
+
+
+def s3_restore_object(s3_obj, bucketname, object_key, days=1, tier="Bulk"):
+    """
+    Initiate restore of a Glacier/Deep Archive object
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Unique object Identifier
+        days (int): Number of days the restored copy should be available
+        tier (str): Retrieval tier - Bulk, Standard, or Expedited
+
+    Returns:
+        dict : Restore object response
+
+    """
+    return s3_obj.s3_client.restore_object(
+        Bucket=bucketname,
+        Key=object_key,
+        RestoreRequest={
+            "Days": days,
+            "GlacierJobParameters": {"Tier": tier},
+        },
+    )
+
+
+def nsfs_simulate_archive_restore(nsfs_obj, object_key, days):
+    """
+    Simulate completion of an archive restore on an NSFS bucket.
+
+    In a real deployment, the archive target is IBM Deep Archive backed by
+    tape storage via noobaa-non-containerized (NSFS). When S3 RestoreObject
+    is called, NSFS sets a ``user.noobaa.restore.request`` xattr on the file,
+    signaling the tape backend to recall the data. Once the tape backend
+    finishes the recall, it removes the request xattr and sets
+    ``user.noobaa.restore.expiry`` with an expiration timestamp - indicating
+    the object is now available for reads.
+
+    This helper replaces the tape recall step by directly manipulating
+    the xattrs on the NSFS PVC via a noobaa-endpoint pod (which mounts
+    the PVC at /nsfs/<nss_name>/<bucket_name>), allowing the RestoreWorker
+    to detect the restore as complete and copy the data back to the
+    standard tier.
+
+    Args:
+        nsfs_obj (NSFS): The NSFS object with nss and bucket_name attributes
+        object_key (str): The S3 object key (used for logging only)
+        days (int): Number of days the restored copy should remain available
+
+    """
+    base_path = f"/nsfs/{nsfs_obj.nss.name}/{nsfs_obj.bucket_name}"
+    expiry = (datetime.now(timezone.utc) + timedelta(days=days)).strftime(
+        "%Y-%m-%dT%H:%M:%S.000Z"
+    )
+    logger.info(
+        f"Simulating archive restore for object '{object_key}' under "
+        f"{base_path}, expiry={expiry}"
+    )
+
+    # Pick a Running endpoint pod to avoid Terminating or not-yet-Ready pods
+    # that may exist while the endpoint deployment is rolling
+    endpoint_pod = Pod(
+        **get_pods_having_label(
+            label=constants.NOOBAA_ENDPOINT_POD_LABEL,
+            namespace=config.ENV_DATA["cluster_namespace"],
+            statuses=[constants.STATUS_RUNNING],
+        )[0]
+    )
+    with open(constants.NSFS_RESTORE_XATTR_SCRIPT) as f:
+        script = Template(f.read()).substitute(base_path=base_path, expiry=expiry)
+    result = endpoint_pod.exec_cmd_on_pod(f"python3 -c {shlex.quote(script)}")
+    logger.info(f"Simulated restore completion on NSFS file: {result}")
 
 
 def s3_put_object_tagging(s3_obj, bucketname, object_key, tags):
@@ -1695,6 +1970,387 @@ def s3_list_object_versions(s3_obj, bucketname, prefix=""):
         dict : List object version response
     """
     return s3_obj.s3_client.list_object_versions(Bucket=bucketname, Prefix=prefix)
+
+
+def s3_get_object_version_ids(s3_obj, bucketname, object_key):
+    """
+    Get the IDs of all the versions of an exact object key (as opposed to
+    s3_list_object_versions, which matches by prefix)
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Object key
+
+    Returns:
+        list: Version IDs of the object, newest first
+
+    """
+    response = s3_list_object_versions(s3_obj, bucketname, prefix=object_key)
+    return [
+        version["VersionId"]
+        for version in response.get("Versions", [])
+        if version["Key"] == object_key
+    ]
+
+
+def s3_put_object_lock_configuration(
+    s3_obj, bucketname, mode="GOVERNANCE", days=None, years=None
+):
+    """
+    Enable Object Lock on a bucket with default retention.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        mode (str): 'GOVERNANCE' or 'COMPLIANCE'
+        days (int, optional): Default retention days
+        years (int, optional): Default retention years
+
+    Returns:
+        dict: PutObjectLockConfiguration response
+
+    Example:
+        s3_put_object_lock_configuration(mcg_obj, "my-bucket", mode="GOVERNANCE", days=30)
+
+    """
+    config = {"ObjectLockEnabled": "Enabled"}
+
+    if days or years:
+        config["Rule"] = {"DefaultRetention": {"Mode": mode}}
+        if days:
+            config["Rule"]["DefaultRetention"]["Days"] = days
+        if years:
+            config["Rule"]["DefaultRetention"]["Years"] = years
+
+    return s3_obj.s3_client.put_object_lock_configuration(
+        Bucket=bucketname, ObjectLockConfiguration=config
+    )
+
+
+def s3_get_object_lock_configuration(s3_obj, bucketname):
+    """
+    Get Object Lock configuration for a bucket.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+
+    Returns:
+        dict: GetObjectLockConfiguration response
+    """
+    return s3_obj.s3_client.get_object_lock_configuration(Bucket=bucketname)
+
+
+def s3_put_object_retention(
+    s3_obj,
+    bucketname,
+    object_key,
+    mode,
+    retain_until_date,
+    version_id=None,
+    bypass_governance_retention=False,
+):
+    """
+    Set retention on an object.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Object key
+        mode (str): 'GOVERNANCE' or 'COMPLIANCE'
+        retain_until_date (datetime): Retention expiration date
+        version_id (str, optional): Specific version to set retention on
+        bypass_governance_retention (bool): Bypass GOVERNANCE mode retention
+
+    Returns:
+        dict: PutObjectRetention response
+
+    Example:
+        s3_put_object_retention(mcg_obj, "bucket", "key", "GOVERNANCE", retain_date)
+
+    """
+    kwargs = {
+        "Bucket": bucketname,
+        "Key": object_key,
+        "Retention": {"Mode": mode, "RetainUntilDate": retain_until_date},
+    }
+
+    if version_id:
+        kwargs["VersionId"] = version_id
+
+    if bypass_governance_retention:
+        kwargs["BypassGovernanceRetention"] = True
+
+    return s3_obj.s3_client.put_object_retention(**kwargs)
+
+
+def s3_get_object_retention(s3_obj, bucketname, object_key, version_id=None):
+    """
+    Get retention configuration for an object.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Object key
+        version_id (str, optional): Specific version
+
+    Returns:
+        dict: GetObjectRetention response with 'Retention' key
+    """
+    kwargs = {"Bucket": bucketname, "Key": object_key}
+    if version_id:
+        kwargs["VersionId"] = version_id
+
+    return s3_obj.s3_client.get_object_retention(**kwargs)
+
+
+def s3_put_object_legal_hold(s3_obj, bucketname, object_key, status, version_id=None):
+    """
+    Set legal hold status on an object.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Object key
+        status (str): 'ON' or 'OFF'
+        version_id (str, optional): Specific version
+
+    Returns:
+        dict: PutObjectLegalHold response
+    """
+    kwargs = {
+        "Bucket": bucketname,
+        "Key": object_key,
+        "LegalHold": {"Status": status},
+    }
+
+    if version_id:
+        kwargs["VersionId"] = version_id
+
+    return s3_obj.s3_client.put_object_legal_hold(**kwargs)
+
+
+def s3_get_object_legal_hold(s3_obj, bucketname, object_key, version_id=None):
+    """
+    Get legal hold status for an object.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Object key
+        version_id (str, optional): Specific version
+
+    Returns:
+        dict: GetObjectLegalHold response with 'LegalHold' key
+    """
+    kwargs = {"Bucket": bucketname, "Key": object_key}
+    if version_id:
+        kwargs["VersionId"] = version_id
+
+    return s3_obj.s3_client.get_object_legal_hold(**kwargs)
+
+
+def verify_object_lock_protection(
+    s3_obj,
+    bucketname,
+    object_key,
+    version_id=None,
+    expect_protected=True,
+):
+    """
+    Verify object is protected (or not) from deletion by Object Lock.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Object key
+        version_id (str, optional): Specific version. If not provided, fetches latest version.
+        expect_protected (bool): True if deletion should be blocked
+
+    Returns:
+        bool: True if protection status matches expectation
+
+    Raises:
+        AssertionError: If protection status doesn't match expectation
+        ValueError: If no versions were found in the bucket for object_key
+    """
+    logger.info(f"Verifying object lock protection for {object_key} in {bucketname}")
+
+    if not version_id:
+        logger.debug(
+            f"No version_id provided, fetching latest version for {object_key}"
+        )
+        versions = s3_list_object_versions(s3_obj, bucketname, object_key)
+        if "Versions" in versions and len(versions["Versions"]) > 0:
+            version_id = versions["Versions"][0]["VersionId"]
+            logger.debug(f"Using version {version_id} for deletion test")
+        else:
+            raise ValueError(f"No versions found for object {object_key}")
+
+    try:
+        s3_obj.s3_client.delete_object(
+            Bucket=bucketname, Key=object_key, VersionId=version_id
+        )
+
+        if expect_protected:
+            raise AssertionError(
+                f"Object {object_key} (version {version_id}) should be protected but was deleted successfully"
+            )
+        logger.info(
+            f"Object {object_key} (version {version_id}) deleted successfully (not protected)"
+        )
+        return True
+
+    except boto3exception.ClientError as e:
+        error_code = e.response["Error"]["Code"]
+
+        if expect_protected and error_code == "AccessDenied":
+            logger.info(
+                f"Object {object_key} (version {version_id}) is protected as expected"
+            )
+            return True
+        else:
+            logger.exception(f"Unexpected error: {e}")
+            raise
+
+
+def upload_object_via_multipart(
+    mcg_obj,
+    awscli_pod,
+    bucketname,
+    object_key,
+    size_mb=10,
+    retention_mode=None,
+    retain_until_date=None,
+):
+    """
+    Upload an object via multipart upload with optional Object Lock retention.
+
+    Creates a temporary file of the requested size, then orchestrates the
+    complete multipart upload flow: initiate upload, split file, upload parts,
+    complete upload, and optionally apply retention. The temporary file and
+    parts directory are always cleaned up, and the upload is aborted on failure.
+
+    Args:
+        mcg_obj: MCG object
+        awscli_pod: AWS CLI pod for file creation and part uploads
+        bucketname (str): Bucket name
+        object_key (str): Object key
+        size_mb (int): Size of the file to create and upload, in MB (default: 10)
+        retention_mode (str, optional): 'GOVERNANCE' or 'COMPLIANCE' for
+            Object Lock retention
+        retain_until_date (datetime, optional): Retention expiration date
+
+    Returns:
+        tuple: (complete_response, version_id, retention_response)
+               retention_response is None if retention not requested
+
+    Example::
+
+        # Without retention
+        response, version_id, _ = upload_object_via_multipart(
+            mcg_obj, awscli_pod, "bucket", "key", size_mb=10
+        )
+
+        # With retention (Object Lock)
+        response, version_id, retention = upload_object_via_multipart(
+            mcg_obj, awscli_pod, "bucket", "key", size_mb=10,
+            retention_mode="GOVERNANCE", retain_until_date=retain_date
+        )
+
+    """
+    body_path = f"/tmp/multipart-{uuid4().hex}.bin"
+    awscli_pod.exec_cmd_on_pod(
+        f"dd if=/dev/urandom of={body_path} bs=1M count={size_mb}"
+    )
+
+    upload_id = create_multipart_upload(mcg_obj, bucketname, object_key)
+    logger.info(f"Created multipart upload with ID: {upload_id}")
+
+    parts_dir = f"{os.path.dirname(body_path)}/parts-{object_key}"
+    awscli_pod.exec_cmd_on_pod(f"mkdir -p {parts_dir}")
+
+    upload_completed = False
+    retention_response = None
+
+    try:
+        logger.info(f"Splitting file {body_path} into 5MB parts")
+        awscli_pod.exec_cmd_on_pod(f"split -a 1 -b 5m {body_path} {parts_dir}/part")
+
+        parts = awscli_pod.exec_cmd_on_pod(f"ls -1 {parts_dir}").split()
+        logger.info(f"Created {len(parts)} parts: {parts}")
+
+        parts_response = upload_parts(
+            mcg_obj, awscli_pod, bucketname, object_key, parts_dir, upload_id, parts
+        )
+        logger.info(f"Uploaded {len(parts_response)} parts")
+
+        complete_response = complete_multipart_upload(
+            mcg_obj, bucketname, object_key, upload_id, parts_response
+        )
+        upload_completed = True
+
+        version_id = complete_response.get("VersionId")
+        logger.info(f"Completed multipart upload, version ID: {version_id}")
+
+        # Apply Object Lock retention if requested
+        if retention_mode and retain_until_date:
+            retention_response = s3_put_object_retention(
+                mcg_obj,
+                bucketname,
+                object_key,
+                retention_mode,
+                retain_until_date,
+                version_id=version_id,
+                bypass_governance_retention=True,
+            )
+            logger.info(f"Applied {retention_mode} retention until {retain_until_date}")
+
+        return complete_response, version_id, retention_response
+
+    finally:
+        # Always clean up the temporary file and parts directory
+        try:
+            awscli_pod.exec_cmd_on_pod(f"rm -rf {parts_dir} {body_path}")
+            logger.debug(f"Cleaned up {parts_dir} and {body_path}")
+        except Exception as e:
+            logger.warning(f"Failed to clean up temporary multipart files: {e}")
+
+        # If upload wasn't completed, abort it
+        if not upload_completed:
+            try:
+                abort_multipart(mcg_obj, bucketname, object_key, upload_id)
+                logger.info(f"Aborted incomplete multipart upload {upload_id}")
+            except Exception as e:
+                logger.warning(f"Failed to abort multipart upload {upload_id}: {e}")
+
+
+def verify_retention_date(actual_date, expected_date, tolerance_seconds=86400):
+    """
+    Verify retention date is within tolerance of expected date.
+
+    Args:
+        actual_date (datetime): Actual retention date from API
+        expected_date (datetime): Expected retention date
+        tolerance_seconds (int): Tolerance in seconds (default 1 day for clock skew)
+
+    Returns:
+        bool: True if dates match within tolerance
+
+    Raises:
+        AssertionError: If dates differ beyond tolerance
+    """
+    diff = abs((actual_date - expected_date).total_seconds())
+
+    if diff > tolerance_seconds:
+        raise AssertionError(
+            f"Retention date mismatch: expected {expected_date}, "
+            f"got {actual_date} (diff: {diff}s, tolerance: {tolerance_seconds}s)"
+        )
+
+    logger.info(f"Retention date verified: {actual_date} matches {expected_date}")
+    return True
 
 
 def s3_io_create_delete(mcg_obj, awscli_pod, bucket_factory):
@@ -1890,6 +2546,64 @@ def write_random_objects_in_pod(io_pod, file_dir, amount, pattern="ObjKey-", bs=
     return obj_lst
 
 
+def start_background_object_upload(
+    mcg_obj, awscli_pod, bucket_name, origin_dir, size="1G", max_attempts=20
+):
+    """
+    Create a random object on the awscli pod and start uploading it to the given
+    bucket in the background.
+
+    Object creation reuses ``write_random_objects_in_pod``. The upload is run
+    directly rather than via ``sync_object_directory`` because this is meant for
+    scenarios that need two things that helper does not offer: a configurable
+    (here >2 minute) retry window - ``sync_object_directory`` always uses
+    ``craft_s3_command``'s default ~1 minute ``max_attempts`` - and a background,
+    non-blocking run so the caller can disrupt the cluster (e.g. kill a pod or
+    shut down a node) while the upload is in flight. ``aws s3 cp`` auto-switches
+    to a multipart upload for a file this size, and AWS_MAX_ATTEMPTS drives the
+    retry window (~1 minute per 8 attempts), so the default 20 attempts gives the
+    in-flight part uploads over 2 minutes to ride out a disruption.
+
+    The caller owns the returned executor and future: resolve the future with
+    ``future.result()`` to surface any upload error, and shut the executor down.
+
+    Args:
+        mcg_obj (MCG): MCG object holding the S3 credentials
+        awscli_pod (Pod): Pod running the AWS CLI tools
+        bucket_name (str): Bucket to upload the object to
+        origin_dir (str): Directory on the awscli pod to create the object in
+        size (str): Size of the object to create (``dd`` block size, e.g. ``"1G"``)
+        max_attempts (int): AWS CLI retry attempts for the upload
+
+    Returns:
+        tuple: ``(executor, future, object_key, local_path, s3_path)``
+
+    """
+    object_key = write_random_objects_in_pod(awscli_pod, origin_dir, amount=1, bs=size)[
+        0
+    ]
+    local_path = f"{origin_dir}/{object_key}"
+    s3_path = f"s3://{bucket_name}/{object_key}"
+    secrets = [
+        mcg_obj.access_key_id,
+        mcg_obj.access_key,
+        mcg_obj.s3_internal_endpoint,
+    ]
+    upload_cmd = craft_s3_command(
+        f"cp {local_path} {s3_path}", mcg_obj, max_attempts=max_attempts
+    )
+    executor = ThreadPoolExecutor(max_workers=1)
+    logger.info(f"Starting the background upload of {local_path} to {s3_path}")
+    future = executor.submit(
+        awscli_pod.exec_cmd_on_pod,
+        command=upload_cmd,
+        out_yaml_format=False,
+        secrets=secrets,
+        timeout=900,
+    )
+    return executor, future, object_key, local_path, s3_path
+
+
 def setup_base_objects(awscli_pod, original_dir, amount=2):
     """
     Creates a directory and populates it with random objects
@@ -2053,7 +2767,7 @@ def s3_get_object_acl(s3_obj, bucketname, object_key):
     return s3_obj.s3_client.get_object_acl(Bucket=bucketname, Key=object_key)
 
 
-def s3_head_object(s3_obj, bucketname, object_key, if_match=None):
+def s3_head_object(s3_obj, bucketname, object_key, if_match=None, **kwargs):
     """
     Boto3 client based head_object operation to retrieve only metadata
 
@@ -2063,6 +2777,8 @@ def s3_head_object(s3_obj, bucketname, object_key, if_match=None):
         object_key (str): Unique object Identifier for copied object
         if_match (str): Return the object only if its entity tag (ETag)
                         is the same as the one specified,
+        **kwargs: Additional boto3 head_object parameters, e.g.
+            ChecksumMode="ENABLED" to return the stored checksum
 
     Returns:
         dict : head object response
@@ -2070,10 +2786,38 @@ def s3_head_object(s3_obj, bucketname, object_key, if_match=None):
     """
     if if_match:
         return s3_obj.s3_client.head_object(
-            Bucket=bucketname, Key=object_key, IfMatch=if_match
+            Bucket=bucketname, Key=object_key, IfMatch=if_match, **kwargs
         )
     else:
-        return s3_obj.s3_client.head_object(Bucket=bucketname, Key=object_key)
+        return s3_obj.s3_client.head_object(Bucket=bucketname, Key=object_key, **kwargs)
+
+
+def s3_get_object_attributes(
+    s3_obj, bucketname, object_key, object_attributes, **kwargs
+):
+    """
+    Boto3 client based get_object_attributes operation to retrieve object
+    metadata such as checksum, ETag, size and part information.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucketname (str): Name of the bucket
+        object_key (str): Unique object Identifier
+        object_attributes (list): Attributes to return, e.g.
+            ["Checksum", "ObjectParts", "ObjectSize", "ETag", "StorageClass"]
+        **kwargs: Additional boto3 get_object_attributes parameters, e.g.
+            VersionId, MaxParts, PartNumberMarker
+
+    Returns:
+        dict : get object attributes response
+
+    """
+    return s3_obj.s3_client.get_object_attributes(
+        Bucket=bucketname,
+        Key=object_key,
+        ObjectAttributes=object_attributes,
+        **kwargs,
+    )
 
 
 def s3_head_bucket(s3_obj, bucketname):
@@ -2708,6 +3452,48 @@ def change_objects_creation_date_in_noobaa_db(
         "UPDATE objectmds "
         "SET data = jsonb_set(data, '{create_time}', "
         f"to_jsonb(to_timestamp({new_creation_time}))) "
+        "WHERE data->>'bucket' IN ( "
+        "SELECT _id "
+        "FROM buckets "
+        f"WHERE data->>'name' = '{bucket_name}')"
+    )
+    if object_keys:
+        psql_query += f" AND data->>'key' = ANY(ARRAY{object_keys})"
+    psql_query += ";"
+    exec_nb_db_query(psql_query)
+
+
+def remove_object_lock_from_objects_in_bucket(bucket_name, object_keys=[]):
+    """
+    Remove Object Lock settings from objects in the noobaa-db.
+
+    This function removes the lock_settings field from object metadata,
+    effectively disabling Object Lock retention and legal holds.
+    The operation is idempotent - it can be safely applied to objects
+    that don't have lock_settings without causing errors.
+
+    Args:
+        bucket_name (str): The name of the bucket where the objects reside
+        object_keys (list, optional): A list of object keys to remove lock
+            settings from. Note: If object_keys is empty, all objects in the
+            bucket will be modified.
+
+    Example usage:
+        # Remove Object Lock from all objects in a bucket (teardown cleanup)
+        remove_object_lock_from_objects_in_bucket("protected-bucket")
+
+        # Remove Object Lock from specific objects
+        remove_object_lock_from_objects_in_bucket("my-bucket", ["obj1", "obj2"])
+
+    Warning:
+        This bypasses S3 Object Lock immutability guarantees. Use only for
+        test cleanup or emergency situations. COMPLIANCE retention in AWS S3
+        cannot be bypassed this way - this is NooBaa-specific behavior.
+
+    """
+    psql_query = (
+        "UPDATE objectmds "
+        "SET data = data - 'lock_settings' "
         "WHERE data->>'bucket' IN ( "
         "SELECT _id "
         "FROM buckets "
@@ -3433,6 +4219,43 @@ def create_s3client_from_assume_role_creds(mcg_obj, assume_role_creds):
     return assumed_s3_resource.meta.client
 
 
+def run_s3_ops_in_parallel(operations, max_workers=None):
+    """
+    Run S3 operations concurrently and collect the outcome of each of them,
+    including the ones that raised an exception. Useful for race-condition
+    testing, where some of the operations are expected to fail.
+
+    Args:
+        operations (list): Zero-argument callables to run concurrently,
+            e.g. functools.partial(s3_put_object, s3_obj, bucket, key, data)
+        max_workers (int): Max number of threads. Defaults to the number
+            of operations, so that all of them start at about the same time
+
+    Returns:
+        list: A (result, exception) tuple per operation, in the same order
+            as the operations. result is None if the operation raised
+            and exception is None if it succeeded
+
+    """
+    if not operations:
+        return []
+
+    outcomes = [None] * len(operations)
+    with ThreadPoolExecutor(max_workers=max_workers or len(operations)) as executor:
+        future_to_index = {
+            executor.submit(operation): index
+            for index, operation in enumerate(operations)
+        }
+        for future in as_completed(future_to_index):
+            index = future_to_index[future]
+            try:
+                outcomes[index] = (future.result(), None)
+            except Exception as e:
+                logger.debug(f"Parallel operation {index} raised: {e}")
+                outcomes[index] = (None, e)
+    return outcomes
+
+
 def put_bucket_versioning_via_awscli(
     mcg_obj, awscli_pod, bucket_name, status="Enabled"
 ):
@@ -3776,18 +4599,39 @@ def get_noobaa_bucket_replication_metrics_in_prometheus(
     query = f"{metric_name} {{bucket_name='{bucket_name}'}}"
     api = PrometheusAPI(threading_lock=threading_lock)
     logger.info(f"Prometheus query: {query}")
-    resp = api.get("query", payload={"query": query}, timeout=1200)
 
-    if resp.ok:
+    def _query_metric():
+        """
+        Query Prometheus API and extract metric results.
+
+        Returns:
+            list: The result list from Prometheus response (may be empty)
+
+        Raises:
+            Exception: If the Prometheus query fails (non-200 response)
+        """
+        resp = api.get("query", payload={"query": query}, timeout=1200)
+        if not resp.ok:
+            raise Exception(
+                f"Failed to query Prometheus for metric {metric_name}: {resp.text}"
+            )
         logger.info(f"Prometheus response: {resp.text}")
-        metrics_output = json.loads(resp.text)
-        got_metrics_value = int(metrics_output["data"]["result"][0]["value"][1])
-        logger.info(f"Metrics {metric_name} : {got_metrics_value}")
-        return got_metrics_value
-    else:
-        raise Exception(
-            f"Failed to query Prometheus for metric {metric_name}: {resp.text}"
+        return json.loads(resp.text)["data"]["result"]
+
+    # Prometheus returns an empty result until it scrapes the bucket's series
+    try:
+        for result in TimeoutSampler(timeout=300, sleep=15, func=_query_metric):
+            if result:
+                break
+    except TimeoutExpiredError:
+        raise UnexpectedBehaviour(
+            f"Prometheus returned no data for metric {metric_name} "
+            f"of bucket {bucket_name}"
         )
+
+    got_metrics_value = int(result[0]["value"][1])
+    logger.info(f"Metrics {metric_name} : {got_metrics_value}")
+    return got_metrics_value
 
 
 def get_bucket_mode(mcg_obj, bucket_name):
@@ -3946,3 +4790,139 @@ def assert_store_phase_and_mode(
             f"{expected_mode} within {timeout}s"
         )
         raise
+
+
+def restore_archived_object(
+    s3_obj,
+    nsfs_obj,
+    bucketname,
+    object_key,
+    days=1,
+    restore_timeout=300,
+    ongoing_timeout=120,
+    completion_timeout=600,
+):
+    """
+    Restore an archived (DEEP_ARCHIVE/GLACIER) object and wait until it is readable.
+
+    Initiates RestoreObject - retrying while the object's archive or transition
+    source data is still pending reclaim, which briefly blocks a restore - then
+    waits for the restore to be reported as ongoing, simulates the NSFS tape recall
+    via nsfs_simulate_archive_restore, and waits for the restore to complete.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        nsfs_obj (NSFS): The NSFS object backing the archive target
+        bucketname (str): Name of the bucket
+        object_key (str): The object key to restore
+        days (int): Number of days the restored copy should remain available
+        restore_timeout (int): Timeout in seconds for RestoreObject to be accepted
+        ongoing_timeout (int): Timeout in seconds for the restore to become ongoing
+        completion_timeout (int): Timeout in seconds for the restore to complete
+
+    Returns:
+        str: The completed Restore response header
+            (contains ongoing-request="false" and an expiry-date)
+
+    """
+    logger.info(f"Restoring archived object '{object_key}' for {days} day(s)")
+
+    def _initiate_restore():
+        """
+        Call RestoreObject, treating an already-ongoing restore as accepted.
+
+        For a deep-archive object NooBaa raises RestoreAlreadyInProgress (HTTP
+        409) while a restore is ongoing, which means the restore is already
+        running, so proceed to polling. Other errors (for example the archive or
+        transition source data still pending reclaim, which briefly blocks a
+        restore) propagate so the TimeoutSampler retries.
+        """
+        try:
+            resp = s3_restore_object(s3_obj, bucketname, object_key, days=days)
+        except boto3exception.ClientError as ex:
+            if ex.response["Error"]["Code"] == "RestoreAlreadyInProgress":
+                return True
+            raise
+        # 202: restore initiated; 200: object already restored (active copy).
+        return resp["ResponseMetadata"]["HTTPStatusCode"] in (200, 202)
+
+    for accepted in TimeoutSampler(restore_timeout, 15, _initiate_restore):
+        if accepted:
+            break
+
+    # Wait for the restore to be reported as ongoing before simulating the tape
+    # recall (the NSFS restore-request xattr must exist for the simulation to run).
+    # If the restore already completed (fast path), return without simulating.
+    for head_resp in TimeoutSampler(
+        ongoing_timeout,
+        5,
+        s3_head_object,
+        s3_obj=s3_obj,
+        bucketname=bucketname,
+        object_key=object_key,
+    ):
+        restore_header = head_resp.get("Restore", "")
+        if 'ongoing-request="false"' in restore_header:
+            logger.info(
+                f"Restore of '{object_key}' already complete: {restore_header!r}"
+            )
+            return restore_header
+        if 'ongoing-request="true"' in restore_header:
+            break
+
+    nsfs_simulate_archive_restore(nsfs_obj, object_key, days)
+
+    for head_resp in TimeoutSampler(
+        completion_timeout,
+        20,
+        s3_head_object,
+        s3_obj=s3_obj,
+        bucketname=bucketname,
+        object_key=object_key,
+    ):
+        restore_header = head_resp.get("Restore", "")
+        if 'ongoing-request="false"' in restore_header:
+            logger.info(f"Restore of '{object_key}' completed: {restore_header!r}")
+            return restore_header
+
+
+def wait_for_mcg_namespacestore_not_in_use(
+    mcg_obj, namespacestore_name, timeout=600, interval=10
+):
+    """
+    Wait until a NamespaceStore is no longer reported as IN_USE by NooBaa.
+
+    read_namespace_resource reports ``undeletable='IN_USE'`` while any bucket
+    still references the store. A deep-archive bucket keeps referencing its
+    archive store until the bucket is fully removed, which only happens once the
+    asynchronous deep-archive backend copies are reclaimed (using the archive
+    account's credentials). Once reclaim completes and the bucket is gone,
+    ``undeletable`` clears, which is the authoritative signal that the store is
+    safe to delete.
+
+    Args:
+        mcg_obj (MCG): An MCG object with management API (RPC) access
+        namespacestore_name (str): Name of the NamespaceStore to wait on
+        timeout (int): Maximum time to wait, in seconds
+        interval (int): Polling interval, in seconds
+
+    Raises:
+        TimeoutExpiredError: If the store is still IN_USE within timeout
+
+    """
+
+    def _is_in_use():
+        resp = mcg_obj.send_rpc_query(
+            "pool_api",
+            "read_namespace_resource",
+            params={"name": namespacestore_name},
+        )
+        return resp.json()["reply"].get("undeletable") == "IN_USE"
+
+    logger.info(
+        f"Waiting for namespacestore '{namespacestore_name}' to no longer be IN_USE"
+    )
+    for in_use in TimeoutSampler(timeout, interval, _is_in_use):
+        if not in_use:
+            logger.info(f"Namespacestore '{namespacestore_name}' is no longer IN_USE")
+            return

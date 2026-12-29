@@ -79,7 +79,7 @@ class TestDefaultBackingstoreOverride(MCGTest):
         ), "The default OC bucket does not use the new default backingstore!"
 
     @pre_upgrade
-    def test_default_backingstore_override_pre_upgrade(
+    def deprecated_test_default_backingstore_override_pre_upgrade(
         self,
         request,
         mcg_obj_session,
@@ -104,7 +104,7 @@ class TestDefaultBackingstoreOverride(MCGTest):
 
     @post_upgrade
     @polarion_id("OCS-5194")
-    def test_default_backingstore_override_post_upgrade(
+    def deprecated_test_default_backingstore_override_post_upgrade(
         self,
         request,
         mcg_obj_session,

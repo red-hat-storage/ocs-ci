@@ -3,10 +3,8 @@ All ACM related deployment classes and functions should go here.
 
 """
 
-import json
 import os
 import logging
-import subprocess
 import tempfile
 import shutil
 import requests
@@ -15,11 +13,12 @@ import semantic_version
 import platform
 
 from ocs_ci.framework import config
-from ocs_ci.ocs import constants
+from ocs_ci.ocs import constants, ocp
 from ocs_ci.ocs.exceptions import (
     CommandFailed,
     DRPrimaryNotFoundException,
     SubctlDownloadFailed,
+    UnexpectedDeploymentConfiguration,
     UnsupportedPlatformError,
 )
 from ocs_ci.utility import templating
@@ -32,15 +31,11 @@ from ocs_ci.utility.ibmcloud import (
     is_ibm_platform,
 )
 from ocs_ci.utility.retry import retry
-from ocs_ci.ocs.ocp import OCP
 from ocs_ci.utility.utils import (
-    exec_cmd,
     run_cmd,
     run_cmd_interactive,
-    TimeoutSampler,
     wait_for_machineconfigpool_status,
 )
-from ocs_ci.deployment.helpers.hypershift_base import is_hosted_cluster
 from ocs_ci.ocs.node import get_typed_worker_nodes, label_nodes, get_worker_nodes
 
 logger = logging.getLogger(__name__)
@@ -112,8 +107,135 @@ class Submariner(object):
     def deploy_upstream(self):
         self.submariner_configure_upstream()
 
+    def is_submariner_installed(self, target_clusters):
+        """
+        Check via CLI whether submariner is already installed on the target managed clusters.
+
+        Args:
+            target_clusters (list): List of cluster config objects for the target managed clusters.
+
+        Returns:
+            bool: True if submariner is installed and valid on all target clusters, False if installed on none.
+
+        Raises:
+            UnexpectedDeploymentConfiguration: If submariner state is mismatched across clusters,
+                if ManagedClusterSets do not match, or if a ManagedCluster resource is missing.
+        """
+        logger.info(
+            f"Checking via CLI if Submariner is already installed on target clusters: "
+            f"{[c.ENV_DATA['cluster_name'] for c in target_clusters]}"
+        )
+        installed_clusters = []
+        missing_clusters = []
+        cluster_set_map = {}
+
+        for cluster in target_clusters:
+            cluster_name = cluster.ENV_DATA["cluster_name"]
+            is_hosted = cluster.MULTICLUSTER.get("is_hosted", False)
+            acm_cluster_name = (
+                f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-{cluster_name}"
+                if is_hosted
+                else cluster_name
+            )
+            mc_obj = ocp.OCP(
+                kind=constants.ACM_MANAGEDCLUSTER,
+                resource_name=acm_cluster_name,
+            )
+            mc_data = mc_obj.get(dont_raise=True)
+            if not mc_data:
+                raise UnexpectedDeploymentConfiguration(
+                    f"ManagedCluster resource '{acm_cluster_name}' not found on ACM hub"
+                )
+
+            labels = mc_data.get("metadata", {}).get("labels", {})
+            cluster_set = labels.get(constants.ACM_CLUSTERSET_LABEL)
+            cluster_set_map[acm_cluster_name] = cluster_set
+
+            # Check for submariner feature label on ManagedCluster
+            submariner_feature = labels.get(
+                "feature.open-cluster-management.io/addon-submariner"
+            )
+
+            # Check for ManagedClusterAddOn 'submariner' in the managed cluster namespace on ACM hub
+            addon_obj = ocp.OCP(
+                kind=constants.ACM_MANAGEDCLUSTER_ADDONS,
+                namespace=acm_cluster_name,
+                resource_name="submariner",
+            )
+            addon_data = addon_obj.get(dont_raise=True)
+
+            addon_available = any(
+                c.get("type") == "Available" and c.get("status") == "True"
+                for c in (
+                    addon_data.get("status", {}).get("conditions", [])
+                    if addon_data
+                    else []
+                )
+            )
+
+            if submariner_feature == "available" or addon_available:
+                logger.info(
+                    f"Submariner addon detected on ManagedCluster '{acm_cluster_name}' "
+                    f"(feature label: {submariner_feature}, clusterset: {cluster_set})"
+                )
+                installed_clusters.append(acm_cluster_name)
+            else:
+                logger.info(
+                    f"Submariner addon not detected on ManagedCluster '{acm_cluster_name}'"
+                )
+                missing_clusters.append(acm_cluster_name)
+
+        if installed_clusters and missing_clusters:
+            raise UnexpectedDeploymentConfiguration(
+                f"Submariner is only installed on {installed_clusters} but missing on {missing_clusters}. "
+                f"Submariner must be installed on all target managed clusters or none."
+            )
+
+        if len(installed_clusters) == len(target_clusters):
+            # Both (all) target managed clusters have submariner installed.
+            # Verify they are bound to the same ManagedClusterSet.
+            cluster_sets = set(cluster_set_map.values())
+            if None in cluster_sets or not cluster_sets:
+                raise UnexpectedDeploymentConfiguration(
+                    f"Target clusters have Submariner installed but missing "
+                    f"'{constants.ACM_CLUSTERSET_LABEL}' label: {cluster_set_map}"
+                )
+            if len(cluster_sets) > 1:
+                raise UnexpectedDeploymentConfiguration(
+                    f"Target clusters are not in the same ManagedClusterSet: {cluster_set_map}. "
+                    f"Both managed clusters must belong to the same ManagedClusterSet."
+                )
+            logger.info(
+                f"Submariner is already installed on all target clusters {installed_clusters} "
+                f"under ManagedClusterSet '{cluster_sets.pop()}'. Skipping deployment."
+            )
+            return True
+
+        logger.info(
+            "Submariner is not installed on any target clusters. Proceeding with deployment."
+        )
+        return False
+
     def deploy_downstream(self):
         config.switch_acm_ctx()
+
+        dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
+        if dr_cluster_relations:
+            dr_cluster_names = dr_cluster_relations[0]
+            cluster_configs = [
+                cluster
+                for cluster in config.clusters
+                if cluster.ENV_DATA["cluster_name"] in dr_cluster_names
+            ]
+        else:
+            cluster_configs = get_non_acm_cluster_config()
+
+        if self.is_submariner_installed(cluster_configs):
+            logger.info(
+                "Submariner is already installed and verified. Skipping downstream deployment."
+            )
+            return
+
         # Get the Selenium driver obj after logging in to ACM
         # Using import here, to avoid partly circular import
         from ocs_ci.ocs.acm.acm import AcmAddClusters, login_to_acm
@@ -122,19 +244,6 @@ class Submariner(object):
         acm_obj = AcmAddClusters()
         if self.submariner_release_type == "unreleased":
             old_ctx = config.cur_index
-            dr_cluster_relations = config.MULTICLUSTER.get("dr_cluster_relations", [])
-            # The dr_cluster_relations is expected to have only 1 pair for deployment, else,
-            # the first pair will be considered. This is mainly applicable for client cluster RDR pairs
-            # in multiclient configuration and provider cluster contexts will also be present.
-            if dr_cluster_relations:
-                dr_cluster_names = dr_cluster_relations[0]
-                cluster_configs = [
-                    cluster
-                    for cluster in config.clusters
-                    if cluster.ENV_DATA["cluster_name"] in dr_cluster_names
-                ]
-            else:
-                cluster_configs = get_non_acm_cluster_config()
             for cluster in cluster_configs:
                 # TODO: Skip if hosted cluster only
                 if cluster.ENV_DATA.get("cluster_type").lower() == constants.HCI_CLIENT:
@@ -194,137 +303,7 @@ class Submariner(object):
         else:
             acm_obj.install_submariner_ui(globalnet=global_net)
 
-        # TODO  Remove after submariner 0.24.1
-        self.override_submariner_routeagent_image()
-
         acm_obj.submariner_validation_ui()
-
-    def override_submariner_routeagent_image(self):
-        """
-        Workaround for submariner issue #4124: override the routeagent image on
-        each managed cluster via the SubmarinerConfig on the hub.
-
-        For every non-ACM cluster:
-          1. Switch to the hub context and patch the SubmarinerConfig
-             (namespace = cluster_name, resource_name = "submariner") with the
-             routeagent image override.
-          2. Switch to the managed cluster context and wait for the
-             routeagent DaemonSet rollout to complete.
-
-        TODO: Remove after submariner 0.24.1
-        """
-        routeagent_image = "quay.io/yboaron/submariner-route-agent:dev-20260811"
-        logger.info(
-            f"[submariner#4124 WA] Overriding routeagent image to {routeagent_image}"
-        )
-        restore_index = config.cur_index
-
-        try:
-            for cluster in get_non_acm_cluster_config():
-                cluster_name = cluster.ENV_DATA["cluster_name"]
-                if is_hosted_cluster(cluster_name):
-                    cluster_name = (
-                        f"{constants.HYPERSHIFT_ADDON_DISCOVERYPREFIX}-{cluster_name}"
-                    )
-                cluster_index = cluster.MULTICLUSTER["multicluster_index"]
-
-                # 1. Switch to hub and patch the SubmarinerConfig for this cluster
-                config.switch_acm_ctx()
-                submariner_config = OCP(
-                    kind=constants.SUBMARINERCONFIG,
-                    namespace=cluster_name,
-                    resource_name="submariner",
-                )
-                if not submariner_config.check_resource_existence(
-                    timeout=10, should_exist=True
-                ):
-                    logger.warning(
-                        f"SubmarinerConfig 'submariner' not found in namespace '{cluster_name}' "
-                        f"on hub; skipping routeagent override for cluster '{cluster_name}'"
-                    )
-                    continue
-
-                patch_params = (
-                    f'{{"spec":{{"imagePullSpecs":{{"submarinerRouteAgentImagePullSpec":'
-                    f'"{routeagent_image}"}}}}}}'
-                )
-                submariner_config.patch(
-                    params=patch_params,
-                    format_type="merge",
-                )
-                logger.info(
-                    f"Patched SubmarinerConfig for cluster '{cluster_name}' "
-                    f"with routeagent image '{routeagent_image}'"
-                )
-                # 2. Switch to the managed cluster, wait for DaemonSet image update, then rollout
-                config.switch_ctx(cluster_index)
-                kubeconfig = cluster.RUN["kubeconfig"]
-
-                # Wait for ACM to reconcile the image into the DaemonSet spec.
-                # sleep=30 means the first poll happens after 30s (giving ACM time to start
-                # reconciling) and repeats every 30s if the image is not yet updated.
-                # (both main container and init container must reflect the new image)
-                logger.info(
-                    f"Waiting for submariner-routeagent DaemonSet on cluster '{cluster_name}' "
-                    f"to reflect image '{routeagent_image}'"
-                )
-                image_updated = False
-                for ds_data in TimeoutSampler(
-                    timeout=300,
-                    sleep=30,
-                    func=exec_cmd,
-                    cmd=(
-                        f"oc --kubeconfig {kubeconfig} get daemonset submariner-routeagent "
-                        f"-n {constants.SUBMARINER_OPERATOR_NAMESPACE} -o json"
-                    ),
-                ):
-                    if ds_data is None:
-                        continue
-                    ds = json.loads(ds_data.stdout)
-                    containers = ds["spec"]["template"]["spec"].get("containers", [])
-                    init_containers = ds["spec"]["template"]["spec"].get(
-                        "initContainers", []
-                    )
-                    all_images = [c["image"] for c in containers + init_containers]
-                    if all(img == routeagent_image for img in all_images):
-                        logger.info(
-                            f"DaemonSet image updated on cluster '{cluster_name}'"
-                        )
-                        image_updated = True
-                        break
-
-                if not image_updated:
-                    logger.warning(
-                        f"DaemonSet image not updated within timeout on cluster '{cluster_name}'; "
-                        "skipping rollout check"
-                    )
-                    continue
-
-                # Wait for rollout to complete with retry (tries=3, 30s initial delay, backoff=2)
-                rollout_cmd = (
-                    f"oc --kubeconfig {kubeconfig} rollout status "
-                    f"daemonset/submariner-routeagent "
-                    f"-n {constants.SUBMARINER_OPERATOR_NAMESPACE} --timeout=120s"
-                )
-
-                @retry(
-                    (CommandFailed, subprocess.TimeoutExpired),
-                    tries=3,
-                    delay=30,
-                    backoff=2,
-                )
-                def _run_rollout():
-                    exec_cmd(rollout_cmd)
-
-                try:
-                    _run_rollout()
-                except (CommandFailed, subprocess.TimeoutExpired) as e:
-                    logger.warning(
-                        f"Routeagent rollout did not complete after retries on cluster "
-                        f"'{cluster_name}': {e}; continuing"
-                    )
-        finally:
-            config.switch_ctx(restore_index)
 
     def create_acm_brew_idms(self):
         """

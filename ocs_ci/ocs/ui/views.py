@@ -4,7 +4,6 @@ from ocs_ci.framework import config
 from ocs_ci.ocs import constants
 from ocs_ci.utility.utils import get_ocp_version
 
-
 logger = logging.getLogger(__name__)
 
 osd_sizes = ("512", "2048", "4096", "0.5 TiB", "1 TiB", "2 TiB", "4 TiB", "8 TiB")
@@ -518,14 +517,14 @@ generic_locators = {
         'button[id="confirm-action"],button[data-test="delete-action"]',
         By.CSS_SELECTOR,
     ),
-    "confirm_dilog_input": ("//input[@placeholder='{}']", By.XPATH),
+    "confirm_dilog_input": ("//*[@role='dialog']//input", By.XPATH),
     "confirm_delete_resource": (
-        "//button[contains(normalize-space(), 'Delete')]",
+        "//*[@role='dialog']//button[normalize-space(.)='Delete']",
         By.XPATH,
     ),
     "cancel_delete_resource": (
-        "//button[contains(normalize-space(), 'Cancel')]",
-        By.XPATH,
+        'button[data-test="cancel-action"]',
+        By.CSS_SELECTOR,
     ),
     "close_dialog": ("button[aria-label='Close']", By.XPATH),
     "submit_form": ('button[type="submit"]', By.CSS_SELECTOR),
@@ -597,6 +596,33 @@ generic_locators = {
     "blockpool_name": ("//a[text()='{}']", By.XPATH),
     "openshift-operators": (
         "//a[@data-test-operator-row='ODF Multicluster Orchestrator']"
+    ),
+    "error_boundary_test": ("[data-test='error-boundary']", By.CSS_SELECTOR),
+    "error_boundary_test_id": ("[data-test-id='error-boundary']", By.CSS_SELECTOR),
+    "co_error_boundary": (".co-error-boundary", By.CSS_SELECTOR),
+    "error_boundary_test_contains": (
+        "[data-test*='error-boundary']",
+        By.CSS_SELECTOR,
+    ),
+    "empty_state_danger": (
+        "[class*='empty-state--danger'], [class*='empty-state'][class*='danger']",
+        By.CSS_SELECTOR,
+    ),
+    "toast_alert_group": (
+        "[data-test='toast-notifications'], [class*='c-alert-group'][class*='m-toast']",
+        By.CSS_SELECTOR,
+    ),
+    "toast_alert": (
+        "[class*='c-alert']:not([class*='c-alert__'])",
+        By.CSS_SELECTOR,
+    ),
+    "toast_alert_title": (
+        "[class*='c-alert__title']",
+        By.CSS_SELECTOR,
+    ),
+    "toast_alert_description": (
+        "[class*='c-alert__description']",
+        By.CSS_SELECTOR,
     ),
 }
 
@@ -694,7 +720,8 @@ obc = {
         By.XPATH,
     ),
     "obc_menu_name": (
-        "//a[normalize-space()='Object Bucket Claims'] | //span[normalize-space()='Object Bucket Claims']/..",
+        "//*[@data-test='horizontal-link-Object Bucket Claims']"
+        " | //a[normalize-space()='Object Bucket Claims']",
         By.XPATH,
     ),
     "storageclass_dropdown": ("sc-dropdown", By.ID),
@@ -721,11 +748,16 @@ obc = {
         By.CSS_SELECTOR,
     ),
     "namespace_store_name": ('input[id="ns-name"]', By.CSS_SELECTOR),
+    # generated with AI Fallback
     "namespace_store_provider": (
-        "//div[@data-test='namespacestore-provider']//button",
+        "//button[@data-test='namespacestore-provider'] | //div[@data-test='namespacestore-provider']//button",
         By.XPATH,
     ),
-    "namespace_store_filesystem": ("//li[@id='Filesystem']", By.XPATH),
+    # generated with AI Fallback
+    "namespace_store_filesystem": (
+        "//button[@id='Filesystem'] | //li[@id='Filesystem']",
+        By.XPATH,
+    ),
     "namespace_store_pvc_expand": ("//div[@id='pvc-name']//button", By.XPATH),
     "namespace_store_folder": ('input[id="folder-name"]', By.CSS_SELECTOR),
     "namespace_store_create_item": (
@@ -975,6 +1007,7 @@ page_nav = {
     "volumesnapshots_page": ("VolumeSnapshots", By.LINK_TEXT),
     "volumesnapshotclasses_page": ("VolumeSnapshotClasses", By.LINK_TEXT),
     "volumesnapshotcontents_page": ("VolumeSnapshotContents", By.LINK_TEXT),
+    "volumeattributesclasses_page": ("VolumeAttributesClasses", By.LINK_TEXT),
     "buckets_tab": (
         "//a[normalize-space()='Object Buckets'] "
         "| //span[normalize-space()='Object Buckets']/.. "
@@ -1117,6 +1150,34 @@ SCALE_DASHBOARD_LOCATORS = {
         "//td[@data-label='Status' or position()=2]"
         "[text()='Healthy' or text()='OK' or text()='Connected'"
         " or .//*[text()='Healthy' or text()='OK' or text()='Connected']]",
+        By.XPATH,
+    ),
+}
+
+fusion_access_storage_cluster = {
+    "fusion_access_for_san_nav": (
+        "//a[normalize-space()='Fusion Access for SAN']",
+        By.XPATH,
+    ),
+    "create_storage_cluster_btn": (
+        "//button[normalize-space()='Create storage cluster']",
+        By.XPATH,
+    ),
+    "node_row_checkboxes": (
+        "//tbody//tr//input[@type='checkbox' and contains(@id,'node-')]",
+        By.XPATH,
+    ),
+    "nodes_selected_summary": (
+        "//*[contains(text(), 'nodes were selected')]",
+        By.XPATH,
+    ),
+    "nodes_selected_with_disks": (
+        "//*[contains(text(), 'nodes were selected') "
+        "and not(contains(text(), 'sharing 0 disks'))]",
+        By.XPATH,
+    ),
+    "submit_create_storage_cluster_btn": (
+        "//button[normalize-space()='Create storage cluster']",
         By.XPATH,
     ),
 }
@@ -1956,6 +2017,94 @@ acm_configuration_4_22 = {
     ),
 }
 
+acm_configuration_5_0 = {
+    "dr-policies-tab": ("a[data-test='horizontal-link-Policies']", By.CSS_SELECTOR),
+    "dr-create-policy-btn": ("//button[.//span[text()='Create DRPolicy']]", By.XPATH),
+    "dr-cluster-checkbox": (
+        "//tr[.//td[@data-label='Managed Cluster'][normalize-space(.)='{0}']]//input[@type='checkbox']",
+        By.XPATH,
+    ),
+    "dr-prerequisites-met": (
+        "//h4[contains(text(),'All disaster recovery prerequisites met')]",
+        By.XPATH,
+    ),
+    "dr-submariner-healthy": (
+        "//span[@data-test='status-text'][contains(text(),'Submariner is healthy')]",
+        By.XPATH,
+    ),
+    "dr-globalnet-enabled": (
+        "//*[contains(text(),'Globalnet')]/following-sibling::*//*[contains(text(),'Enabled')]",
+        By.XPATH,
+    ),
+    "dr-policy-name-input": (
+        "//input[contains(@id,'policy-name')]",
+        By.XPATH,
+    ),
+    "dr-replication-interval-input": (
+        "//input[@type='number' and ancestor::*[contains(.,'Replication interval')]]",
+        By.XPATH,
+    ),
+    "dr-review-cluster-pair-configured": (
+        "//span[@data-test='status-text'][contains(.,'Configured')]",
+        By.XPATH,
+    ),
+    "dr-back-btn": ("//button[.//span[text()='Back']]", By.XPATH),
+    "dr-create-btn": ("//button[.//span[text()='Create']]", By.XPATH),
+    "dr-cancel-btn": ("//button[.//span[text()='Cancel']]", By.XPATH),
+    "dr-pairing-in-progress": (
+        "//h2[contains(text(),'Cluster pairing in progress')]",
+        By.XPATH,
+    ),
+    "dr-clusters-paired-success": (
+        "//h2[contains(text(),'Clusters paired successfully')]",
+        By.XPATH,
+    ),
+    "dr-view-policy-btn": ("//button[.//span[text()='View policy']]", By.XPATH),
+    "dr-close-btn": ("//button[.//span[text()='Close']]", By.XPATH),
+    "dr-policy-row-name": (
+        "//td[@data-label='name'][normalize-space(.)='{0}']",
+        By.XPATH,
+    ),
+    "dr-policy-status-validated": (
+        "//tr[.//td[@data-label='name'][normalize-space(.)='{0}']]"
+        "//td[@data-label='status'][normalize-space(.)='Validated']",
+        By.XPATH,
+    ),
+    "protected-applications-tab": (
+        "//a[@data-test-id='horizontal-link-Protected applications']",
+        By.XPATH,
+    ),
+    "protected-app-select-all-checkbox": (
+        "//input[@name='bulk-select-checkbox' and @aria-label='Select all']",
+        By.XPATH,
+    ),
+    "protected-app-selected-count": (
+        "//span[@id='bulk-select-checkbox' and contains(normalize-space(.), 'selected')]",
+        By.XPATH,
+    ),
+    "protected-app-failover-relocate-btn": (
+        "//button[normalize-space()='Failover/Relocate']",
+        By.XPATH,
+    ),
+    "batch-failover-relocate-modal": (
+        "//div[@role='dialog'][.//*[contains(normalize-space(.), "
+        "'Failover or relocate selected applications')]]",
+        By.XPATH,
+    ),
+    "batch-failover-option": (
+        "//div[@role='dialog']//label[@for='selectable-action-failover']",
+        By.XPATH,
+    ),
+    "batch-relocate-option": (
+        "//div[@role='dialog']//label[@for='selectable-action-relocate']",
+        By.XPATH,
+    ),
+    "batch-action-initiate-btn": (
+        "button[data-test-id='modal-initiate-action']",
+        By.CSS_SELECTOR,
+    ),
+}
+
 add_capacity = {
     "ocs_operator": (
         'a[data-test-operator-row="OpenShift Container Storage"]',
@@ -1975,6 +2124,10 @@ add_capacity = {
     ),
     "kebab_storage_cluster": ("//button[@data-test-id='kebab-button']", By.XPATH),
     "add_capacity_button": ('button[data-test-action="Add Capacity"]', By.CSS_SELECTOR),
+    "storage_cluster_add_capacity": (
+        "//button[@id='ADD_CAPACITY'] | //button[normalize-space()='Add Capacity']",
+        By.XPATH,
+    ),
     "select_sc_add_capacity": (
         'button[data-test="add-cap-sc-dropdown"]',
         By.CSS_SELECTOR,
@@ -2005,6 +2158,30 @@ attach_storage = {
     "replication_3": ("//button[contains(., '3-way Replication')]", By.XPATH),
     "new_sc_name_input": ("attach-storage-storageclass-name", By.ID),
     "confirm_action_btn": ('[data-test-id="confirm-action"]', By.CSS_SELECTOR),
+    "edit_annotations_menu_item": (
+        "//button[@role='menuitem' and normalize-space()='Edit annotations']",
+        By.XPATH,
+    ),
+    "annotation_key_input": (
+        'input[data-test="pairs-list-name"]',
+        By.CSS_SELECTOR,
+    ),
+    "annotation_value_input": (
+        'input[data-test="pairs-list-value"]',
+        By.CSS_SELECTOR,
+    ),
+    "annotation_add_row_btn": (
+        'button[data-test="add-button"]',
+        By.CSS_SELECTOR,
+    ),
+    "annotation_save_btn": (
+        "//button[normalize-space(.)='Save']",
+        By.XPATH,
+    ),
+    "annotation_alert_description": (
+        "//div[contains(@class, 'c-alert__description')]",
+        By.XPATH,
+    ),
 }
 
 add_capacity_4_11 = {
@@ -2084,7 +2261,11 @@ block_pool = {
     "pool_type_block": ("type-block", By.ID),
     "first_select_replica": ('button[data-test="replica-dropdown"]', By.CSS_SELECTOR),
     "second_select_replica_2": ("//button[text()='2-way Replication']", By.XPATH),
-    "second_select_replica_3": ("//button[text()='3-way Replication']", By.XPATH),
+    # generated with AI Fallback
+    "second_select_replica_3": (
+        "//button[@role='menuitem' and .//span[text()='3-way Replication']] | //button[text()='3-way Replication']",
+        By.XPATH,
+    ),
     "conpression_checkbox": (
         'input[data-test="compression-checkbox"]',
         By.CSS_SELECTOR,
@@ -2098,7 +2279,11 @@ block_pool = {
         "//a[normalize-space()='Edit labels'] | //button[@id='Edit Labels']",
         By.XPATH,
     ),
-    "edit_labels_of_pool_input": ("#tags-input", By.TAG_NAME),
+    # generated with AI Fallback
+    "edit_labels_of_pool_input": (
+        "//input[@data-test='tags-input'] | //*[@id='tags-input']",
+        By.XPATH,
+    ),
     "invalid_label_name_note_edit_label_pool": (
         "//h4[contains(@class, 'c-alert__title')]",
         By.XPATH,
@@ -2170,6 +2355,11 @@ block_pool_4_22 = {
     "pool_replicas_all_in_list": (
         'span[data-test$="-replicas"]',
         By.CSS_SELECTOR,
+    ),
+    "block_pool_replica": (
+        "//dt[normalize-space()='Data protection policy']"
+        "/following-sibling::dd[@data-test='detail-item-value']",
+        By.XPATH,
     ),
 }
 
@@ -2805,7 +2995,7 @@ validation_4_21 = {
         By.XPATH,
     ),
     "issue_table_checkbox": (
-        "//input[@name='check-all']",
+        "//input[@id='select-all' or @name='check-all']",
         By.XPATH,
     ),
     "silence_alerts": (
@@ -2996,6 +3186,67 @@ validation_4_22 = {
     "cephfs_subvolume_all_row_values": (
         f"//div[contains(text(),'{constants.CEPHFS_SUBVOLUME_METRICS_CARD_TITLE}')]"
         "/following::table[1]/tbody/tr/td[@data-label='{0}']",
+        By.XPATH,
+    ),
+}
+
+validation_5_0 = {
+    "volume_health_card": (
+        "//div[@data-test='odf-volume-health-card']",
+        By.XPATH,
+    ),
+    "volume_health_namespace_dropdown": (
+        "//div[@data-test='odf-volume-health-card']"
+        "//button[@data-test='odf-volume-health-card-namespace-dropdown']",
+        By.XPATH,
+    ),
+    "volume_health_success_icon": (
+        "[data-test='odf-volume-health-card'] svg[data-test='success-icon']",
+        By.CSS_SELECTOR,
+    ),
+    "volume_health_no_issues_text": (
+        "//div[@data-test='odf-volume-health-card']"
+        "//*[contains(@class, 'empty-state__title-text')]",
+        By.XPATH,
+    ),
+    "volume_health_view_all_pvcs_link": (
+        "//div[@data-test='odf-volume-health-card']"
+        "//a[contains(@href, 'persistentvolumeclaims')]",
+        By.XPATH,
+    ),
+    "volume_health_attention_text": (
+        "//div[@data-test='odf-volume-health-card']"
+        "//*[contains(normalize-space(.), 'need attention')]",
+        By.XPATH,
+    ),
+    "volume_health_table_rows": (
+        "//div[@data-test='odf-volume-health-card']"
+        "//table[@aria-label='Volume health table']/tbody/tr",
+        By.XPATH,
+    ),
+    "volume_health_view_events_link": (
+        "//div[@data-test='odf-volume-health-card']"
+        "//table[@aria-label='Volume health table']"
+        "//a[contains(@href, '{0}/events')]",
+        By.XPATH,
+    ),
+    "volume_health_table_pvc_link": (
+        ".//td//a[contains(@href, 'persistentvolumeclaims') "
+        "and not(contains(@href, '/events'))]",
+        By.XPATH,
+    ),
+    "volume_health_table_node_link": (
+        ".//td//a[contains(@href, '/nodes/')]",
+        By.XPATH,
+    ),
+    "volume_health_table_events_link": (
+        ".//td//a[contains(@href, '/events')]",
+        By.XPATH,
+    ),
+    "volume_health_table_pvc_hrefs": (
+        "//div[@data-test='odf-volume-health-card']"
+        "//table[@aria-label='Volume health table']"
+        "//tbody/tr//td//a[contains(@href, 'persistentvolumeclaims') and not(contains(@href, '/events'))]",
         By.XPATH,
     ),
 }
@@ -3209,14 +3460,16 @@ alerting = {
     "silences-tab-link": ("Silences", By.LINK_TEXT),
     "alerting-rules-tab-link": ("Alerting rules", By.LINK_TEXT),
     "runbook_link": (
-        "//a[@class='co-external-link'] | "
-        "//span[contains(text(),'https://github.com/openshift/runbooks/blob/master/')]",
+        "//a[contains(@href,'github.com/openshift/runbooks')]",
         By.XPATH,
     ),
     "alerting_rule_details_link": ("//a[normalize-space()='{}']", By.XPATH),
 }
 
 bucket_tab = {
+    "provider_card_rgw": ("#rgw-s3", By.CSS_SELECTOR),
+    "provider_radio_rgw": ("#rgwInternal", By.CSS_SELECTOR),
+    "provider_card_mcg": ("#mcg-s3", By.CSS_SELECTOR),
     "create_bucket_button_obc": (
         "//div[text()='Create via Object Bucket Claim']",
         By.XPATH,
@@ -3304,7 +3557,8 @@ bucket_tab = {
     ),
     "bucket_list_items": (
         "//a[starts-with(@href, '/odf/object-storage/buckets/')] |"
-        "//a[starts-with(@href, '/odf/object-storage/noobaa/buckets/')]",
+        "//a[starts-with(@href, '/odf/object-storage/noobaa/buckets/')] |"
+        "//a[starts-with(@href, '/odf/object-storage/rgwInternal/buckets/')]",
         By.XPATH,
     ),
     "bucket_action_button": (
@@ -3541,16 +3795,18 @@ bucket_tab = {
     ),
     # Lifecycle policy locators
     "management_tab": (
+        "//*[@data-test='horizontal-link-Management'] | "
         "//span[contains(@class, 'c-tabs__item-text') and text()='Management']/parent::*",
         By.XPATH,
     ),
     "create_lifecycle_rule_button": (
+        "//button[@data-test='create-button'] | "
         "//button[contains(normalize-space(),'Create lifecycle rule')]",
         By.XPATH,
     ),
     "lifecycle_rules_list": (
-        "//table[@data-label='Lifecycle rules table']//tbody/tr",
-        By.XPATH,
+        '[aria-label="Lifecycle rules list page"] tbody tr',
+        By.CSS_SELECTOR,
     ),
     "rule_name_by_text": (
         "//td[@data-label='Name' and text()='{}']",
@@ -3618,11 +3874,25 @@ bucket_tab = {
         "//input[@id='incomplete-multiparts-delete-days']",
         By.XPATH,
     ),
+    "lifecycle_actions_step": (
+        "//nav//button[normalize-space(.)='Lifecycle rule actions']",
+        By.XPATH,
+    ),
+    "lifecycle_review_step": (
+        "//nav//button[normalize-space(.)='Review']",
+        By.XPATH,
+    ),
+    "wizard_next_button": (
+        "//button[normalize-space()='Next']",
+        By.XPATH,
+    ),
     "lifecycle_create_button": (
+        "//button[normalize-space()='Create'] | "
         "//button[contains(normalize-space(),'Create') and contains(@class, 'pf-m-primary')]",
         By.XPATH,
     ),
     "lifecycle_save_button": (
+        "//button[normalize-space()='Save'] | "
         "//button[contains(normalize-space(),'Save') and contains(@class, 'pf-m-primary')]",
         By.XPATH,
     ),
@@ -3708,6 +3978,73 @@ bucket_tab = {
     "object_row_kebab": (
         "//tr[.//td[@data-label='Name' and contains(normalize-space(),'{}')]]"
         "//button[@aria-label='Kebab toggle']",
+        By.XPATH,
+    ),
+    "object_lock_enable_toggle": (
+        "//label[@for='object-lock-switch']//span[contains(@class, 'c-switch__toggle')]",
+        By.XPATH,
+    ),
+    "object_lock_status_label": (
+        "#object-lock-switch-label",
+        By.CSS_SELECTOR,
+    ),
+    "object_lock_enable_confirm_button": (
+        "//div[@role='dialog']//button[contains(@class, 'm-primary')][normalize-space(.)='Enable']",
+        By.XPATH,
+    ),
+    "default_retention_toggle": (
+        "//label[@for='default-retention-switch']//span[contains(@class, 'c-switch__toggle')]",
+        By.XPATH,
+    ),
+    "default_retention_mode_tile": (
+        "//div[@role='dialog']//div[@role='option']"
+        "[.//div[contains(@class, 'c-tile__title') and normalize-space(.)='{}']]",
+        By.XPATH,
+    ),
+    "default_retention_period_input": (
+        "//div[@role='dialog']//input[@aria-label='Retention period']",
+        By.XPATH,
+    ),
+    "default_retention_unit_dropdown": (
+        "//div[@role='dialog']//button[@aria-label='Typeahead single select']",
+        By.XPATH,
+    ),
+    "default_retention_unit_option": (
+        "//ul[@role='listbox']//button[@role='option'][.//span[normalize-space(.)='{}']]",
+        By.XPATH,
+    ),
+    "default_retention_save_button": (
+        "//div[@role='dialog']//button[contains(@class, 'm-primary')][normalize-space(.)='Set']",
+        By.XPATH,
+    ),
+    "default_retention_edit_button": (
+        "//div[.//label[@for='default-retention-switch']]/following-sibling::div//button[normalize-space(.)='Edit']",
+        By.XPATH,
+    ),
+    "object_kebab_set_retention_option": (
+        "//button[@role='menuitem'][.//span[normalize-space(.)='Set Retention']]",
+        By.XPATH,
+    ),
+    "set_retention_modal_title": (
+        "//div[@role='dialog']//h1[normalize-space(.)='Set retention']",
+        By.XPATH,
+    ),
+    "modal_close_button": (
+        "//div[contains(@class, 'c-modal-box__close')]//button[@aria-label='Close']",
+        By.XPATH,
+    ),
+    "object_kebab_legal_hold_option": (
+        "//button[@role='menuitem'][.//span[normalize-space(.)='Legal hold']]",
+        By.XPATH,
+    ),
+    "legal_hold_apply_button": (
+        "//*[contains(@class, 'c-alert-group__item')]"
+        "//button[contains(@class, 'm-primary')][normalize-space(.)='Apply']",
+        By.XPATH,
+    ),
+    "legal_hold_remove_button": (
+        "//*[contains(@class, 'c-alert-group__item')]"
+        "//button[contains(@class, 'm-primary')][normalize-space(.)='Remove']",
         By.XPATH,
     ),
     "object_action_preview": (
@@ -4057,6 +4394,13 @@ external_systems = {
         "//button[contains(text(), 'Next')]",
         By.XPATH,
     ),
+    # Scale-only Next button. PatternFly v6 wraps the label in a <span>, so
+    # contains(text(), ...) no longer matches; normalize-space() does. Kept
+    # separate from the shared next_button to avoid affecting other flows.
+    "scale_next_button": (
+        "//button[normalize-space()='Next']",
+        By.XPATH,
+    ),
     "scale_name": (
         "name",
         By.ID,
@@ -4113,6 +4457,12 @@ external_systems = {
         "//footer//button[contains(text(), 'Add')]",
         By.XPATH,
     ),
+    # Scale-only Add button (PatternFly v6 span-wrapped label); see
+    # scale_next_button above. Separate from the shared add_button on purpose.
+    "scale_add_button": (
+        "//footer//button[normalize-space()='Add']",
+        By.XPATH,
+    ),
     "scale_link": (
         "//a[contains(@href, '/odf/external-systems/scale')]",
         By.XPATH,
@@ -4162,8 +4512,306 @@ external_systems = {
         "//a[normalize-space()='Explore all supported external systems']",
         By.XPATH,
     ),
+    "modal_cancel_button": (
+        "//button[normalize-space()='Cancel']",
+        By.XPATH,
+    ),
+    "modal_error_alert": (
+        "//div[contains(@class, 'c-alert') and contains(@class, '-m-danger')]",
+        By.XPATH,
+    ),
+    # Single, explicit Scale connection name link (removed '|' OR operator)
+    "scale_connection_name_link": (
+        "//td[@data-label='Name']//a[normalize-space()='{}']",
+        By.XPATH,
+    ),
+    "scale_local_node_count_link": (
+        "a[data-test='inventory-nodes']",
+        By.CSS_SELECTOR,
+    ),
+    "scale_node_count_edit_pencil": (
+        "button[aria-label='Edit node inventory']",
+        By.CSS_SELECTOR,
+    ),
+    "scale_encryption_edit_pencil": (
+        "button[aria-label='Edit encryption']",
+        By.CSS_SELECTOR,
+    ),
+    "add_nodes_modal_title": (
+        "div[role='dialog'][class*='modal-box']",
+        By.CSS_SELECTOR,
+    ),
+    "include_control_plane_checkbox": (
+        "input#include-control-plane-nodes",
+        By.CSS_SELECTOR,
+    ),
+    "node_row_checkbox": (
+        "//tr[.//td[@data-label='Name']//a[normalize-space()='{}']]"
+        "//input[@type='checkbox']",
+        By.XPATH,
+    ),
+    "control_plane_node_name_links": (
+        "//tr[.//td[@data-label='Role' and contains(normalize-space(),'control-plane')]]"
+        "//td[@data-label='Name']//a",
+        By.XPATH,
+    ),
+    "add_nodes_add_button": (
+        "//div[@role='dialog']//button[normalize-space()='Add']",
+        By.XPATH,
+    ),
+    "add_nodes_cancel_button": (
+        "//div[@role='dialog']//button[normalize-space()='Cancel']",
+        By.XPATH,
+    ),
+    "wizard_kernel_devel_verified": (
+        "div[data-test='kernel-devel-status-success']",
+        By.CSS_SELECTOR,
+    ),
+    "wizard_kernel_devel_status": (
+        "div[data-test^='kernel-devel-status']",
+        By.CSS_SELECTOR,
+    ),
+    "encryption_modal_title": (
+        "//*[@role='dialog']//*[normalize-space()='Enable data encryption']",
+        By.XPATH,
+    ),
+    "enable_encryption_checkbox": (
+        "//label[contains(normalize-space(.),'Enable data encryption')]"
+        "//input[@type='checkbox']",
+        By.XPATH,
+    ),
+    "enc_username": ("//input[@id='username']", By.XPATH),
+    "enc_password": ("//input[@id='password']", By.XPATH),
+    "enc_port": ("//input[@id='port']", By.XPATH),
+    "enc_client": ("//input[@id='client']", By.XPATH),
+    "enc_remote_rkm": (
+        "//input[@id='remoteRKM']",
+        By.XPATH,
+    ),
+    "enc_ca_cert_browse": (
+        "//*[@role='dialog']//input[@type='file']",
+        By.XPATH,
+    ),
+    "enc_server_info": (
+        "//input[@id='serverInformation']",
+        By.XPATH,
+    ),
+    "enc_tenant_id": (
+        "//input[@id='tenantId']",
+        By.XPATH,
+    ),
+    "encryption_save_button": (
+        "//footer//button[normalize-space()='Save']",
+        By.XPATH,
+    ),
+    "fs_used_capacity_header": (
+        "//th[normalize-space()='Used capacity']",
+        By.XPATH,
+    ),
+    "fs_total_capacity_header": (
+        "//th[normalize-space()='Total capacity']",
+        By.XPATH,
+    ),
+    "fs_used_capacity_cell": (
+        "//tr[.//*[normalize-space()='{}']]//td[@data-label='Used capacity']",
+        By.XPATH,
+    ),
+    "fs_total_capacity_cell": (
+        "//tr[.//*[normalize-space()='{}']]//td[@data-label='Total capacity']",
+        By.XPATH,
+    ),
+    "scale_dashboard_actions_button": (
+        "//div[@data-test-id='details-actions']//button[@data-test='kebab-button']",
+        By.XPATH,
+    ),
+    "dashboard_remove_action": (
+        "button#REMOVE_REMOTE_CLUSTER",
+        By.CSS_SELECTOR,
+    ),
+    "remove_disabled_subtext": (
+        "//*[contains(normalize-space(),'Cannot be removed if file systems exist')]",
+        By.XPATH,
+    ),
 }
+
+configure_autoscaling = {
+    "capacity_scaling_menu_item": (
+        "//button[@role='menuitem' and normalize-space()='Automatic capacity scaling']",
+        By.XPATH,
+    ),
+    "autoscaling_modal": (
+        "//div[@role='dialog'][.//*[normalize-space()='Automatic capacity scaling']]",
+        By.XPATH,
+    ),
+    "autoscaling_checkbox": (
+        "//input[@type='checkbox'][ancestor::*[contains(., "
+        "'Enable automatic capacity scaling for your cluster')]]",
+        By.XPATH,
+    ),
+    "expansion_limit_dropdown_button": (
+        "//input[@placeholder='Select the maximum limit to which the cluster can expand.']",
+        By.XPATH,
+    ),
+    "expansion_limit_option": (
+        "//button[@role='option' and @id='select-typeahead-{}']",
+        By.XPATH,
+    ),
+    "submit_button": (
+        "//button[.//span[normalize-space()='Save changes']]",
+        By.XPATH,
+    ),
+    "cancel_button": (
+        "//button[.//span[normalize-space()='Cancel']]",
+        By.XPATH,
+    ),
+}
+
+configure_performance = {
+    "core_storage_section": (
+        "//small[@id='core-storage-desc']/parent::div",
+        By.XPATH,
+    ),
+    "mcg_section": (
+        "//small[@id='mcg-performance-desc']/parent::div",
+        By.XPATH,
+    ),
+    "mcg_select_profile_button": (
+        "//button[contains(@class, 'c-menu-toggle') and contains(@aria-label, 'Object Gateway profile')]",
+        By.XPATH,
+    ),
+    "core_storage_select_profile_button": (
+        "//button[contains(@class, 'c-menu-toggle') and contains(@aria-label, 'performance mode from the list')]",
+        By.XPATH,
+    ),
+    "profile_menu_option": (
+        "//li[contains(@class, 'c-menu__list-item')]"
+        "//button[contains(translate(normalize-space(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', "
+        "'abcdefghijklmnopqrstuvwxyz'), '{}')]",
+        By.XPATH,
+    ),
+    "save_button": (
+        "//button[normalize-space()='Save']",
+        By.XPATH,
+    ),
+    "cancel_button": (
+        "//button[normalize-space()='Cancel']",
+        By.XPATH,
+    ),
+    "node_item": (
+        ".//div[contains(@class, 'node')]",
+        By.XPATH,
+    ),
+    "node_name": (
+        ".//*[contains(@class, 'node-name')]",
+        By.XPATH,
+    ),
+    "node_selection_option": (
+        ".//input[@type='checkbox']",
+        By.XPATH,
+    ),
+}
+
+storage_cluster_locators = {
+    "configure_performance_button": (
+        "//button[normalize-space()='Configure performance profiles']",
+        By.XPATH,
+    ),
+    "kebab_storage_cluster": ("//button[@data-test='kebab-button']", By.XPATH),
+}
+
+volume_attributes_class = {
+    "vac_yaml_editor": (".monaco-editor", By.CSS_SELECTOR),
+    "vac_create_button": ("#save-changes", By.CSS_SELECTOR),
+}
+
 locators = {
+    "5.1": {
+        "login": {**login, **login_4_11, **login_4_14, **login_4_19},
+        "login_client_oauth": login_client_oauth,
+        "page": {**page_nav, **page_nav_4_10, **page_nav_4_14, **page_nav_4_20},
+        "generic": {**generic_locators, **generic_locators_4_19},
+        "add_capacity": {**add_capacity, **add_capacity_4_11, **add_capacity_4_12},
+        "deployment": {
+            **deployment,
+            **deployment_4_7,
+            **deployment_4_9,
+            **deployment_4_10,
+            **deployment_4_11,
+            **deployment_4_12,
+            **deployment_4_15,
+            **deployment_4_16,
+            **deployment_4_17,
+            **deployment_4_19,
+            **deployment_4_21,
+            **deployment_4_22,
+        },
+        "obc": {**obc, **obc_4_21},
+        "pvc": {
+            **pvc,
+            **pvc_4_7,
+            **pvc_4_8,
+            **pvc_4_9,
+            **pvc_4_12,
+            **pvc_4_14,
+            **pvc_4_19,
+            **pvc_4_21,
+        },
+        "acm_page": {
+            **acm_page_nav,
+            **acm_configuration,
+            **acm_configuration_4_11,
+            **acm_configuration_4_12,
+            **acm_configuration_4_13,
+            **acm_configuration_4_14,
+            **acm_configuration_4_16,
+            **acm_configuration_4_18,
+            **acm_page_nav_419,
+            **acm_configuration_4_19,
+            **acm_page_nav_420,
+            **acm_configuration_4_20,
+            **acm_configuration_4_21,
+            **acm_configuration_4_22,
+            **acm_configuration_5_0,
+        },
+        "validation": {
+            **validation,
+            **validation_4_8,
+            **validation_4_9,
+            **validation_4_10,
+            **validation_4_11,
+            **validation_4_12,
+            **validation_4_13,
+            **validation_4_14,
+            **validation_4_17,
+            **validation_4_18,
+            **validation_4_20,
+            **validation_4_21,
+            **validation_4_22,
+            **validation_5_0,
+        },
+        "block_pool": {
+            **block_pool,
+            **block_pool_4_12,
+            **block_pool_4_13,
+            **block_pool_4_22,
+        },
+        "storageclass": {**storageclass, **storageclass_4_9},
+        "bucketclass": bucketclass,
+        "topology": topology,
+        "mcg_stores": mcg_stores,
+        "alerting": alerting,
+        "bucket_tab": bucket_tab,
+        "s3_vector_tab": s3_vector_tab,
+        "external_systems": external_systems,
+        "data_foundation_overview": data_foundation_overview,
+        "attach_storage": attach_storage,
+        "autoscaling": configure_autoscaling,
+        "virtualmachine": virtualmachine,
+        "fusion_access_storage_cluster": fusion_access_storage_cluster,
+        "configure_performance": configure_performance,
+        "storage_cluster": storage_cluster_locators,
+        "volume_attributes_class": volume_attributes_class,
+    },
     "5.0": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},
         "login_client_oauth": login_client_oauth,
@@ -4210,6 +4858,7 @@ locators = {
             **acm_configuration_4_20,
             **acm_configuration_4_21,
             **acm_configuration_4_22,
+            **acm_configuration_5_0,
         },
         "validation": {
             **validation,
@@ -4225,6 +4874,7 @@ locators = {
             **validation_4_20,
             **validation_4_21,
             **validation_4_22,
+            **validation_5_0,
         },
         "block_pool": {
             **block_pool,
@@ -4242,7 +4892,12 @@ locators = {
         "external_systems": external_systems,
         "data_foundation_overview": data_foundation_overview,
         "attach_storage": attach_storage,
+        "autoscaling": configure_autoscaling,
         "virtualmachine": virtualmachine,
+        "fusion_access_storage_cluster": fusion_access_storage_cluster,
+        "configure_performance": configure_performance,
+        "storage_cluster": storage_cluster_locators,
+        "volume_attributes_class": volume_attributes_class,
     },
     "4.22": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},
@@ -4323,6 +4978,9 @@ locators = {
         "data_foundation_overview": data_foundation_overview,
         "attach_storage": attach_storage,
         "virtualmachine": virtualmachine,
+        "configure_performance": configure_performance,
+        "storage_cluster": storage_cluster_locators,
+        "volume_attributes_class": volume_attributes_class,
     },
     "4.21": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},
@@ -4393,6 +5051,7 @@ locators = {
         "external_systems": external_systems,
         "data_foundation_overview": data_foundation_overview,
         "attach_storage": attach_storage,
+        "volume_attributes_class": volume_attributes_class,
     },
     "4.20": {
         "login": {**login, **login_4_11, **login_4_14, **login_4_19},

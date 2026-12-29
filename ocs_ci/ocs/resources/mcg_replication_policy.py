@@ -96,7 +96,7 @@ class AzureLogBasedReplicationPolicy(LogBasedReplicationPolicy):
         sync_deletions=False,
         prefix="",
     ):
-        super().__init__(destination_bucket, sync_deletions, prefix)
+        super().__init__(destination_bucket, sync_deletions, prefix=prefix)
 
     def to_dict(self):
         dict = super().to_dict()

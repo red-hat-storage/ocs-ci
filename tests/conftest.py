@@ -1,3 +1,4 @@
+import ast
 import base64
 import copy
 import logging
@@ -6,6 +7,7 @@ import pandas as pd
 import random
 import secrets
 import string
+import subprocess
 import time
 import tempfile
 import threading
@@ -13,9 +15,9 @@ import json
 import concurrent.futures
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime
+from inspect import getsourcefile, unwrap
 from math import floor
 from shutil import copyfile, rmtree
-from functools import partial
 from copy import deepcopy
 from subprocess import CalledProcessError
 from abc import ABC, abstractmethod
@@ -217,6 +219,7 @@ from ocs_ci.utility.utils import (
 )
 
 from ocs_ci.helpers import dr_helpers, helpers
+from ocs_ci.helpers import fusionaccess_dr_helpers as fa_dr_helpers
 from ocs_ci.helpers.helpers import (
     add_scc_policy,
     ceph_health_check_with_toolbox_recovery,
@@ -231,6 +234,7 @@ from ocs_ci.helpers.helpers import (
     storagecluster_independent_check,
     get_schedule_precedance_value_from_csi_addons_configmap,
     set_schedule_precedence,
+    get_cephfs_name,
 )
 from ocs_ci.ocs.ceph_debug import CephObjectStoreTool, MonStoreTool, RookCephPlugin
 from ocs_ci.ocs.bucket_utils import get_rgw_restart_counts
@@ -298,15 +302,134 @@ def pytest_logger_config(logger_config):
     logger_config.set_formatter_class(OCSLogFormatter)
 
 
+def get_test_signatures(source: str | bytes) -> dict[str, tuple[str, ...]]:
+    """Compare direct test syntax and module/class markers, ignoring formatting.
+
+    Shared fixtures, helpers, and parameter data are not followed. Changes to
+    those declarations require review when the test definition stays unchanged.
+    """
+
+    def collect_tests(definitions, prefix, context):
+        context += tuple(
+            ast.dump(definition)
+            for definition in definitions
+            if isinstance(definition, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            and any(
+                isinstance(part, ast.Name)
+                and part.id == "pytestmark"
+                and isinstance(part.ctx, ast.Store)
+                for part in ast.walk(definition)
+            )
+        )
+        signatures = {prefix.removesuffix("::"): context}
+        for definition in definitions:
+            name = f"{prefix}{getattr(definition, 'name', '')}"
+            if isinstance(definition, ast.ClassDef):
+                header = copy.copy(definition)
+                header.body = []
+                signatures.update(
+                    collect_tests(
+                        definition.body, f"{name}::", context + (ast.dump(header),)
+                    )
+                )
+            elif isinstance(
+                definition, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and definition.name.startswith("test"):
+                signatures[name] = context + (ast.dump(definition),)
+        return signatures
+
+    return collect_tests(ast.parse(source).body, "", ())
+
+
+def get_changed_test_nodeids(items: list[pytest.Item], base_branch: str) -> set[str]:
+    """Select collected tests with direct definition or marker changes.
+
+    Compare changed files with the target branch's merge base. Pytest provides
+    the original functions and classes, including wrapped and inherited tests.
+    Each selected node ID covers all parameter variants of that definition.
+    """
+    if not base_branch:
+        raise ValueError("A target branch is required for Polarion validation")
+    if not items:
+        return set()
+    collected_tests = {}
+    for item in items:
+        filename, _, name = item.nodeid.partition("::")
+        name = name.split("[", 1)[0]
+        nodeid = f"{filename}::{name}"
+        locations = [(filename, ""), (filename, name)]
+        if isinstance(item, pytest.Function):
+            definitions = [unwrap(item.function)]
+            if item.cls:
+                definitions.extend(
+                    cls for cls in item.cls.__mro__ if cls.__module__ != "builtins"
+                )
+            for definition in definitions:
+                source_file = getsourcefile(definition)
+                if source_file is None:
+                    continue
+                source_file = os.path.relpath(source_file, constants.TOP_DIR)
+                if source_file.startswith(".." + os.sep):
+                    continue
+                locations.append(
+                    (source_file, definition.__qualname__.replace(".", "::"))
+                )
+        for filename, name in locations:
+            collected_tests.setdefault(filename, {}).setdefault(name, set()).add(nodeid)
+    merge_base = subprocess.check_output(
+        ["git", "merge-base", f"refs/remotes/origin/{base_branch}", "HEAD"],
+        cwd=constants.TOP_DIR,
+        text=True,
+    ).strip()
+    changes = subprocess.check_output(
+        [
+            "git",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "--diff-filter=AM",
+            "-z",
+            merge_base,
+            "--",
+            "*.py",
+        ],
+        cwd=constants.TOP_DIR,
+        text=True,
+    ).split("\0")
+    changed_tests = set()
+    for status, filename in zip(changes[::2], changes[1::2]):
+        if filename not in collected_tests:
+            continue
+        if status == "A":
+            for nodeids in collected_tests[filename].values():
+                changed_tests.update(nodeids)
+            continue
+        with open(os.path.join(constants.TOP_DIR, filename), "rb") as source_file:
+            current = get_test_signatures(source_file.read())
+        previous = get_test_signatures(
+            subprocess.check_output(
+                ["git", "show", f"{merge_base}:{filename}"], cwd=constants.TOP_DIR
+            )
+        )
+        for name, nodeids in collected_tests[filename].items():
+            if name in current and previous.get(name) != current[name]:
+                changed_tests.update(nodeids)
+    return changed_tests
+
+
 def verify_test_decorators_requirements(items):
     """
-    Verify that all tests collected are decorated with a squad marker
+    Validate squad markers and require Polarion markers on changed tests.
 
     Args:
         items: list of collected tests
 
     """
+    changed_tests = get_changed_test_nodeids(
+        items, os.environ.get("GITHUB_BASE_REF") or "master"
+    )
     items_without_squad_marker = {}
+    items_without_polarion_marker = []
     red_no_mcg_or_rgw_items = {}
     for item in items:
         base_dir = os.path.join(constants.TOP_DIR, "tests")
@@ -318,9 +441,10 @@ def verify_test_decorators_requirements(items):
                     "Ignoring test case %s as it has a marker in the ignore list",
                     item.name,
                 )
+                continue
 
             # Verify tests are decorated with the correct squad owner
-            elif not any(["_squad" in marker for marker in item_markers]):
+            if not any(["_squad" in marker for marker in item_markers]):
                 log.debug("%s is missing a squad owner marker", item.name)
                 items_without_squad_marker.update({item.name: item.fspath.strpath})
 
@@ -332,6 +456,14 @@ def verify_test_decorators_requirements(items):
             ):
                 log.debug("%s is a red_squad test without @mcg or @rgw", item.name)
                 red_no_mcg_or_rgw_items.update({item.name: item.fspath.strpath})
+
+            filename, _, name = item.nodeid.partition("::")
+            if (
+                f"{filename}::{name.split('[', 1)[0]}" in changed_tests
+                and "polarion_id" not in item_markers
+                and "skip_polarion_id_check" not in item_markers
+            ):
+                items_without_polarion_marker.append(item.nodeid)
 
     err_msg = ""
     if items_without_squad_marker:
@@ -355,6 +487,15 @@ The following tests are missing either the @mcg or @rgw decorators: {json.dumps(
 Red squad tests are required to be decorated with either @mcg or @rgw. Please add either depending on the tests's focus.
 
                 """
+    if items_without_polarion_marker:
+        err_msg += f"""
+Missing polarion_id decorator for the following test items: {json.dumps(items_without_polarion_marker, indent=4)}
+
+Every collected case of a new or modified test must have a polarion_id marker.
+For example: @polarion_id("OCS-4483").
+The marker can be imported from `ocs_ci.framework.pytest_customization.marks`.
+
+            """
     if err_msg:
         raise MissingDecoratorError(err_msg)
 
@@ -1334,6 +1475,8 @@ def storageclass_factory_fixture(
             secret = secret or secret_factory(interface=interface)
             ec_data_pool_name = None
             if interface == constants.CEPHBLOCKPOOL:
+                from ocs_ci.ocs.cluster import get_ec_metadata_pool_name
+
                 if ocsci_config.ENV_DATA.get("new_rbd_pool") or new_rbd_pool:
                     pool_obj = ceph_pool_factory(
                         interface=interface,
@@ -1344,8 +1487,6 @@ def storageclass_factory_fixture(
                         erasure_coded=erasure_coded,
                     )
                     if erasure_coded:
-                        from ocs_ci.ocs.cluster import get_ec_metadata_pool_name
-
                         interface_name = get_ec_metadata_pool_name()
                         ec_data_pool_name = pool_obj.name
                     else:
@@ -1371,9 +1512,23 @@ def storageclass_factory_fixture(
                     if pool_name is None:
                         interface_name = helpers.default_ceph_block_pool()
                     else:
-                        interface_name = pool_name
+                        if erasure_coded:
+                            interface_name = get_ec_metadata_pool_name()
+                            ec_data_pool_name = pool_name
+                        else:
+                            interface_name = pool_name
             elif interface == constants.CEPHFILESYSTEM:
-                interface_name = helpers.get_cephfs_data_pool_name()
+                if erasure_coded:
+                    from ocs_ci.ocs.cluster import get_ec_profile
+
+                    data_chunks, coding_chunks = get_ec_profile()
+                    ec_pool_short = sc_name or f"ec-fs-{len(instances)}"
+                    # TODO: Update deletion logic in finalizer when the the fixture can use existing CephFS pool
+                    interface_name = helpers.create_cephfs_ec_pool(
+                        ec_pool_short, data_chunks, coding_chunks
+                    )
+                else:
+                    interface_name = helpers.get_cephfs_data_pool_name()
 
             sc_obj = helpers.create_storage_class(
                 interface_type=interface,
@@ -1395,6 +1550,7 @@ def storageclass_factory_fixture(
             assert sc_obj, f"Failed to create {interface} storage class"
             sc_obj.secret = secret
             sc_obj.interface_name = interface_name
+            sc_obj.erasure_coded = erasure_coded
 
         instances.append(sc_obj)
         return sc_obj
@@ -1402,6 +1558,7 @@ def storageclass_factory_fixture(
     def finalizer():
         """
         Delete the storageclass by deregistering from StorageConsumer first
+        Removes any CephFS additional data pools if available.
         """
         from ocs_ci.ocs.resources.storage_cluster import (
             delete_storageclass_and_deregister,
@@ -1414,6 +1571,14 @@ def storageclass_factory_fixture(
                     sc_name=instance.name,
                     sc_ocp=instance.ocp,
                 )
+                if instance.erasure_coded:
+                    cephfs_name = get_cephfs_name()
+                    if cephfs_name in instance.interface_name:
+                        pool_short_name = instance.interface_name.removeprefix(
+                            f"{cephfs_name}-"
+                        )
+                        # TODO: Update deletion logic when the fixture can use existing CephFS pool
+                        helpers.delete_cephfs_ec_pool(pool_short_name)
             except Exception as e:
                 log.error(f"Failed to delete storageclass {instance.name}: {e}")
                 teardown_errors.append((instance.name, e))
@@ -1740,6 +1905,7 @@ def pod_factory_fixture(request, pvc_factory):
         node_name=None,
         pod_dict_path=None,
         raw_block_pv=False,
+        raw_block_device=constants.RAW_BLOCK_DEVICE,
         deployment=False,
         service_account=None,
         security_context=None,
@@ -1767,6 +1933,8 @@ def pod_factory_fixture(request, pvc_factory):
             pod_dict_path (str): YAML path for the pod.
             raw_block_pv (bool): True for creating raw block pv based pod,
                 False otherwise.
+            raw_block_device (str): The devicePath to use for the raw block pod.
+                Relevant only when raw_block_pv is True.
             service_account (OCS): Service account object, in case DeploymentConfig
                 is to be created
             security_context (dict): security context in the form of dictionary
@@ -1795,6 +1963,7 @@ def pod_factory_fixture(request, pvc_factory):
                 node_name=node_name,
                 pod_dict_path=pod_dict_path,
                 raw_block_pv=raw_block_pv,
+                raw_block_device=raw_block_device,
                 deployment=deployment,
                 sa_name=sa_name,
                 replica_count=replica_count,
@@ -2638,11 +2807,14 @@ def environment_checker(request):
         constants.S3CLI_APP_LABEL,
         constants.MUST_GATHER_HELPER_LABEL,
     ]
+
     for mark in node.iter_markers():
         if mark in marks_to_ignore:
             return
         if mark.name == ignore_leftover_label.name:
             exclude_labels.extend(list(mark.args))
+
+    # Check platform support - skip environment checker for unsupported platforms
     if ocsci_config.ENV_DATA["platform"] in {
         constants.FUSIONAAS_PLATFORM,
         constants.HCI_BAREMETAL,
@@ -2652,9 +2824,53 @@ def environment_checker(request):
             "Environment checker is NOT IMPLEMENTED for Fusion service and provider/client hci setup."
             "This needs to be updated"
         )
+        return
+
+    # Check for consumer_env_check marker
+    consumer_env_check_mark = request.node.get_closest_marker("consumer_env_check")
+
+    # If test is marked with @consumer_env_check, run environment checking on consumer
+    if ocsci_config.multicluster and consumer_env_check_mark:
+        # Save current cluster context for restoration after cleanup
+        # Finalizers run in LIFO order, so register restoration first so it runs last
+        saved_cluster_index = ocsci_config.cur_index
+
+        def restore_context_finalizer():
+            """
+            Restore cluster context after all cleanup (environment POST state
+            capture and factory finalizers) completes.
+            """
+            if saved_cluster_index is not None:
+                ocsci_config.switch_ctx(saved_cluster_index)
+                log.info(
+                    f"Restored cluster context to index {saved_cluster_index} "
+                    "after environment checker cleanup"
+                )
+
+        request.addfinalizer(restore_context_finalizer)
+
+        # Create finalizer that ensures we're on consumer before capturing POST state
+        def environment_finalizer():
+            ocsci_config.switch_to_consumer()
+            log.info(
+                "Switched to consumer cluster for environment checker finalizer "
+                "(capturing POST state)"
+            )
+            get_status_after_execution(exclude_labels=exclude_labels)
+
+        request.addfinalizer(environment_finalizer)
+
+        # Switch to consumer cluster for environment checking
+        ocsci_config.switch_to_consumer()
+        log.info(
+            "Switched to consumer cluster for environment checker "
+            "(test class has @consumer_env_check marker)"
+        )
+        get_status_before_execution(exclude_labels=exclude_labels)
     else:
+        # No marker - run environment checking on current cluster (provider)
         request.addfinalizer(
-            partial(get_status_after_execution, exclude_labels=exclude_labels)
+            lambda: get_status_after_execution(exclude_labels=exclude_labels)
         )
         get_status_before_execution(exclude_labels=exclude_labels)
 
@@ -7242,9 +7458,12 @@ def nsfs_bucket_factory_fixture(
             "chmod -R 777 /nsfs"
         )
 
+        account_name = f"nsfs-integrity-test-{random.randrange(100)}"
+        nsfs_obj.account_name = account_name
+
         # Create a new MCG account and get its credentials
         nsfs_obj.s3_creds = mcg_account_factory(
-            name=f"nsfs-integrity-test-{random.randrange(100)}",
+            name=nsfs_obj.account_name,
             default_resource=nsfs_obj.nss.name,
             nsfs_account_config=True,
             nsfs_only=nsfs_obj.nsfs_only,
@@ -7307,6 +7526,86 @@ def nsfs_bucket_factory_fixture(
             )
 
     return nsfs_bucket_factory_implementation
+
+
+@pytest.fixture(scope="function")
+def s3_bucket_on_store_factory(
+    request,
+    backingstore_factory,
+    mcg_obj_session,
+    bucket_factory,
+):
+    """
+    Create a non-OBC S3 bucket that is placed on a specific store.
+
+    S3 CreateBucket has no placement parameter - NooBaa builds the bucket's tier from
+    the creating account's default_resource. So the factory creates a dedicated account
+    whose default_resource is the store, and creates the bucket with that account's
+    credentials.
+
+    Stores are always created with the "oc" method. The "cli" backingstore deletion flow
+    does not tolerate a store that the test already deleted, which breaks teardown.
+
+    Returns:
+        func: Factory method - each call creates a store (or reuses a given one),
+            an account and a bucket
+
+    """
+
+    def _create(uls_dict=None, store=None, account_name=None, **account_kwargs):
+        """
+        Exactly one of uls_dict and store must be provided.
+
+        Args:
+            uls_dict (dict): Backingstore definition, as accepted by backingstore_factory
+                i.e. {"pv": [(1, 20, constants.DEFAULT_STORAGECLASS_RBD)]}
+            store (object): An existing store object having a 'name' attribute
+            account_name (str): Name of the account to create. Generated when None
+            **account_kwargs: Passed as is to the MCG account factory
+
+        Returns:
+            dict: store (the store used), account_name (str), creds (dict, the account's S3
+                credentials), s3_resource (boto3 S3 resource of the account) and
+                bucket (the created bucket object)
+
+        """
+        if (uls_dict is None) == (store is None):
+            raise ValueError("Provide exactly one of uls_dict or store")
+        if uls_dict:
+            store = backingstore_factory("oc", uls_dict)[0]
+
+        # The account's deletion is registered here rather than at fixture setup, so it
+        # always runs before the stores' deletion, whatever the order in which the test
+        # requests its fixtures. Finalizers run in reverse order of registration
+        account_name = account_name or helpers.create_unique_resource_name(
+            resource_description="account", resource_type="mcg"
+        )
+        creds = mcg_account_factory_fixture(request, mcg_obj_session)(
+            name=account_name, default_resource=store.name, **account_kwargs
+        )
+        s3_resource = boto3.resource(
+            "s3",
+            verify=False,
+            endpoint_url=creds["endpoint"],
+            aws_access_key_id=creds["access_key_id"],
+            aws_secret_access_key=creds["access_key"],
+        )
+        # The new account needs a moment to propagate through the system
+        bucket = retry(ClientError, tries=5, delay=10)(bucket_factory)(
+            interface="s3", s3resource=s3_resource
+        )[0]
+        # Registered after the account's deletion, so the bucket is deleted first -
+        # NooBaa does not delete an account that still owns buckets
+        request.addfinalizer(bucket.delete)
+        return {
+            "store": store,
+            "account_name": account_name,
+            "creds": creds,
+            "s3_resource": s3_resource,
+            "bucket": bucket,
+        }
+
+    return _create
 
 
 @pytest.fixture(scope="class")
@@ -7965,6 +8264,8 @@ def create_workload_factory():
         pvc_interface=constants.CEPHBLOCKPOOL,
         switch_ctx=None,
         skip_mirroring_validation=False,
+        custom_sc=False,
+        workload_key_suffix="",
     ):
         """
         Args:
@@ -7977,6 +8278,11 @@ def create_workload_factory():
             switch_ctx (int): The cluster index by the cluster name
             skip_mirroring_validation (bool): If True, skip mirroring status validation after deployment.
                 Useful when deploying multiple workloads and validation will be done later.
+            custom_sc (bool): True to create and use custom Pool and Storage Class
+            workload_key_suffix (str): Suffix appended to the ENV_DATA workload
+                dictionary key, e.g. "_fusion_access" to look up
+                "dr_workload_subscription_fusion_access" instead of
+                "dr_workload_subscription"
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -7999,13 +8305,17 @@ def create_workload_factory():
 
         for index in range(num_of_subscription):
             workload_key = "dr_workload_subscription"
-            is_mdr_specific = ocsci_config.ENV_DATA.get(workload_key, False)
+            is_mdr_specific = ocsci_config.ENV_DATA.get(
+                workload_key + workload_key_suffix, False
+            )
             if (
                 ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
             ) or (not is_mdr_specific):
                 workload_key = "dr_workload_subscription_placement"
                 workload_key += f"_{interface}"
-            workload_details = ocsci_config.ENV_DATA[workload_key][index]
+            workload_details = ocsci_config.ENV_DATA[
+                workload_key + workload_key_suffix
+            ][index]
             workload = BusyBox(
                 workload_details=workload_details,
                 workload_dir=workload_details["workload_dir"],
@@ -8026,12 +8336,20 @@ def create_workload_factory():
 
         for index in range(num_of_appset):
             workload_key = "dr_workload_appset"
-            is_mdr_specific = ocsci_config.ENV_DATA.get(workload_key, False)
+            is_mdr_specific = ocsci_config.ENV_DATA.get(
+                workload_key + workload_key_suffix, False
+            )
+            if pvc_interface == constants.CEPHFILESYSTEM and custom_sc:
+                workload_key = "dr_workload_appset_with_custom_pool"
+            else:
+                workload_key = "dr_workload_appset"
             if (
                 ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE
             ) or (not is_mdr_specific):
                 workload_key += f"_{interface}"
-            workload_details = ocsci_config.ENV_DATA[workload_key][index]
+            workload_details = ocsci_config.ENV_DATA[
+                workload_key + workload_key_suffix
+            ][index]
             workload = BusyBox_AppSet(
                 workload_dir=workload_details["workload_dir"],
                 workload_pod_count=workload_details["pod_count"],
@@ -8062,6 +8380,16 @@ def create_workload_factory():
         return instances
 
     def _teardown():
+        if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
+            for instance in instances:
+                try:
+                    instance.gather_application_odf_cli()
+                except Exception as gather_ex:
+                    log.warning(
+                        "ODF CLI gather failed for a workload instance; "
+                        "continuing with teardown so delete_workload still runs. "
+                        f"Error: {gather_ex}"
+                    )
         failed_to_delete = []
         for instance in instances:
             try:
@@ -8081,6 +8409,8 @@ def create_workload_factory():
         pvc_interface=constants.CEPHBLOCKPOOL,
         switch_ctx=None,
         skip_mirroring_validation=False,
+        custom_sc=False,
+        workload_key_suffix="",
     ):
         return _create_resources(
             num_of_subscription,
@@ -8089,6 +8419,8 @@ def create_workload_factory():
             pvc_interface,
             switch_ctx,
             skip_mirroring_validation,
+            custom_sc,
+            workload_key_suffix,
         )
 
     return factory, _teardown
@@ -8139,6 +8471,180 @@ def dr_workload(request):
     factory, teardown = create_workload_factory()
 
     request.addfinalizer(teardown)
+    return factory
+
+
+@pytest.fixture(scope="session")
+def fusion_access_dr_setup():
+    """
+    Bring a freshly deployed Fusion Access pair to the state a Metro-DR test
+    needs, and hand the test what it needs to know about the two sites.
+
+    """
+    return fusion_access_dr_setup_fixture()
+
+
+def fusion_access_dr_setup_fixture():
+    """
+    Implementation of the ``fusion_access_dr_setup`` fixture.
+
+    Returns:
+        function: Factory preparing the Fusion Access Metro-DR setup
+
+    """
+
+    def factory(fs_names=None):
+        """
+        Prepare both managed clusters of a Fusion Access Metro-DR setup.
+
+        The Fusion Access LUN group wizard is run per cluster, which leaves
+        the peer of every filesystem without the filesystem itself, the
+        StorageClasses and the VolumeGroupReplicationClass that Ramen has to
+        pair the two sites with. This fills that gap:
+
+        1. Find out which managed cluster is the primary of each filesystem.
+           They do not all have to be on the same site, so the two directions
+           are prepared separately.
+        2. Verify the filesystems and their LocalDisks are healthy there.
+        3. Hand the replication of the filesystems over to the SAN, the only
+           mode a Metro-DR setup supports.
+        4. Wait for the Scale operator to stamp the Ramen DR labels.
+        5. Collect the filesystem recovery data on the primary site and apply
+           it on the recovery site, with the IBM scripts.
+        6. Make sure the recovery site ends up with a storage id of its own,
+           without which a DRPolicy cannot build its peerClasses.
+
+        The whole sequence is idempotent. A filesystem whose recovery data is
+        already on its peer, with a storage id of its own, has its health
+        checked and is then left alone: the scripts are not even downloaded
+        when there is nothing left for them to do.
+
+        The namespace is not a parameter: both IBM recovery scripts hard-code
+        ibm-spectrum-scale and take no namespace option, so collection would
+        read a different namespace than the one the primary was changed in.
+        The replication is not one either, external is the only one supported.
+
+        Args:
+            fs_names (list): Names of the filesystems to set up. Defaults to
+                every filesystem found on either managed cluster.
+
+        Returns:
+            dict: ``fs_names``, ``cluster_map``, the ``primary_index`` and
+                ``recovery_index`` of each filesystem, its
+                ``primary_storage_ids`` and ``recovery_storage_ids``, and the
+                ``tarballs`` the collect step wrote, keyed by primary cluster
+
+        """
+        namespace = constants.IBM_STORAGE_SCALE_NAMESPACE
+
+        log.info("Finding the primary site of every Fusion Access filesystem")
+        cluster_map = fa_dr_helpers.get_filesystem_cluster_map(fs_names, namespace)
+
+        workdir = os.path.join(ocsci_log_path(), "fa-mdr-recovery-data")
+        scripts_downloaded = False
+        primary_index_of = {}
+        recovery_index_of = {}
+        primary_storage_ids = {}
+        recovery_storage_ids = {}
+        tarballs = {}
+
+        for primary_index, primary_fs_names in cluster_map.items():
+            recovery_index = fa_dr_helpers.get_peer_cluster_index(primary_index)
+            primary_kubeconfig = ocsci_config.get_cluster_kubeconfig_by_index(
+                primary_index
+            )
+            recovery_kubeconfig = ocsci_config.get_cluster_kubeconfig_by_index(
+                recovery_index
+            )
+
+            with ocsci_config.RunWithConfigContext(primary_index):
+                for fs_name in primary_fs_names:
+                    fa_dr_helpers.verify_filesystem_healthy(fs_name, namespace)
+                    fa_dr_helpers.verify_localdisks_healthy(fs_name, namespace)
+                    fa_dr_helpers.set_filesystem_replication_external(
+                        fs_name, namespace
+                    )
+                for fs_name in primary_fs_names:
+                    # the filesystem goes through a remount on the way to external
+                    fa_dr_helpers.verify_filesystem_healthy(fs_name, namespace)
+                    fa_dr_helpers.wait_for_filesystem_dr_labels(fs_name, namespace)
+                    primary_storage_ids[fs_name] = (
+                        fa_dr_helpers.get_filesystem_storage_id(fs_name, namespace)
+                    )
+
+            with ocsci_config.RunWithConfigContext(recovery_index):
+                pending = [
+                    fs_name
+                    for fs_name in primary_fs_names
+                    if not fa_dr_helpers.is_recovery_data_applied(
+                        fs_name, primary_storage_ids[fs_name], namespace
+                    )
+                ]
+
+            if pending:
+                # the download is work of the runner rather than of a cluster,
+                # but every log line is tagged with the context it is emitted
+                # in, so it runs in the one of the primary to keep the whole
+                # collect side of the sequence on a single cluster
+                with ocsci_config.RunWithConfigContext(primary_index):
+                    if not scripts_downloaded:
+                        fa_dr_helpers.verify_recovery_script_dependencies()
+                        os.makedirs(workdir, exist_ok=True)
+                        fa_dr_helpers.download_fs_recovery_scripts(workdir)
+                        scripts_downloaded = True
+                    tarballs[primary_index] = fa_dr_helpers.collect_fs_recovery_data(
+                        pending, workdir, primary_kubeconfig
+                    )
+                with ocsci_config.RunWithConfigContext(recovery_index):
+                    fa_dr_helpers.apply_fs_recovery_data(
+                        tarballs[primary_index],
+                        pending,
+                        workdir,
+                        recovery_kubeconfig,
+                    )
+            else:
+                with ocsci_config.RunWithConfigContext(recovery_index):
+                    log.info(
+                        f"Filesystem(s) {primary_fs_names} already have their "
+                        f"recovery data on "
+                        f"{ocsci_config.get_cluster_name_by_index(recovery_index)}, "
+                        f"skipping the collect and apply scripts"
+                    )
+
+            with ocsci_config.RunWithConfigContext(recovery_index):
+                recovery_fs_names = fa_dr_helpers.get_filesystem_names(namespace)
+                for fs_name in primary_fs_names:
+                    # the copy on the recovery site is a kubectl apply of the CR
+                    # of the primary, so it exists but never mounts. Asking it to
+                    # be healthy here would hang until the timeout.
+                    assert fs_name in recovery_fs_names, (
+                        f"Filesystem {fs_name} is not on the recovery cluster "
+                        f"{ocsci_config.get_cluster_name_by_index(recovery_index)}, "
+                        f"which has {recovery_fs_names}"
+                    )
+                    recovery_storage_ids[fs_name] = (
+                        fa_dr_helpers.ensure_peer_storage_id(
+                            fs_name, primary_storage_ids[fs_name], namespace=namespace
+                        )
+                    )
+                    primary_index_of[fs_name] = primary_index
+                    recovery_index_of[fs_name] = recovery_index
+
+        log.info(
+            f"Fusion Access Metro-DR setup is ready for filesystem(s) "
+            f"{sorted(primary_index_of)}, storage ids {primary_storage_ids} on "
+            f"the primary sites and {recovery_storage_ids} on the recovery sites"
+        )
+        return {
+            "fs_names": sorted(primary_index_of),
+            "cluster_map": cluster_map,
+            "primary_index": primary_index_of,
+            "recovery_index": recovery_index_of,
+            "primary_storage_ids": primary_storage_ids,
+            "recovery_storage_ids": recovery_storage_ids,
+            "tarballs": tarballs,
+        }
+
     return factory
 
 
@@ -8243,6 +8749,7 @@ def cnv_dr_workload(request):
         num_of_vm_appset_push=0,
         num_of_vm_appset_pull=0,
         vm_type=constants.VM_VOLUME_PVC,
+        workload_key_suffix="",
     ):
         """
         Args:
@@ -8250,6 +8757,10 @@ def cnv_dr_workload(request):
             num_of_vm_appset_push (int): Number of ApplicationSet Push type workload to be created
             num_of_vm_appset_pull (int): Number of ApplicationSet Pull type workload to be created
             vm_type (str): Vm type that needs to be created
+            workload_key_suffix (str): Suffix appended to the ENV_DATA workload
+                dictionary key, e.g. "_fusion_access" to look up
+                "dr_cnv_workload_appset_pull_fusion_access" instead of
+                "dr_cnv_workload_appset_pull"
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -8311,7 +8822,9 @@ def cnv_dr_workload(request):
 
         for workload_type, data_key, num_of_vm in workload_types[vm_type]:
             for index in range(num_of_vm):
-                workload_details = ocsci_config.ENV_DATA[data_key][index]
+                workload_details = ocsci_config.ENV_DATA[
+                    data_key + workload_key_suffix
+                ][index]
                 workload = CnvWorkload(
                     workload_type=workload_type,
                     workload_dir=workload_details["workload_dir"],
@@ -8343,6 +8856,16 @@ def cnv_dr_workload(request):
         return instances
 
     def teardown():
+        if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
+            for instance in instances:
+                try:
+                    instance.gather_application_odf_cli()
+                except Exception as gather_ex:
+                    log.warning(
+                        "ODF CLI gather failed for a workload instance; "
+                        "continuing with teardown so delete_workload still runs. "
+                        f"Error: {gather_ex}"
+                    )
         for instance in instances:
             try:
                 instance.delete_workload()
@@ -8367,6 +8890,8 @@ def discovered_apps_dr_workload(request):
         pvc_interface=constants.CEPHBLOCKPOOL,
         multi_ns=False,
         workloads=None,
+        custom_sc=False,
+        workload_key_suffix="",
     ):
         """
         Args:
@@ -8375,6 +8900,12 @@ def discovered_apps_dr_workload(request):
             pvc_interface (str): 'CephBlockPool' or 'CephFileSystem'.
                 This decides whether a RBD based or CephFS based resource is created. RBD is default.
             multi_ns (bool): True for Multi Namespace
+            custom_sc (bool): False by default, will create and use custom Pool and Storage Class
+                when set to True for discovered apps workload
+            workload_key_suffix (str): Suffix appended to the ENV_DATA workload
+                dictionary key, e.g. "_fusion_access" to look up
+                "dr_workload_discovered_apps_rbd_fusion_access" instead of
+                "dr_workload_discovered_apps_rbd"
 
         Raises:
             ResourceNotDeleted: In case workload resources not deleted properly
@@ -8390,7 +8921,10 @@ def discovered_apps_dr_workload(request):
         if multi_ns and kubeobject <= 1:
             raise UnsupportedWorkloadError("kubeobject count should be more than 2")
         if pvc_interface == constants.CEPHFILESYSTEM:
-            workload_key = "dr_workload_discovered_apps_cephfs"
+            if custom_sc:
+                workload_key = "dr_workload_discovered_apps_cephfs_custom_pool_and_sc"
+            else:
+                workload_key = "dr_workload_discovered_apps_cephfs"
         if workloads == "filebrowser":
             if pvc_interface == constants.CEPHFILESYSTEM:
                 workload_key = "dr_workload_discovered_apps_filebrowser_cephfs"
@@ -8402,7 +8936,9 @@ def discovered_apps_dr_workload(request):
             else:
                 workload_key = "dr_workload_discovered_apps_mongodb_rbd"
 
-        workload_details_list = ocsci_config.ENV_DATA[workload_key]
+        workload_details_list = ocsci_config.ENV_DATA[
+            workload_key + workload_key_suffix
+        ]
         if pvc_interface == constants.CEPHBLOCKPOOL:
             pvc_type = constants.RBD_INTERFACE
         elif pvc_interface == constants.CEPHFILESYSTEM:
@@ -8487,7 +9023,7 @@ def discovered_apps_dr_workload(request):
 
         if bool(recipe):
             for index in range(recipe):
-                workload_details = ocsci_config.ENV_DATA[workload_key][index]
+                workload_details = workload_details_list[index]
                 workload_namespace = (
                     create_unique_resource_name("workload-rp", "dist")[:20]
                     + "-"
@@ -8542,6 +9078,23 @@ def discovered_apps_dr_workload(request):
         return instances
 
     def teardown():
+        if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
+            # multi_ns workloads share a single DRPC across instances, so
+            # dedupe by drpc_name to gather exactly once per DRPC.
+            gathered_drpcs = set()
+            for instance in instances:
+                drpc_name = instance.discovered_apps_placement_name
+                if drpc_name in gathered_drpcs:
+                    continue
+                gathered_drpcs.add(drpc_name)
+                try:
+                    instance.gather_application_odf_cli()
+                except Exception as gather_ex:
+                    log.warning(
+                        "ODF CLI gather failed for a workload instance; "
+                        "continuing with teardown so delete_workload still runs. "
+                        f"Error: {gather_ex}"
+                    )
         for index, instance in enumerate(instances):
             try:
                 log.info(instance.__dict__)
@@ -8577,6 +9130,7 @@ def discovered_apps_dr_workload_cnv(request):
         shared_drpc_protection=False,
         vm_type=constants.VM_VOLUME_PVC,
         dr_policy_name=None,
+        workload_key_suffix="",
     ):
         """
         Args:
@@ -8589,6 +9143,10 @@ def discovered_apps_dr_workload_cnv(request):
                                         a workload using the existing DRPC in the same namespace
             vm_type (str): VM deployment type
             dr_policy_name (str): Name of the DRPolicy to use. If None, uses the default.
+            workload_key_suffix (str): Suffix appended to the ENV_DATA workload
+                dictionary key, e.g. "_fusion_access" to look up
+                "dr_cnv_discovered_apps_fusion_access" instead of
+                "dr_cnv_discovered_apps"
         Raises:
             ResourceNotDeletedException: In case workload resources are not deleted
 
@@ -8608,6 +9166,7 @@ def discovered_apps_dr_workload_cnv(request):
             workload_key = "dr_cnv_discovered_apps_shared"
         if custom_sc:
             workload_key = "dr_cnv_discovered_apps_using_custom_pool_and_sc"
+        workload_key += workload_key_suffix
 
         for index in range(pvc_vm):
             workload_details = ocsci_config.ENV_DATA[workload_key][index]
@@ -8658,6 +9217,23 @@ def discovered_apps_dr_workload_cnv(request):
         return instances
 
     def teardown():
+        if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
+            # shared_drpc_protection workloads share a single DRPC, so dedupe
+            # by drpc_name to gather exactly once per DRPC.
+            gathered_drpcs = set()
+            for instance in instances:
+                drpc_name = instance.discovered_apps_placement_name
+                if drpc_name in gathered_drpcs:
+                    continue
+                gathered_drpcs.add(drpc_name)
+                try:
+                    instance.gather_application_odf_cli()
+                except Exception as gather_ex:
+                    log.warning(
+                        "ODF CLI gather failed for a workload instance; "
+                        "continuing with teardown so delete_workload still runs. "
+                        f"Error: {gather_ex}"
+                    )
         if "shared" in request.node.nodeid:
             instances[0].delete_workload(skip_resource_deletion_verification=True)
             instances[1].delete_workload(shared_drpc_protection=True)
@@ -9472,6 +10048,107 @@ def add_env_vars_to_noobaa_core_fixture(request, mcg_obj_session):
     return add_env_vars_to_noobaa_core_implementation
 
 
+@pytest.fixture(scope="session")
+def add_env_vars_to_noobaa_config_session(request, mcg_obj_session):
+    """
+    Session scoped fixture for adding env vars to the noobaa-config configmap
+
+    """
+    return add_env_vars_to_noobaa_config_fixture(request, mcg_obj_session)
+
+
+@pytest.fixture(scope="class")
+def add_env_vars_to_noobaa_config_class(request, mcg_obj_session):
+    """
+    Class-scoped fixture for adding env vars to the noobaa-config configmap
+
+    """
+    return add_env_vars_to_noobaa_config_fixture(request, mcg_obj_session)
+
+
+@pytest.fixture(scope="function")
+def add_env_vars_to_noobaa_config(request, mcg_obj_session):
+    """
+    Function-scoped fixture for adding env vars to the noobaa-config configmap
+
+    """
+    return add_env_vars_to_noobaa_config_fixture(request, mcg_obj_session)
+
+
+def add_env_vars_to_noobaa_config_fixture(request, mcg_obj_session):
+    """
+    Add env vars to the noobaa-config configmap, which the NooBaa pods
+    (including the bg-workers) load their env vars from.
+
+    """
+    with ocsci_config.RunWithProviderConfigContextIfAvailable():
+        configmap_obj = OCP(
+            kind="configmap", namespace=ocsci_config.ENV_DATA["cluster_namespace"]
+        )
+        added_env_vars = []
+
+    def add_env_vars_to_noobaa_config_implementation(new_env_vars_touples):
+        """
+        Implementation of add_env_vars_to_noobaa_config_fixture()
+
+        Args:
+            new_env_vars_touples (list): A list of touples, each containing the env var name and
+                value to be added to the noobaa-config configmap
+                i.e. [("env_var_name_1", "env_var_value_1"), ("env_var_name_2", "env_var_value_2")]
+
+        """
+        with ocsci_config.RunWithProviderConfigContextIfAvailable():
+            configmap_data = configmap_obj.get(
+                resource_name=constants.NOOBAA_CONFIGMAP
+            )["data"]
+
+            new_env_vars = []
+            for env_var, value in new_env_vars_touples:
+                if env_var in configmap_data:
+                    log.warning(
+                        f"Env var {env_var} already exists in the {constants.NOOBAA_CONFIGMAP} configmap"
+                    )
+                    continue
+                new_env_vars.append(f"{env_var}={value}")
+                added_env_vars.append(env_var)
+
+            if not new_env_vars:
+                return
+
+            log.info(
+                f"Adding following new env vars to the {constants.NOOBAA_CONFIGMAP} configmap: "
+                f"{[env_var.split('=')[0] for env_var in new_env_vars]}"
+            )
+            configmap_obj.exec_oc_cmd(
+                f"set data configmap/{constants.NOOBAA_CONFIGMAP} {' '.join(new_env_vars)}",
+                out_yaml_format=False,
+            )
+            mcg_obj_session.wait_for_ready_status()
+
+    def finalizer():
+        """
+        Remove any env vars that were added to the noobaa-config configmap
+
+        """
+        log.info(
+            f"Removing the added env vars from the {constants.NOOBAA_CONFIGMAP} configmap: "
+            f"{added_env_vars}"
+        )
+        if not added_env_vars:
+            return
+
+        with ocsci_config.RunWithProviderConfigContextIfAvailable():
+            configmap_obj.exec_oc_cmd(
+                f"set data configmap/{constants.NOOBAA_CONFIGMAP} "
+                f"{' '.join(f'{env_var}-' for env_var in added_env_vars)}",
+                out_yaml_format=False,
+            )
+            mcg_obj_session.wait_for_ready_status()
+
+    request.addfinalizer(finalizer)
+    return add_env_vars_to_noobaa_config_implementation
+
+
 @pytest.fixture(scope="class")
 def add_env_vars_to_noobaa_endpoint_class(request, mcg_obj_session):
     """
@@ -9852,12 +10529,18 @@ def setup_logwriter_rbd_workload(
 
     """
 
-    def factory(zone_aware=True):
+    def factory(zone_aware=True, sc_name=None, access_mode=None):
         """
         Factory function to setup the logwriter rbd workloads
 
         Args:
             zone_aware (bool): True if the workloads are zone aware False otherwise
+            sc_name (str): Name of the storage class to back the sts volumes with.
+                Defaults to the RBD storage class defined in the template. Used by
+                non ODF stretch clusters, for example Fusion Access, where the
+                volumes are backed by an IBM Storage Scale storage class
+            access_mode (str): Access mode for the sts volumes. Defaults to the
+                access mode defined in the template (RWO)
 
         """
         logwriter_sts_path = constants.LOGWRITER_STS_PATH
@@ -9865,6 +10548,14 @@ def setup_logwriter_rbd_workload(
         sts_data["metadata"]["namespace"] = setup_stretch_cluster_project.namespace
         if not zone_aware:
             sts_data["spec"]["template"]["spec"].pop("topologySpreadConstraints")
+        if sc_name:
+            sts_data["spec"]["volumeClaimTemplates"][0]["spec"][
+                "storageClassName"
+            ] = sc_name
+        if access_mode:
+            sts_data["spec"]["volumeClaimTemplates"][0]["spec"]["accessModes"] = [
+                access_mode
+            ]
 
         logwriter_sts = helpers.create_resource(**sts_data)
         teardown_factory(logwriter_sts)
@@ -9886,27 +10577,31 @@ def setup_logwriter_rbd_workload(
 
 
 @pytest.fixture(scope="session")
-def reduce_expiration_interval_session(add_env_vars_to_noobaa_core_session):
+def reduce_expiration_interval_session(add_env_vars_to_noobaa_config_session):
     """
     Session scoped fixture to reduce the object expiration interval check
 
     """
-    return reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_session)
+    return reduce_expiration_interval_factory(add_env_vars_to_noobaa_config_session)
 
 
 @pytest.fixture()
-def reduce_expiration_interval(add_env_vars_to_noobaa_core_class):
+def reduce_expiration_interval(add_env_vars_to_noobaa_config_class):
     """
     Function scoped fixture to reduce the object expiration interval check
 
     """
-    return reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_class)
+    return reduce_expiration_interval_factory(add_env_vars_to_noobaa_config_class)
 
 
-def reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_class):
+def reduce_expiration_interval_factory(add_env_vars_to_noobaa_config):
     """
     Reduce the interval in which the lifecycle
     background worker is running
+
+    From ODF 5.1 the lifecycle worker runs in the noobaa-bg-workers pod, not
+    noobaa-core. Setting the knob on the shared noobaa-config ConfigMap reaches
+    every NooBaa pod, so it applies wherever the worker runs.
 
     """
 
@@ -9917,7 +10612,7 @@ def reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_class):
 
         """
         new_intervals_in_miliseconds = 60 * interval * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config(
             [(constants.LIFECYCLE_INTERVAL_PARAM, new_intervals_in_miliseconds)]
         )
 
@@ -9925,27 +10620,31 @@ def reduce_expiration_interval_factory(add_env_vars_to_noobaa_core_class):
 
 
 @pytest.fixture(scope="session")
-def change_lifecycle_schedule_min_session(add_env_vars_to_noobaa_core_session):
+def change_lifecycle_schedule_min_session(add_env_vars_to_noobaa_config_session):
     """
     Session scoped fixture to change the lifecycle schedule minute
 
     """
-    return change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_session)
+    return change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_config_session)
 
 
 @pytest.fixture()
-def change_lifecycle_schedule_min(add_env_vars_to_noobaa_core_class):
+def change_lifecycle_schedule_min(add_env_vars_to_noobaa_config_class):
     """
     Function scoped fixture to change the lifecycle schedule minute
 
     """
-    return change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_class)
+    return change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_config_class)
 
 
-def change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_class):
+def change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_config):
     """
     Change the lifecycle schedule minute. i.e, that is delay between
     the each run when lifecycle expiration is identfied.
+
+    From ODF 5.1 the lifecycle worker runs in the noobaa-bg-workers pod, not
+    noobaa-core. Setting the knob on the shared noobaa-config ConfigMap reaches
+    every NooBaa pod, so it applies wherever the worker runs.
 
     """
 
@@ -9956,7 +10655,7 @@ def change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_class):
 
         """
         new_interval_in_milliseconds = 60 * interval * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config(
             [(constants.LIFECYCLE_SCHED_MINUTES, new_interval_in_milliseconds)]
         )
 
@@ -9965,11 +10664,15 @@ def change_lifecycle_schedule_min_factory(add_env_vars_to_noobaa_core_class):
 
 @pytest.fixture()
 def change_lifecycle_batch_size(
-    add_env_vars_to_noobaa_core_class, add_env_vars_to_noobaa_endpoint_class
+    add_env_vars_to_noobaa_config_class, add_env_vars_to_noobaa_endpoint_class
 ):
     """
     Change the batch size for the object lifecycle
     by modifying the environment variable LIFECYCLE_BATCH_SIZE
+
+    The lifecycle worker runs in the noobaa-bg-workers pod from ODF 5.1; the
+    shared noobaa-config ConfigMap reaches it. The endpoint is patched directly
+    as its env is not sourced from that ConfigMap.
 
     """
 
@@ -9979,7 +10682,7 @@ def change_lifecycle_batch_size(
             new_lifecycle_batch_size (int): New value for the lifecycle batch size
 
         """
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config_class(
             [(constants.LIFECYCLE_BATCH_SIZE_PARAM, new_lifecycle_batch_size)]
         )
 
@@ -9991,9 +10694,13 @@ def change_lifecycle_batch_size(
 
 
 @pytest.fixture()
-def reduce_replication_delay(add_env_vars_to_noobaa_core_class):
+def reduce_replication_delay(add_env_vars_to_noobaa_config_class):
     """
     Fixture to reduce the replication cycle delay
+
+    From ODF 5.1 the replication scanners run in the noobaa-bg-workers pod, not
+    noobaa-core. Setting the knobs on the shared noobaa-config ConfigMap reaches
+    every NooBaa pod, so they apply wherever the scanners run.
 
     """
 
@@ -10008,7 +10715,7 @@ def reduce_replication_delay(add_env_vars_to_noobaa_core_class):
             (constants.BUCKET_REPLICATOR_DELAY_PARAM, new_delay_in_milliseconfs),
             (constants.BUCKET_LOG_REPLICATOR_DELAY_PARAM, new_delay_in_milliseconfs),
         ]
-        add_env_vars_to_noobaa_core_class(new_env_var_touples)
+        add_env_vars_to_noobaa_config_class(new_env_var_touples)
 
     return factory
 
@@ -10325,12 +11032,17 @@ def create_scale_pods_and_pvcs_using_kube_job_on_hci_clients(request):
 
 
 @pytest.fixture()
-def reduce_replication_delay_setup(add_env_vars_to_noobaa_core_class):
+def reduce_replication_delay_setup(add_env_vars_to_noobaa_config_class):
     """
     A fixture to reduce the replication delay to one minute.
 
+    From ODF 5.1 the replication scanners run in the noobaa-bg-workers pod, not
+    noobaa-core. Setting the knobs on the shared noobaa-config ConfigMap reaches
+    every NooBaa pod, so they apply wherever the scanners run.
+
     Args:
-        new_delay_in_miliseconds (function): A function to add env vars to the noobaa-core pod
+        add_env_vars_to_noobaa_config_class (function): A function to add env vars to the
+            noobaa-config configmap
 
     """
     log.warning("Reducing replication delay")
@@ -10340,7 +11052,7 @@ def reduce_replication_delay_setup(add_env_vars_to_noobaa_core_class):
             (constants.BUCKET_REPLICATOR_DELAY_PARAM, new_delay_in_miliseconds),
             (constants.BUCKET_LOG_REPLICATOR_DELAY_PARAM, new_delay_in_miliseconds),
         ]
-        add_env_vars_to_noobaa_core_class(new_env_var_tuples)
+        add_env_vars_to_noobaa_config_class(new_env_var_tuples)
 
     return factory
 
@@ -10810,7 +11522,12 @@ def run_description():
     fixture to create description file for the run
     """
     testrun_name = get_testrun_name()
-    build_id = get_ocs_build_number()
+    # OCP-only deploy: no OCS CSV yet — get_ocs_build_number also self-gates
+    build_id = (
+        ""
+        if ocsci_config.ENV_DATA.get("skip_ocs_deployment")
+        else get_ocs_build_number()
+    )
     build_str = f"BUILD ID: {build_id}" if build_id else ""
     run_name = f"{testrun_name} ({build_str})"
     teardown = ocsci_config.RUN["cli_params"].get("teardown")
@@ -11177,12 +11894,25 @@ def pytest_sessionstart(session):
 
     if not (
         ocsci_config.multicluster
-        and ocsci_config.UPGRADE.get("upgrade", False)
+        and ocsci_config.UPGRADE.get("deploy_rdr_workload_at_session_start", False)
         and ocsci_config.MULTICLUSTER.get("multicluster_mode", None) == "regional-dr"
     ):
         return
 
     prev_ctx = ocsci_config.cur_index
+    # Update the ODF CLI DR kubeconfig paths before deploying the DR workloads.
+    # This mirrors the update_odf_cli_dr_kubeconfigs fixture, which cannot be
+    # requested from a session hook, so the underlying helpers are called here.
+    try:
+        from ocs_ci.helpers.odf_cli import odf_cli_setup_helper
+
+        log.info("Setting up ODF CLI binary and updating DR kubeconfigs")
+        odf_cli_setup_helper()
+        dr_helpers.update_odf_cli_dr_config_kubeconfigs()
+    except Exception as e:
+        log.warning(
+            f"Failed to update ODF CLI DR kubeconfigs at session start, not failing the run: {e}"
+        )
     log.info("Setting up dr workloads running along the session")
     factory, teardown = create_workload_factory()
     session._dr_workload_teardown = teardown
@@ -12387,10 +13117,10 @@ def fill_job_factory(request):
     def factory(
         name=None,
         block_size="1M",
-        cpu_request="100m",
-        mem_request="128Mi",
-        cpu_limit="500m",
-        mem_limit="256Mi",
+        cpu_request=None,
+        mem_request=None,
+        cpu_limit=None,
+        mem_limit=None,
         fill_mode="zero",
         base_yaml_path=constants.FILL_POOL_JOB_YAML,
         pvc_name=None,
@@ -12402,12 +13132,17 @@ def fill_job_factory(request):
 
         Args:
             name (str): Name of the Pod to create.
-            block_size (str): Block size for the dd command.
-            cpu_request (str): CPU request for the Pod.
-            mem_request (str): Memory request for the Pod.
-            cpu_limit (str): CPU limit for the Pod.
-            mem_limit (str): Memory limit for the Pod.
-            fill_mode (str): Mode of filling data, either 'zero' or 'random'.
+            block_size (str): Block size for the fill command.
+            cpu_request (str): CPU request for the Pod. Defaults by fill_mode
+                (500m incompressible, 100m otherwise).
+            mem_request (str): Memory request for the Pod. Defaults by
+                fill_mode (512Mi incompressible, 128Mi otherwise).
+            cpu_limit (str): CPU limit for the Pod. Defaults by fill_mode
+                (2 incompressible, 500m otherwise).
+            mem_limit (str): Memory limit for the Pod. Defaults by fill_mode
+                (2Gi incompressible, 256Mi otherwise).
+            fill_mode (str): Data generator: 'zero', 'random', or 'incompressible'.
+                Use 'incompressible' to increase Ceph used-raw capacity on RBD.
             base_yaml_path (str): Path to the base Job YAML manifest.
             pvc_name (str): Name of the PVC to create and attach to the Pod.
             sc_name (str): StorageClass name for the PVC.

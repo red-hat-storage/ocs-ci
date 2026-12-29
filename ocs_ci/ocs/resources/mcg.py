@@ -672,6 +672,7 @@ class MCG:
         namespace_policy,
         replication_policy,
         vector_policy=None,
+        archive_policy=None,
     ):
         """
         Creates a new NooBaa bucket class using a template YAML
@@ -684,6 +685,8 @@ class MCG:
             replication_policy (dict): The replication policy dictionary
             vector_policy (dict): The vector policy for vector buckets with
                 resource and vectorDBType fields
+            archive_policy (str): Name of the archive NamespaceStore to use
+                as the deepArchiveResource in the archivePolicy spec
 
         Returns:
             OCS: The bucket class resource
@@ -740,6 +743,11 @@ class MCG:
             bc_data["spec"]["vectorPolicy"] = {
                 "resource": vector_policy["resource"],
                 "vectorDBType": vector_policy["vectorDBType"],
+            }
+
+        if archive_policy:
+            bc_data["spec"]["archivePolicy"] = {
+                "deepArchiveResource": archive_policy,
             }
 
         return create_resource(**bc_data)
@@ -837,6 +845,36 @@ class MCG:
                 f"with policy {namespace_policy_type} is not supported"
             )
 
+    @config.run_with_provider_context_if_available
+    def update_bucket_placement(self, bucket_name, placement, backingstore_names):
+        """
+        Update the placement of a bucket's first tier using the NooBaa CLI
+
+        This is only valid for buckets created via S3. The placement of a bucket that
+        was created through an OBC is controlled by its BucketClass, and must be updated
+        there instead.
+
+        The command is run from the noobaa-operator pod, since the CLI binaries that
+        ocs-ci downloads do not include 'bucket update-placement' yet.
+        TODO: switch to self.exec_mcg_cmd once the odf/mcg CLI includes the command
+
+        Args:
+            bucket_name (str): Name of the bucket
+            placement (str): Spread or Mirror
+            backingstore_names (list): Names of the backingstores to place the bucket on
+
+        """
+        logger.info(
+            f"Updating the placement of {bucket_name} to {placement} "
+            f"over {backingstore_names}"
+        )
+        self.operator_pod.exec_cmd_on_pod(
+            f"noobaa-operator bucket update-placement {bucket_name} "
+            f"--placement {placement} --backingstores {','.join(backingstore_names)}",
+            out_yaml_format=False,
+            container_name="noobaa-operator",
+        )
+
     def check_if_mirroring_is_done(self, bucket_name, timeout=900):
         """
         Check whether all object chunks in a bucket
@@ -867,6 +905,8 @@ class MCG:
                 raise
 
             for written_object in obj_list:
+                # A missing size must fail loudly - see the comment on "size" below
+                object_size = written_object["size"]
                 try:
                     object_chunks = (
                         self.send_rpc_query(
@@ -876,6 +916,9 @@ class MCG:
                                 "bucket": bucket_name,
                                 "key": written_object.get("key"),
                                 "obj_id": written_object.get("obj_id"),
+                                # size is required - without it, core computes a NaN
+                                # byte range and the read_object_mapping RPC fails
+                                "size": object_size,
                             },
                         )
                         .json()
@@ -1423,3 +1466,58 @@ class MCG:
         self.exec_mcg_cmd(
             cmd=cmd,
         )
+
+    @staticmethod
+    def get_mcg_core_image_containers():
+        """
+        Discover the containers running the MCG core image, across active pods
+        (phase Running or Pending; terminal pods are ignored as non-replicas).
+
+        A container is "runnable" when it is exec-able (Running pod + container in
+        the "running" state). Readiness is NOT required: noobaa-core is an
+        active/standby pair and the standby stays not-ready on purpose, yet runs
+        the same image and must be inspected. Any other active image-matching
+        container (Pending pod, or waiting/crash-looping/terminating) is returned
+        in "excluded" so callers can refuse to pass on a partial replica set.
+
+        Static so callers need no MCG instance just to inspect the containers.
+
+        Returns:
+            tuple: (runnable, excluded) where runnable is a list of
+                (Pod, container_name) and excluded is a list of
+                (pod_name, container_name, reason)
+
+        """
+        pod_ocp = OCP(
+            kind=constants.POD,
+            namespace=config.ENV_DATA["cluster_namespace"],
+            selector=constants.NOOBAA_APP_LABEL,
+        )
+        runnable = []
+        excluded = []
+        active_phases = (constants.STATUS_RUNNING, constants.STATUS_PENDING)
+        for pod_data in pod_ocp.get()["items"]:
+            phase = pod_data.get("status", {}).get("phase")
+            if phase not in active_phases:
+                continue
+            container_states = {
+                status["name"]: status.get("state") or {}
+                for status in pod_data.get("status", {}).get("containerStatuses") or []
+            }
+            pod_name = pod_data["metadata"]["name"]
+            pod_obj = Pod(**pod_data)
+            for container in pod_data["spec"]["containers"]:
+                name = container["name"]
+                if constants.MCG_CORE_IMAGE_NAME_SUBSTRING not in container["image"]:
+                    continue
+                state = container_states.get(name, {})
+                if phase == constants.STATUS_RUNNING and "running" in state:
+                    runnable.append((pod_obj, name))
+                else:
+                    reason = (
+                        f"pod phase {phase}"
+                        if phase != constants.STATUS_RUNNING
+                        else f"container state '{next(iter(state), 'unknown')}'"
+                    )
+                    excluded.append((pod_name, name, reason))
+        return runnable, excluded

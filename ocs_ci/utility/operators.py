@@ -8,7 +8,6 @@ from ocs_ci.deployment.disconnected import prune_and_mirror_index_image
 from ocs_ci.ocs import constants
 from ocs_ci.utility import templating
 from ocs_ci.framework import config
-from ocs_ci.ocs import node
 from ocs_ci.ocs.resources.csv import CSV, get_csvs_start_with_prefix
 from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.resources.packagemanifest import PackageManifest
@@ -30,6 +29,7 @@ from ocs_ci.utility.utils import wait_for_machineconfigpool_status
 
 import logging
 import os
+import subprocess
 import yaml
 from distutils.version import LooseVersion
 from tempfile import NamedTemporaryFile
@@ -41,9 +41,8 @@ logger = logging.getLogger(__name__)
 # Operators related constants
 UNRELEASED_OPERATORS_FBC_IMAGE = "quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc"
 OPERATORS_TEMPLATES_DIR = os.path.join(constants.TEMPLATE_DIR, "operators")
-UNRELEASED_DEFAULT_MIRROR = (
-    "quay.io/redhat-user-workloads/ocp-art-tenant/art-images-share"
-)
+UNRELEASED_DEFAULT_MIRROR = "registry.stage.redhat.io"
+UNRELEASED_DEFAULT_SOURCE = "registry.redhat.io"
 
 
 def get_openshift_registry_namespace(ocp_version):
@@ -61,19 +60,6 @@ class Operator:
     unreleased_catalog_image_tag: str = None
     namespace: str = None
     disconnected_required_packages: list[str] = []
-    """
-    Get the list of related images from the unreleased catalog image
-    Example:
-    ```
-    oras discover --format \
-        json quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc:ocp__4.21__kubernetes-nmstate-rhel9-operator \
-        | jq -r '.referrers[] | select(.artifactType == "application/vnd.konflux-ci.attached-artifact") \
-        | .digest' | xargs -I {} oras pull \
-        quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc@{} && cat related-images.json \
-        | jq -r '.[]' | sed 's/@sha256:.*//'
-    ```
-    """
-    unreleased_images: list[str] = []
     unreleased_mirror: str = UNRELEASED_DEFAULT_MIRROR
 
     def __init__(self, create_catalog: bool = False):
@@ -123,22 +109,22 @@ class Operator:
         self.catalog_name = self.unreleased_catalog_name
 
     def get_idms_data(self):
-        if not self.unreleased_images:
-            raise ValueError("Child class must define attribute `unreleased_images`")
+        """
+        Create a simplified IDMS that mirrors registry.redhat.io to registry.stage.redhat.io.
+        This replaces the old complex approach of mirroring individual images.
+        """
         unreleased_catalog_idms_data = templating.load_yaml(
             os.path.join(
                 OPERATORS_TEMPLATES_DIR, "unreleased-operator-catalog-idms.yaml"
             )
         )
         unreleased_catalog_idms_data["metadata"]["name"] = self.catalog_name
-        unreleased_catalog_idms_data["spec"]["imageDigestMirrors"] = []
-        for image in self.unreleased_images:
-            unreleased_catalog_idms_data["spec"]["imageDigestMirrors"].append(
-                {
-                    "mirrors": [self.unreleased_mirror],
-                    "source": image,
-                }
-            )
+        unreleased_catalog_idms_data["spec"]["imageDigestMirrors"] = [
+            {
+                "mirrors": [self.unreleased_mirror],
+                "source": UNRELEASED_DEFAULT_SOURCE,
+            }
+        ]
         return unreleased_catalog_idms_data
 
     def create_idms_for_unreleased_catalog(self):
@@ -449,14 +435,6 @@ class NMStateOperator(Operator):
         self.unreleased_catalog_image_tag: str = (
             f"ocp__{ocp_version}__kubernetes-nmstate-rhel9-operator"
         )
-        ns = get_openshift_registry_namespace(ocp_version)
-        self.unreleased_images = [
-            f"{ns}/kubernetes-nmstate-operator-bundle",
-            f"{ns}/kubernetes-nmstate-rhel9-operator",
-            f"{ns}/nmstate-console-plugin-rhel9",
-            f"{ns}/ose-kube-rbac-proxy-rhel9",
-            f"{ns}/ose-kubernetes-nmstate-handler-rhel9",
-        ]
         self.namespace = constants.NMSTATE_NAMESPACE
         self.disconnected_required_packages = [
             "kubernetes-nmstate-operator",
@@ -540,6 +518,8 @@ class NMStateOperator(Operator):
         # nmstate-operator-*
         # nmstate-webhook-*
         # nmstate-handler-* for each node
+        from ocs_ci.ocs import node
+
         number_of_expected_pods = 4 + len(node.get_all_nodes())
         sample = TimeoutSampler(
             timeout=300,
@@ -593,14 +573,6 @@ class LocalStorageOperator(Operator):
         self.unreleased_catalog_image_tag: str = (
             f"ocp__{ocp_version}__ose-local-storage-rhel9-operator"
         )
-        ns = get_openshift_registry_namespace(ocp_version)
-        self.unreleased_images = [
-            f"{ns}/ose-kube-rbac-proxy-rhel9",
-            f"{ns}/ose-local-storage-diskmaker-rhel9",
-            f"{ns}/ose-local-storage-mustgather-rhel9",
-            f"{ns}/ose-local-storage-operator-bundle",
-            f"{ns}/ose-local-storage-rhel9-operator",
-        ]
         self.disconnected_required_packages = [
             "local-storage-operator",
         ]
@@ -618,16 +590,39 @@ class LocalStorageOperator(Operator):
             "olm.providedAPIs": "LocalVolume.v1.local.storage.openshift.io",
         }
 
+    @retry(TimeoutExpiredError, tries=2, delay=10, backoff=1)
     def _deployment_verification(self):
-        """
-        Verify the deployment of the local storage operator
-        """
-        local_storage_operator = OCP(kind=constants.POD, namespace=self.namespace)
-        assert local_storage_operator.wait_for_resource(
-            condition=constants.STATUS_RUNNING,
-            selector=constants.LOCAL_STORAGE_OPERATOR_LABEL,
-            timeout=600,
-        ), "Local storage operator did not reach running phase"
+        """Include LSO bundle pull errors when the operator pod times out."""
+        pods = OCP(kind=constants.POD, namespace=self.namespace)
+        try:
+            lso_pods_ready = pods.wait_for_resource(
+                condition=constants.STATUS_RUNNING,
+                selector=constants.LOCAL_STORAGE_OPERATOR_LABEL,
+                timeout=600,
+            )
+            assert lso_pods_ready, "Local storage operator did not reach running phase"
+        except TimeoutExpiredError as timeout:
+            events = OCP(
+                kind=constants.EVENT, namespace=constants.MARKETPLACE_NAMESPACE
+            )
+            try:
+                warnings = events.get(
+                    field_selector="type=Warning,reason=Failed,involvedObject.kind=Pod",
+                    dont_raise=True,
+                )
+            except subprocess.TimeoutExpired:
+                logger.warning("Timed out fetching Marketplace events for LSO")
+                warnings = None
+            for event in (warnings or {}).get("items", []):
+                message = event.get("message", "")
+                if (
+                    message.startswith("Failed to pull image")
+                    and "local-storage-operator-bundle" in message
+                ):
+                    timeout.add_note(
+                        f"Marketplace event for {event['involvedObject']['name']}: {message}"
+                    )
+            raise
 
 
 class MetalLBOperator(Operator):
@@ -637,14 +632,6 @@ class MetalLBOperator(Operator):
         self.unreleased_catalog_image_tag: str = (
             f"ocp__{ocp_version}__metallb-rhel9-operator"
         )
-        ns = get_openshift_registry_namespace(ocp_version)
-        self.unreleased_images = [
-            f"{ns}/frr-rhel9",
-            f"{ns}/metallb-rhel9-operator",
-            f"{ns}/metallb-rhel9",
-            f"{ns}/ose-kube-rbac-proxy-rhel9",
-            f"{ns}/ose-metallb-operator-bundle",
-        ]
         self.disconnected_required_packages = [
             "metallb-operator",
         ]
@@ -688,28 +675,6 @@ class OADPOperator(Operator):
             self.unreleased_catalog_image_tag = config.ENV_DATA.get(
                 "use_custom_unreleased_catalog_image_tag_oadp"
             )
-        self.unreleased_images = [
-            "registry.redhat.io/oadp/oadp-cli-binaries-rhel9",
-            "registry.redhat.io/oadp/oadp-hypershift-velero-plugin-rhel9",
-            "registry.redhat.io/oadp/oadp-kubevirt-datamover-controller-rhel9",
-            "registry.redhat.io/oadp/oadp-kubevirt-datamover-plugin-rhel9",
-            "registry.redhat.io/oadp/oadp-kubevirt-velero-plugin-rhel9",
-            "registry.redhat.io/oadp/oadp-mustgather-rhel9",
-            "registry.redhat.io/oadp/oadp-non-admin-rhel9",
-            "registry.redhat.io/oadp/oadp-operator-bundle",
-            "registry.redhat.io/oadp/oadp-rhel9-operator",
-            "registry.redhat.io/oadp/oadp-velero-plugin-for-aws-rhel9",
-            "registry.redhat.io/oadp/oadp-velero-plugin-for-gcp-rhel9",
-            "registry.redhat.io/oadp/oadp-velero-plugin-for-legacy-aws-rhel9",
-            "registry.redhat.io/oadp/oadp-velero-plugin-for-microsoft-azure-rhel9",
-            "registry.redhat.io/oadp/oadp-velero-plugin-rhel9",
-            "registry.redhat.io/oadp/oadp-velero-rhel9",
-            "registry.redhat.io/oadp/oadp-vm-file-restore-rhel9",
-            "registry.redhat.io/oadp/oadp-vmdp-binaries-rhel9",
-            "registry.redhat.io/oadp/oadp-vmfr-access-filebrowser-rhel9",
-            "registry.redhat.io/oadp/oadp-vmfr-access-rhel9",
-            "registry.redhat.io/oadp/oadp-vmfr-access-sshd-rhel9",
-        ]
         self.disconnected_required_packages = [
             "redhat-oadp-operator",
         ]
@@ -749,13 +714,6 @@ class IngressNodeFirewallOperator(Operator):
         self.unreleased_catalog_image_tag: str = (
             f"ocp__{ocp_version}__ingress-node-firewall-rhel9-operator"
         )
-        ns = get_openshift_registry_namespace(ocp_version)
-        self.unreleased_images = [
-            f"{ns}/ingress-node-firewall-operator-bundle",
-            f"{ns}/ingress-node-firewall-rhel9-operator",
-            f"{ns}/ingress-node-firewall-rhel9",
-            f"{ns}/ose-kube-rbac-proxy-rhel9",
-        ]
         self.disconnected_required_packages = [
             "ingress-node-firewall",
         ]

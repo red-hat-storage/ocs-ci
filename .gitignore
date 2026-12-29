@@ -21,3 +21,4 @@ external/
 apidoc/*
 _build/*
 bugzilla.cfg
+**/.DS_Store

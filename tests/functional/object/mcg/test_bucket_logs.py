@@ -40,12 +40,16 @@ class TestBucketLogs(MCGTest):
     """
 
     @pytest.fixture(scope="class", autouse=True)
-    def reduce_log_uploader_worker_interval(self, add_env_vars_to_noobaa_core_class):
+    def reduce_log_uploader_worker_interval(self, add_env_vars_to_noobaa_config_class):
         """
         Reduce the interval in which the bucket log uploader runs
+
+        From ODF 5.1 the Bucket Log Uploader runs in the noobaa-bg-workers pod,
+        not noobaa-core. Setting the interval on the shared noobaa-config
+        ConfigMap reaches every NooBaa pod, so it applies wherever it runs.
         """
         new_interval_in_miliseconds = 60 * 1000
-        add_env_vars_to_noobaa_core_class(
+        add_env_vars_to_noobaa_config_class(
             [
                 (
                     constants.BUCKET_LOG_UPLOADER_DELAY_PARAM,
@@ -252,7 +256,7 @@ class TestBucketLogs(MCGTest):
         expected_ops = []
         for obj_key in obj_keys:
             for op in ["PUT", "DELETE", "GET", "HEAD"]:
-                expected_ops.append((op, f"/{source_bucket}/{obj_key}"))
+                expected_ops.append((op, obj_key))
 
         blm.await_and_verify_bucket_logs(
             logs_bucket, source_bucket, expected_ops, check_intent=True

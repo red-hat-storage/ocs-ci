@@ -259,3 +259,23 @@ def safe_teardown_delete_all_autoscalers(namespace=None):
         time.sleep(time_remaining)
 
     delete_all_storage_autoscalers(namespace)
+
+
+def get_storage_autoscaler_spec(resource_name=None, namespace=None):
+    """
+    Return the .spec of a StorageAutoScaler CR.
+
+    Args:
+        resource_name (str): Name of the StorageAutoScaler. If omitted, the first one found is used.
+        namespace (str): The namespace of the auto-scaler resource.
+
+    Returns:
+        dict: The spec of the StorageAutoScaler, or {} if none exist.
+    """
+    namespace = namespace or config.ENV_DATA["cluster_namespace"]
+    names = get_all_storage_autoscaler_names(namespace=namespace)
+    if not names:
+        return {}
+    storage_auto_scaler = OCP(kind=constants.STORAGE_AUTO_SCALER, namespace=namespace)
+    data = storage_auto_scaler.get(resource_name=resource_name or names[0])
+    return data.get("spec", {})

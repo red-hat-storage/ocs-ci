@@ -17,6 +17,10 @@ from ocs_ci.ocs import constants
 from ocs_ci.ocs.cluster import is_hci_provider_cluster
 from ocs_ci.ocs.ui.page_objects.alerting import Runbook
 from ocs_ci.ocs.ui.page_objects.page_navigator import PageNavigator
+from ocs_ci.utility.version import (
+    get_semantic_running_odf_version,
+    get_semantic_version,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -35,7 +39,7 @@ internal_mode_OCP_ODF_alerts = {
     constants.ALERT_CEPH_POOL_QUOTA_BYTES_NEAR_EXHAUSTION: "3695319b318fd9167af7ccaaa66cb802",
     constants.ALERT_MGRISABSENT: "6f60fe15ad5ac9b1dde9e933fd1c59aa",
     constants.ALERT_MGRISMISSINGREPLICAS: "b3757ad3e40a6865772759a3652b1f54",
-    constants.ALERT_CEPH_MDS_MISSING_REPLICAS: "003d21ab882afa98663887ed5695d12f",
+    constants.ALERT_CEPH_MDS_MISSING_REPLICAS: "4cf38335149708fcf30f38ab17cbf149",
     constants.ALERT_MONQUORUMATRISK: "2e77dc226b8026833854cd9ad66653e3",
     constants.ALERT_MONQUORUMLOST: "b1cc0824d91dd3408c8277923ff60501",
     constants.ALERT_CEPH_MON_HIGH_NUMBER_OF_LEADER_CHANGES: "445b3522779a9bfd96467758bf610149",
@@ -43,7 +47,7 @@ internal_mode_OCP_ODF_alerts = {
     constants.ALERT_CEPH_OSD_CRITICALLY_FULL: "08ffb8cc96bd8e063d156725aee8009c",
     constants.ALERT_OBC_QUOTA_OBJECTS_ALERT: "af3ca514d544d19effed127ea939078f",
     constants.ALERT_OBC_QUOTA_BYTES_EXHAUSED_ALERT: "07cba786a43d821fb155c14d46b0bf41",
-    constants.ALERT_CLUSTEROBJECTSTORESTATE: "8d3b68a43603c0cfe06d146a571e28c4",
+    constants.ALERT_CLUSTEROBJECTSTORESTATE: "c8ada45ab731ccaaf9d58c816f1a0a5e",
     constants.ALERT_ODF_RBD_CLIENT_BLOCKED: "f0c5f376ca52bb4acb3f51d345269834",
     constants.ALERT_ODF_MIRROR_DAEMON_STATUS: "cd721b8b90942fe527dc24661a044100",
     constants.ALERT_ODF_MIRRORING_IMAGE_HEALTH: "2f63d9aea88be3e94f16bea912105ffd",
@@ -64,6 +68,19 @@ internal_mode_OCP_ODF_alerts = {
     constants.ALERT_ODF_NODE_LATENCY_HIGH_NON_OSD_NODES: "a69390757c49cd65566128207d38e115",
     constants.ALERT_ODF_NODE_LATENCY_HIGH_OSD_NODES: "b00c0638019d337cc8ca01734331cf2f",
 }
+
+cr_status_phase_alerts_odf_5_1_plus = {
+    constants.ALERT_OCSCephBlockPoolPhaseFailure: "cde92995b8eaa551f34c638c69e76711",
+    constants.ALERT_OCSCephBlockPoolRadosNamespacePhaseFailure: "1c57ba140b42f57fb3d3c37e4d4e0b36",
+    constants.ALERT_OCSCephFilesystemPhaseFailure: "7a448ea142e8419524f46c78fb9002cc",
+    constants.ALERT_OCSCephFilesystemSubVolumeGroupPhaseFailure: "420859c8ce8b335e8ff5633a39a7282e",
+    constants.ALERT_OCSCephClusterPhaseFailure: "c22591501606d750d387564511af5b38",
+    constants.ALERT_OCSCephNFSPhaseFailure: "c4573bbd3c0fcb6f406f59011d1f5c90",
+    constants.ALERT_OCSCephNVMeOFGatewayPhaseFailure: "66b79baa36794e184f9a678d3a3ef72f",
+    constants.ALERT_OCSCephRBDMirrorPhaseFailure: "6ac4d30de81bbc7672c7d2e5ad40be87",
+    constants.ALERT_OCSCephObjectStoreUserPhaseFailure: "28be52b14970cb78f2682f6011b6d4f8",
+    constants.ALERT_OCSNooBaaPhaseFailure: "9a7d37707f74267dd9d11a947e46a774",
+}
 provider_mode_alerts = {
     constants.ALERT_STORAGECLIENTHEARTBEATMISSED: "f649b222a76e8b5e72ad6427fa610bdc",
     constants.ALERT_STORAGECLIENTINCOMPATIBLEOPERATORVERSION: "6365d0af0198bd4c6a40f68b7382f942",
@@ -73,13 +90,20 @@ provider_mode_alerts = {
 @pytest.fixture(scope="class")
 def alerts_expected():
     """
-    Get alerts hash values based on the cluster mode
+    Get alerts hash values based on the cluster mode and ODF version.
+    CR Status Phase failure alerts are only available in ODF 5.1+.
 
     """
+    alerts = dict(internal_mode_OCP_ODF_alerts)
+
+    odf_version = get_semantic_running_odf_version()
+    if odf_version >= get_semantic_version("5.1"):
+        alerts.update(cr_status_phase_alerts_odf_5_1_plus)
+
     if is_hci_provider_cluster():
-        return {**internal_mode_OCP_ODF_alerts, **provider_mode_alerts}
-    else:
-        return internal_mode_OCP_ODF_alerts
+        alerts.update(provider_mode_alerts)
+
+    return alerts
 
 
 @tier2
@@ -118,6 +142,11 @@ def test_runbooks(setup_ui, alerts_expected):
         runbook_actual = alert_details_page.get_raw_runbook()
 
         alert_details_page.navigate_backward()
+
+        if runbook_actual is None:
+            logger.error(f"No runbook link found for alert {alert_name}")
+            test_res[alert_name] = False
+            continue
 
         text_valid = runbook_actual.check_text_content(mandatory_headers, alert_name)
         text_as_expected = runbook_actual == Runbook(runbook_hash=runbook_hash)
