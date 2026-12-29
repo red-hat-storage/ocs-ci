@@ -1851,6 +1851,87 @@ def nsfs_simulate_archive_restore(nsfs_obj, object_key, days):
     logger.info(f"Simulated restore completion on NSFS file: {result}")
 
 
+def nsfs_list_archive_files(nsfs_obj):
+    """
+    List the data files stored on an NSFS archive target.
+
+    NooBaa stores the data of archived objects under noobaa_storage/ on the NSFS
+    bucket that backs the archive NamespaceStore. The files are listed through a
+    noobaa-endpoint pod, which mounts the PVC at /nsfs/<nss_name>/<bucket_name>.
+
+    The listing fails if the NSFS bucket directory is not mounted or a directory
+    cannot be scanned, so that an unreachable archive target is never mistaken for
+    a reclaimed one. A missing noobaa_storage/ directory under an existing NSFS
+    bucket directory is treated as an empty listing.
+
+    Args:
+        nsfs_obj (NSFS): The NSFS object with nss and bucket_name attributes
+
+    Returns:
+        list: The paths of the data files under noobaa_storage/
+
+    """
+    bucket_path = f"/nsfs/{nsfs_obj.nss.name}/{nsfs_obj.bucket_name}"
+    base_path = f"{bucket_path}/noobaa_storage"
+    script = (
+        "import os\n"
+        f"assert os.path.isdir({bucket_path!r}), 'NSFS bucket dir is not available'\n"
+        "def fail(err):\n"
+        "    raise err\n"
+        f"if os.path.isdir({base_path!r}):\n"
+        f"    for root, _, files in os.walk({base_path!r}, onerror=fail):\n"
+        "        for name in files:\n"
+        "            print(os.path.join(root, name))\n"
+    )
+    # Pick a Running endpoint pod to avoid Terminating or not-yet-Ready pods
+    endpoint_pod = Pod(
+        **get_pods_having_label(
+            label=constants.NOOBAA_ENDPOINT_POD_LABEL,
+            namespace=config.ENV_DATA["cluster_namespace"],
+            statuses=[constants.STATUS_RUNNING],
+        )[0]
+    )
+    output = endpoint_pod.exec_cmd_on_pod(
+        f"python3 -c {shlex.quote(script)}", out_yaml_format=False
+    )
+    return output.split()
+
+
+def wait_for_nsfs_archive_file_count(nsfs_obj, expected_count, timeout=300, sleep=10):
+    """
+    Wait for the number of data files on an NSFS archive target to reach a value.
+    Used to wait for the reclaim of archived data, which is done by background workers.
+
+    Args:
+        nsfs_obj (NSFS): The NSFS object with nss and bucket_name attributes
+        expected_count (int): The expected number of data files
+        timeout (int): The maximum time in seconds to wait
+        sleep (int): The time in seconds to wait between checks
+
+    Returns:
+        list: The paths of the data files once the expected count is reached
+
+    Raises:
+        UnexpectedBehaviour: If the expected count was not reached in time
+
+    """
+    sampler = TimeoutSampler(timeout, sleep, nsfs_list_archive_files, nsfs_obj)
+    try:
+        for files in sampler:
+            logger.info(
+                f"Archive data files on {nsfs_obj.bucket_name}: "
+                f"{len(files)}, expected {expected_count}"
+            )
+            if len(files) == expected_count:
+                return files
+    except TimeoutExpiredError:
+        raise UnexpectedBehaviour(
+            f"Expected {expected_count} archive data files on {nsfs_obj.bucket_name} "
+            f"after {timeout} seconds, last result: {sampler.last_result}, "
+            f"last listing error: {type(sampler.last_exception).__name__}"
+        )
+
+
 def s3_put_object_tagging(s3_obj, bucketname, object_key, tags):
     """
     Boto3 client based object tagging
@@ -3458,7 +3539,8 @@ def change_objects_creation_date_in_noobaa_db(
         f"WHERE data->>'name' = '{bucket_name}')"
     )
     if object_keys:
-        psql_query += f" AND data->>'key' = ANY(ARRAY{object_keys})"
+        escaped_keys = ", ".join("'" + k.replace("'", "''") + "'" for k in object_keys)
+        psql_query += f" AND data->>'key' = ANY(ARRAY[{escaped_keys}])"
     psql_query += ";"
     exec_nb_db_query(psql_query)
 
@@ -3500,7 +3582,8 @@ def remove_object_lock_from_objects_in_bucket(bucket_name, object_keys=[]):
         f"WHERE data->>'name' = '{bucket_name}')"
     )
     if object_keys:
-        psql_query += f" AND data->>'key' = ANY(ARRAY{object_keys})"
+        escaped_keys = ", ".join("'" + k.replace("'", "''") + "'" for k in object_keys)
+        psql_query += f" AND data->>'key' = ANY(ARRAY[{escaped_keys}])"
     psql_query += ";"
     exec_nb_db_query(psql_query)
 
@@ -4926,3 +5009,146 @@ def wait_for_mcg_namespacestore_not_in_use(
         if not in_use:
             logger.info(f"Namespacestore '{namespacestore_name}' is no longer IN_USE")
             return
+
+
+def trigger_storage_class_transition(bucket_name, object_keys=[], prefix="", days=1):
+    """
+    Trigger a storage class transition of objects in a bucket by backdating their
+    creation date in the noobaa-db, making them immediately eligible for the
+    bucket's transition rule.
+
+    Note that this is a workaround for the fact that the shortest lifecycle
+    transition span is 1 day, which is too long for the tests to wait. The
+    lifecycle worker rounds an object's creation time up to the next UTC midnight
+    before adding the rule's Days, so the creation date is set days + 2 in the
+    past to guarantee eligibility across the midnight boundary.
+
+    Args:
+        bucket_name (str): The name of the bucket where the objects reside
+        object_keys (list): A list of object keys to transition
+            Note: If object_keys is empty, all objects in the bucket will be transitioned.
+        prefix (str): The prefix of the objects to transition
+        days (int): The number of days set in the bucket's transition rule
+
+    """
+    logger.info(
+        f"Triggering storage class transition of objects in bucket {bucket_name} "
+        f"by changing their creation date"
+    )
+
+    # Ensure prefix ends with a slash
+    if prefix and not prefix.endswith("/"):
+        prefix += "/"
+
+    if prefix and not object_keys:
+        raise ValueError("object_keys is required when prefix is set")
+
+    object_keys = [prefix + key for key in object_keys]
+    seconds_to_backdate = (days + 2) * 24 * 60 * 60
+    change_objects_creation_date_in_noobaa_db(
+        bucket_name, object_keys, time.time() - seconds_to_backdate
+    )
+
+
+def wait_for_storage_class_transition(
+    s3_obj,
+    bucket_name,
+    object_keys,
+    target_storage_class,
+    prefix="",
+    timeout=600,
+    sleep=30,
+):
+    """
+    Wait for objects in a bucket to transition to the target storage class.
+
+    Args:
+        s3_obj (obj): MCG or OBC object
+        bucket_name (str): The name of the bucket where the objects reside
+        object_keys (list): A list of object keys to wait on
+        target_storage_class (str): The storage class the objects are expected to
+            transition to, e.g. "DEEP_ARCHIVE"
+        prefix (str): The prefix of the objects to wait on
+        timeout (int): Timeout in seconds
+        sleep (int): Sleep interval in seconds between checks
+
+    Raises:
+        AssertionError: If not all objects transitioned within the timeout
+
+    """
+    # Ensure prefix ends with a slash
+    if prefix and not prefix.endswith("/"):
+        prefix += "/"
+    full_object_keys = [prefix + key for key in object_keys]
+
+    logger.info(
+        f"Waiting for objects {full_object_keys} in bucket {bucket_name} to "
+        f"transition to {target_storage_class} (timeout: {timeout}s)"
+    )
+
+    def _check_all_objects_transitioned():
+        for object_key in full_object_keys:
+            storage_class = s3_head_object(s3_obj, bucket_name, object_key).get(
+                "StorageClass"
+            )
+            logger.debug(
+                f"Object {object_key} storage class is {storage_class!r}, "
+                f"waiting for {target_storage_class!r}"
+            )
+            if storage_class != target_storage_class:
+                return False
+        return True
+
+    sampler = TimeoutSampler(
+        timeout=timeout,
+        sleep=sleep,
+        func=_check_all_objects_transitioned,
+    )
+    assert sampler.wait_for_func_status(result=True), (
+        f"Objects {full_object_keys} in bucket {bucket_name} did not transition "
+        f"to {target_storage_class} within {timeout} seconds"
+    )
+    logger.info(
+        f"Objects {full_object_keys} in bucket {bucket_name} transitioned to "
+        f"{target_storage_class}"
+    )
+
+
+def expire_objects_restore(bucket_name, object_keys=[]):
+    """
+    Expire the restore window of restored archive objects by backdating their
+    restore_status.expiry_time in the noobaa-db.
+
+    Note that this is a workaround for the fact that the shortest restore window
+    is 1 day, which is too long for the tests to wait. Backdating the expiry makes
+    the objects eligible for the ObjectsReclaimer, which purges the temporary
+    STANDARD restore copy and reverts them to archive-only.
+
+    Args:
+        bucket_name (str): The name of the bucket where the objects reside
+        object_keys (list): A list of object keys whose restore window to expire
+            Note:
+                If object_keys is empty, all restored objects in the bucket will
+                be affected.
+
+    """
+    logger.info(
+        f"Expiring the restore window of objects in bucket {bucket_name} "
+        f"by backdating their restore expiry"
+    )
+    past_expiry = "2000-01-01T00:00:00.000Z"
+    psql_query = (
+        "UPDATE objectmds "
+        "SET data = jsonb_set(data, '{restore_status,expiry_time}', "
+        f"to_jsonb('{past_expiry}'::text)) "
+        "WHERE data->>'bucket' IN ( "
+        "SELECT _id "
+        "FROM buckets "
+        f"WHERE data->>'name' = '{bucket_name}') "
+        "AND data ? 'restore_status'"
+    )
+    if object_keys:
+        escaped_keys = ", ".join("'" + k.replace("'", "''") + "'" for k in object_keys)
+        psql_query += f" AND data->>'key' = ANY(ARRAY[{escaped_keys}])"
+    psql_query += ";"
+    exec_nb_db_query(psql_query)

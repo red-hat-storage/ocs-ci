@@ -758,6 +758,7 @@ class MCG:
         backingstores,
         placement_policy,
         replication_policy=None,
+        archive_policy=None,
     ):
         """
         Creates a new NooBaa bucket class using the noobaa cli over backingstores
@@ -766,6 +767,7 @@ class MCG:
             backingstores (list): The backing stores to use as part of the policy.
             placement_policy (str): The placement policy to be used - Mirror | Spread
             replication_policy (dict): The replication policy dictionary
+            archive_policy (str): Name of the archive NamespaceStore to use as the deep archive resource
 
         Returns:
             OCS: The bucket class resource
@@ -774,6 +776,9 @@ class MCG:
         backingstore_name_list = [backingstore.name for backingstore in backingstores]
         backingstores = f" --backingstores {','.join(backingstore_name_list)}"
         placement_policy = f" --placement {placement_policy}"
+        archive_policy = (
+            f" --deep-archive-resource {archive_policy}" if archive_policy else ""
+        )
         placement_type = (
             f"{constants.PLACEMENT_BUCKETCLASS} "
             if version.get_semantic_ocs_version_from_config() >= version.VERSION_4_7
@@ -796,7 +801,8 @@ class MCG:
                 else ""
             )
             self.exec_mcg_cmd(
-                f"bucketclass create {placement_type}{name}{backingstores}{placement_policy}{replication_policy}"
+                f"bucketclass create {placement_type}{name}{backingstores}{placement_policy}"
+                f"{replication_policy}{archive_policy}"
             )
 
     def cli_create_bucketclass_over_namespacestores(
