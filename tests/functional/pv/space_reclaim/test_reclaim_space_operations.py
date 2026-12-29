@@ -7,7 +7,6 @@ from ocs_ci.framework import config
 from ocs_ci.ocs import constants
 from ocs_ci.framework.pytest_customization.marks import green_squad
 from ocs_ci.framework.testlib import (
-    skipif_ocs_version,
     ManageTest,
     tier1,
     tier2,
@@ -112,7 +111,6 @@ def assert_operation_states(status_operations, expected):
 
 
 @green_squad
-@skipif_ocs_version("<4.19")
 class TestReclaimSpaceOperations(ManageTest):
     """
     Tests for RHSTOR-9604: Improve reclaim storage space operation.
