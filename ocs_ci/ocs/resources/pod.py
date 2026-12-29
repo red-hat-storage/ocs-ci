@@ -2121,6 +2121,7 @@ def get_pod_logs(
     previous=False,
     all_containers=False,
     since=None,
+    since_time=None,
     tail=None,
     grep=None,
     regex=False,
@@ -2139,6 +2140,9 @@ def get_pod_logs(
         previous (bool): True, if pod previous log required. False otherwise.
         all_containers (bool): fetch logs from all containers of the resource
         since (str): only return logs newer than a relative duration like 5s, 2m, or 3h.
+        since_time (str): only return logs after a specific RFC3339 timestamp,
+            e.g. "2024-01-01T00:00:00Z". Unlike ``since`` (relative to now),
+            this filters from a fixed absolute boundary.
         tail (str): number of lines to tail
         grep (str): filter the logs by the given string
         regex (bool): True, if the grep is a regex. False otherwise.
@@ -2167,6 +2171,8 @@ def get_pod_logs(
         cmd += " --all-containers=true"
     if since:
         cmd += f" --since={since}"
+    if since_time:
+        cmd += f" --since-time={since_time}"
     if tail:
         cmd += f" --tail={tail}"
     if grep:
