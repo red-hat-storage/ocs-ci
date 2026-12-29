@@ -12,6 +12,7 @@ from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import blue_squad, polarion_id
 from ocs_ci.framework.testlib import tier2, skipif_managed_service, skipif_external_mode
 from ocs_ci.ocs import constants, monitoring, metrics
+from ocs_ci.ocs.cluster import is_hci_provider_cluster
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.storage_cluster import verify_storage_cluster
 
@@ -192,5 +193,15 @@ def test_storage_cluster_observability(prometheus_session):
             assert re.search(
                 suppression_pattern, rule_expr
             ), f"Alert {cr_config.alert}: suppression pattern not matched in expression"
+
+    if is_hci_provider_cluster():
+        provider_mode_alerts = {
+            constants.ALERT_STORAGECLIENTHEARTBEATMISSED,
+            constants.ALERT_STORAGECLIENTINCOMPATIBLEOPERATORVERSION,
+        }
+        missing_provider_alerts = provider_mode_alerts - deployed_alerts
+        assert (
+            not missing_provider_alerts
+        ), f"Missing provider mode alerts: {', '.join(sorted(missing_provider_alerts))}"
 
     logger.info("All StorageCluster observability checks passed")
