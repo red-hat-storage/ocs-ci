@@ -21,6 +21,10 @@ spec:
       # retryDeadlineSeconds specifies the duration in seconds relative to the start time that the operation may be retried;
       # value must be positive integer. If not specified, defaults to 600 seconds. Maximum allowed value is 1800.
       retryDeadlineSeconds: 600
+      # operations is the list of reclaim space operations to perform.
+      # Defaults to ["Node"]. "Controller" is opt-in.
+      operations:
+        - Node
       # target represents volume target on which the operation will be performed
       target:
         persistentVolumeClaim: data-pvc

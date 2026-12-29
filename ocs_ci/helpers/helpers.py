@@ -4683,6 +4683,7 @@ def create_reclaim_space_job(
     reclaim_space_job_name=None,
     backoff_limit=None,
     retry_deadline_seconds=None,
+    operations=None,
 ):
     """
     Create ReclaimSpaceJob to invoke reclaim space operation on RBD volume
@@ -4693,6 +4694,8 @@ def create_reclaim_space_job(
         backoff_limit (int): The number of retries before marking reclaim space operation as failed
         retry_deadline_seconds (int): The duration in seconds relative to the start time that the
             operation may be retried
+        operations (list): List of operations to perform, e.g. ["Node"], ["Controller"],
+            or ["Controller", "Node"]. Defaults to ["Node"] if not specified.
 
     Returns:
         ocs_ci.ocs.resources.ocs.OCS: An OCS object representing ReclaimSpaceJob
@@ -4707,6 +4710,8 @@ def create_reclaim_space_job(
         job_data["spec"]["backOffLimit"] = backoff_limit
     if retry_deadline_seconds:
         job_data["spec"]["retryDeadlineSeconds"] = retry_deadline_seconds
+    if operations is not None:
+        job_data["spec"]["operations"] = operations
     ocs_obj = create_resource(**job_data)
     return ocs_obj
 
@@ -4717,6 +4722,7 @@ def create_reclaim_space_cronjob(
     backoff_limit=None,
     retry_deadline_seconds=None,
     schedule="weekly",
+    operations=None,
 ):
     """
     Create ReclaimSpaceCronJob to invoke reclaim space operation on RBD volume
@@ -4728,6 +4734,8 @@ def create_reclaim_space_cronjob(
         retry_deadline_seconds (int): The duration in seconds relative to the start time that the
             operation may be retried
         schedule (str): Type of schedule
+        operations (list): List of operations to perform, e.g. ["Node"], ["Controller"],
+            or ["Controller", "Node"]. Defaults to ["Node"] if not specified.
 
     Returns:
         ocs_ci.ocs.resources.ocs.OCS: An OCS object representing ReclaimSpaceJob
@@ -4748,6 +4756,8 @@ def create_reclaim_space_cronjob(
         ] = retry_deadline_seconds
     if schedule:
         job_data["spec"]["schedule"] = "@" + schedule
+    if operations is not None:
+        job_data["spec"]["jobTemplate"]["spec"]["operations"] = operations
     ocs_obj = create_resource(**job_data)
     return ocs_obj
 
