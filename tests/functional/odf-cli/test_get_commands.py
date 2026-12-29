@@ -70,6 +70,8 @@ def validate_cr_table(output):
     row_count = 0
     in_table = False
 
+    # Parse CR table rows using column position extraction.
+    # Find the header line, then extract each data row until end-of-table marker.
     for line in stdout.split("\n"):
         if line == header_line:
             in_table = True
@@ -81,6 +83,7 @@ def validate_cr_table(output):
         if not line.strip() or line.startswith("="):
             break
 
+        # Extract columns by position: component, name, observed, status+message.
         component = line[comp_idx:name_idx].strip()
         name = line[name_idx:obs_idx].strip()
         observed = line[obs_idx:status_msg_idx].strip()
@@ -104,8 +107,10 @@ class TestGetCommands:
 
     @pytest.mark.parametrize(
         "verbose",
-        [False, True],
-        ids=["normal", "verbose"],
+        [
+            pytest.param(False, id="normal"),
+            pytest.param(True, id="verbose", marks=skipif_ocs_version("<5.1")),
+        ],
     )
     @skipif_external_mode
     @runs_on_provider
@@ -416,3 +421,16 @@ class TestGetCommands:
 
         status_value = status_match.group(1).strip()
         assert len(status_value) > 0, f"Empty status in '{section_name}'"
+
+        if section_name in (
+            "Cluster Capacity",
+            "Mon Distribution",
+            "OSD Distribution",
+            "MGR Status",
+            "Node Resource Pressure",
+            "NooBaa Health",
+        ):
+            items_match = re.search(
+                r"^[ \t]*Items:[ \t]*\n[ \t]*-[ \t]*\S.*$", section_text, re.MULTILINE
+            )
+            assert items_match, f"Verbose Items block missing in '{section_name}'"
