@@ -273,8 +273,20 @@ class ODFCliRunner:
     def run_help(self):
         return self.run_command(" help")
 
-    def run_get_health(self):
-        return self.run_command(" get health")
+    def run_get_health(self, verbose=False):
+        """
+        Run the 'odf get health' command.
+
+        Args:
+            verbose (bool): If True, run with --verbose flag for detailed output.
+
+        Returns:
+            CompletedProcess: Command result with stdout/stderr.
+        """
+        cmd = " get health"
+        if verbose:
+            cmd += " --verbose"
+        return self.run_command(cmd)
 
     def run_get_recovery_profile(self):
         return self.run_command(" get recovery-profile")
