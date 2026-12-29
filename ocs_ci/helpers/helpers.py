@@ -1592,11 +1592,17 @@ def pull_images(image_name):
 
     """
 
+    pull_cmd = "podman pull"
+    if config.DEPLOYMENT.get("disconnected"):
+        image_name = mirror_image(image_name)
+        # Use the worker's cluster pull secret for authenticated mirrors.
+        pull_cmd += " --authfile /var/lib/kubelet/config.json"
+
     node_objs = node.get_node_objs(node.get_worker_nodes())
     for node_obj in node_objs:
-        logger.info(f'pulling image "{image_name}  " on node {node_obj.name}')
+        logger.info(f'Pulling image "{image_name}" on node {node_obj.name}')
         assert node_obj.ocp.exec_oc_debug_cmd(
-            node_obj.name, cmd_list=[f"podman pull {image_name}"]
+            node_obj.name, cmd_list=[f"{pull_cmd} {image_name}"]
         )
 
 
