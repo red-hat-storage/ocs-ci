@@ -264,11 +264,13 @@ class TestNeutralHubFailureAndRecovery:
         # appliedManifestWorkEvictionGracePeriod should only be removed if
         # no DRPCs are in the Paused `PROGRESSION` or if `PROGRESSION` is in Cleaning Up state in case workloads are
         # successfully FailedOver or Relocated after hub recovery was performed`
-        logger.info(
-            "Edit the global KlusterletConfig on the new hub and "
-            "remove the parameter appliedManifestWorkEvictionGracePeriod and its value."
-        )
-        remove_parameter_klusterlet_config()
+        # From OCS 5.1 the global KlusterletConfig is auto-created, so it is not edited
+        if ocs_ver < version.VERSION_5_1:
+            logger.info(
+                "Edit the global KlusterletConfig on the new hub and "
+                "remove the parameter appliedManifestWorkEvictionGracePeriod and its value."
+            )
+            remove_parameter_klusterlet_config()
 
         logger.info(
             "Wait for approx. an hour to surpass 1hr of default eviction period timeout"

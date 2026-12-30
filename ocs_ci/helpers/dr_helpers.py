@@ -2881,7 +2881,7 @@ def get_nodes_from_active_zone(namespace):
 
 def wait_for_klusterlet_config(timeout=300):
     """
-    Wait for the global KlusterletConfig to exist on the passive hub and
+    Wait for the KlusterletConfig named "global" to exist on the passive hub and
     verify it carries the expected appliedManifestWorkEvictionGracePeriod.
 
     From OCS 5.1, the global KlusterletConfig is auto-created after the
@@ -2892,13 +2892,16 @@ def wait_for_klusterlet_config(timeout=300):
         timeout (int): Maximum seconds to wait (default: 300).
 
     Raises:
-        TimeoutExpiredError: If no KlusterletConfig appears within timeout.
+        TimeoutExpiredError: If the KlusterletConfig "global" does not appear
+            within timeout.
         AssertionError: If the KlusterletConfig exists but does not have the
             expected appliedManifestWorkEvictionGracePeriod value.
     """
+    _EXPECTED_NAME = "global"
     _EXPECTED_EVICTION_PERIOD = "24h"
     logger.info(
-        "Waiting for global KlusterletConfig to be auto-created on the passive hub"
+        f"Waiting for KlusterletConfig '{_EXPECTED_NAME}' to be auto-created "
+        "on the passive hub"
     )
     klusterlet_config_ocp = ocp.OCP(kind=constants.KLUSTERLET_CONFIG)
     for sample in TimeoutSampler(
@@ -2907,24 +2910,33 @@ def wait_for_klusterlet_config(timeout=300):
         func=klusterlet_config_ocp.get,
     ):
         items = (sample or {}).get("items", [])
-        if items:
-            name = items[0]["metadata"]["name"]
-            logger.info(f"Global KlusterletConfig '{name}' auto-created on passive hub")
-            actual = (
-                items[0].get("spec", {}).get("appliedManifestWorkEvictionGracePeriod")
+        klusterlet_config = next(
+            (i for i in items if i["metadata"]["name"] == _EXPECTED_NAME), None
+        )
+        if klusterlet_config:
+            logger.info(
+                f"KlusterletConfig '{_EXPECTED_NAME}' auto-created on passive hub"
+            )
+            actual = klusterlet_config.get("spec", {}).get(
+                "appliedManifestWorkEvictionGracePeriod"
             )
             assert actual == _EXPECTED_EVICTION_PERIOD, (
-                f"KlusterletConfig '{name}' has "
+                f"KlusterletConfig '{_EXPECTED_NAME}' has "
                 f"appliedManifestWorkEvictionGracePeriod={actual!r}, "
                 f"expected {_EXPECTED_EVICTION_PERIOD!r}"
             )
             logger.info(
-                f"KlusterletConfig '{name}' appliedManifestWorkEvictionGracePeriod "
+                f"KlusterletConfig '{_EXPECTED_NAME}' appliedManifestWorkEvictionGracePeriod "
                 f"is correctly set to {_EXPECTED_EVICTION_PERIOD!r}"
             )
             return
+        logger.debug(
+            f"KlusterletConfig '{_EXPECTED_NAME}' not found yet, "
+            f"existing: {[i['metadata']['name'] for i in items]}"
+        )
     raise TimeoutExpiredError(
-        f"Global KlusterletConfig was not auto-created on passive hub within {timeout}s"
+        f"KlusterletConfig '{_EXPECTED_NAME}' was not auto-created on passive hub "
+        f"within {timeout}s"
     )
 
 
