@@ -627,6 +627,40 @@ def get_deviceset_pvcs():
     return deviceset_pvcs
 
 
+def get_pvc_pv_uids(pvc_obj):
+    """
+    Get the UIDs of a PVC and of its backing PV
+
+    Args:
+        pvc_obj (PVC): The PVC object
+
+    Returns:
+        tuple: The PVC UID and the PV UID
+
+    """
+    pvc_data = pvc_obj.get()
+    pv_data = pvc_obj.backed_pv_obj.get()
+    return pvc_data["metadata"]["uid"], pv_data["metadata"]["uid"]
+
+
+def get_osd_node_pvc_pv_map():
+    """
+    Map the OSD IDs to the node name of their OSD pod and the UIDs of their PVC and PV
+
+    Returns:
+        dict[int, tuple[str, str, str]]: Mapping of OSD ID to (node_name, pvc_uid, pv_uid)
+
+    """
+    uids_per_pvc = {pvc.name: get_pvc_pv_uids(pvc) for pvc in get_deviceset_pvcs()}
+    osd_map = {}
+    for osd_pod in pod.get_osd_pods():
+        osd_id = int(pod.get_osd_pod_id(osd_pod))
+        node_name = pod.get_pod_node(osd_pod).name
+        pvc_name = osd_pod.data["metadata"]["labels"][constants.CEPH_ROOK_IO_PVC_LABEL]
+        osd_map[osd_id] = (node_name, *uids_per_pvc[pvc_name])
+    return osd_map
+
+
 def get_deviceset_pvs():
     """
     Get the deviceset PVs
