@@ -185,7 +185,7 @@ class TestReclaimSpaceOperations(ManageTest):
         )
         log.info("TC-01 PASSED: Default job runs Node-only reclaim")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_default_node_only_reclaim_block(self):
@@ -208,7 +208,7 @@ class TestReclaimSpaceOperations(ManageTest):
         assert_operation_states(ops, {"Node": "Succeeded"})
         log.info("TC-02 PASSED: Default job runs Node-only on volume")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_default_cronjob_node_only(self):
@@ -256,7 +256,7 @@ class TestReclaimSpaceOperations(ManageTest):
         )
         log.info("TC-03 PASSED: CronJob creates jobs with Node-only operations")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_pvc_annotation_creates_node_only_cronjob(self):
@@ -380,7 +380,7 @@ class TestReclaimSpaceOperations(ManageTest):
         )
         log.info("TC-06 PASSED: Controller+Node on mounted volume both succeeded")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_controller_node_unmounted_node_skipped(self):
@@ -538,7 +538,7 @@ class TestReclaimSpaceOperations(ManageTest):
         )
         log.info("TC-11 PASSED: Operations immutable on ReclaimSpaceJob")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_operations_mutable_on_cronjob(self):
@@ -608,7 +608,7 @@ class TestReclaimSpaceOperations(ManageTest):
             )
         log.info("TC-13 PASSED: Empty operations list correctly rejected")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_invalid_operation_rejected(self):
@@ -656,7 +656,7 @@ class TestReclaimSpaceOperations(ManageTest):
     # Section 5: Status Reporting
     # -------------------------------------------------------------------------
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_status_operations_populated(self):
@@ -685,7 +685,7 @@ class TestReclaimSpaceOperations(ManageTest):
 
         log.info("TC-16 PASSED: Status.operations correctly populated")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_succeeded_with_skipped_operations(self):
@@ -717,7 +717,7 @@ class TestReclaimSpaceOperations(ManageTest):
         assert job_yaml["status"]["result"] == "Succeeded"
         log.info("TC-17 PASSED: Succeeded with skipped operations")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_failed_when_all_skipped(self):
@@ -744,7 +744,7 @@ class TestReclaimSpaceOperations(ManageTest):
         assert_operation_states(ops, {"Node": "Skipped"})
         log.info("TC-18 PASSED: Failed when all operations skipped")
 
-    @tier1
+    @tier2
     @skipif_external_mode
     @skipif_managed_service
     def test_reclaimed_space_aggregation(self):
