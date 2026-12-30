@@ -9,8 +9,12 @@ import pytest
 import math
 
 from ocs_ci.framework import config
-from ocs_ci.framework.pytest_customization.marks import blue_squad, polarion_id
-from ocs_ci.framework.testlib import tier2, skipif_managed_service, skipif_external_mode
+from ocs_ci.framework.pytest_customization.marks import (
+    blue_squad,
+    polarion_id,
+    metrics_for_external_mode_required,
+)
+from ocs_ci.framework.testlib import tier2, skipif_managed_service
 from ocs_ci.ocs import constants, monitoring, metrics
 from ocs_ci.ocs.cluster import is_hci_provider_cluster
 from ocs_ci.ocs.ocp import OCP
@@ -23,7 +27,7 @@ logger = logging.getLogger(__name__)
 @blue_squad
 @tier2
 @skipif_managed_service
-@skipif_external_mode
+@metrics_for_external_mode_required
 def test_storage_cluster_observability(prometheus_session):
     """Validate StorageCluster health, CR status phase metrics, and Prometheus alert rules."""
 
