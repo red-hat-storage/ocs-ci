@@ -4755,7 +4755,10 @@ def create_reclaim_space_cronjob(
             "retryDeadlineSeconds"
         ] = retry_deadline_seconds
     if schedule:
-        job_data["spec"]["schedule"] = "@" + schedule
+        if " " in schedule or schedule.startswith("*"):
+            job_data["spec"]["schedule"] = schedule
+        else:
+            job_data["spec"]["schedule"] = "@" + schedule
     if operations is not None:
         job_data["spec"]["jobTemplate"]["spec"]["operations"] = operations
     ocs_obj = create_resource(**job_data)

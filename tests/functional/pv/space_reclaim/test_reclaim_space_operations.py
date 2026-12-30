@@ -215,29 +215,41 @@ class TestReclaimSpaceOperations(ManageTest):
         TC-03: Default ReclaimSpaceCronJob creates jobs with Node-only operations.
 
         Steps:
-        1. Create ReclaimSpaceCronJob omitting operations in jobTemplate.spec
-        2. Verify the CronJob's jobTemplate has operations: ["Node"]
+        1. Create ReclaimSpaceCronJob with every-minute schedule, omitting operations
+        2. Wait for first job creation
+        3. Verify created job has operations: ["Node"]
 
         """
         pvc_obj = self.pvc_obj
 
-        cronjob = pvc_obj.create_reclaim_space_cronjob(schedule="weekly")
+        cronjob = pvc_obj.create_reclaim_space_cronjob(schedule="*/1 * * * *")
 
-        cj_ocp = OCP(
-            kind=RECLAIMSPACECRONJOB,
+        rsj_ocp = OCP(
+            kind=RECLAIMSPACEJOB,
             namespace=self.namespace,
         )
-        cj_data = cj_ocp.get(resource_name=cronjob.name)
-        job_ops = (
-            cj_data.get("spec", {})
-            .get("jobTemplate", {})
-            .get("spec", {})
-            .get("operations", [])
-        )
+
+        created_job = None
+        try:
+            for job_list in TimeoutSampler(
+                timeout=180, sleep=10,
+                func=rsj_ocp.get,
+            ):
+                items = job_list.get("items", [])
+                if items:
+                    created_job = items[0]
+                    break
+        except TimeoutExpiredError:
+            raise UnexpectedBehaviour(
+                f"No ReclaimSpaceJob created by CronJob {cronjob.name} "
+                f"within timeout"
+            )
+
+        job_ops = created_job.get("spec", {}).get("operations", [])
         assert job_ops == ["Node"], (
             f"Expected operations ['Node'], got {job_ops}"
         )
-        log.info("TC-03 PASSED: CronJob template has Node-only operations")
+        log.info("TC-03 PASSED: CronJob creates jobs with Node-only operations")
 
     @tier1
     @skipif_external_mode
@@ -395,33 +407,46 @@ class TestReclaimSpaceOperations(ManageTest):
         TC-09: CronJob with explicit Controller+Node.
 
         Steps:
-        1. Create ReclaimSpaceCronJob with operations: ["Controller", "Node"]
-        2. Verify the CronJob template has both operations
+        1. Create ReclaimSpaceCronJob with every-minute schedule and
+           operations: ["Controller", "Node"]
+        2. Wait for first job creation
+        3. Verify created job has both operations
 
         """
         pvc_obj = self.pvc_obj
 
         cronjob = create_reclaim_space_cronjob(
             pvc_obj.name,
-            schedule="weekly",
+            schedule="*/1 * * * *",
             operations=["Controller", "Node"],
         )
 
-        cj_ocp = OCP(
-            kind=RECLAIMSPACECRONJOB,
+        rsj_ocp = OCP(
+            kind=RECLAIMSPACEJOB,
             namespace=self.namespace,
         )
-        cj_data = cj_ocp.get(resource_name=cronjob.name)
-        job_ops = (
-            cj_data.get("spec", {})
-            .get("jobTemplate", {})
-            .get("spec", {})
-            .get("operations", [])
-        )
+
+        created_job = None
+        try:
+            for job_list in TimeoutSampler(
+                timeout=180, sleep=10,
+                func=rsj_ocp.get,
+            ):
+                items = job_list.get("items", [])
+                if items:
+                    created_job = items[0]
+                    break
+        except TimeoutExpiredError:
+            raise UnexpectedBehaviour(
+                f"No ReclaimSpaceJob created by CronJob {cronjob.name} "
+                f"within timeout"
+            )
+
+        job_ops = created_job.get("spec", {}).get("operations", [])
         assert set(job_ops) == {"Controller", "Node"}, (
             f"Expected Controller+Node operations, got {job_ops}"
         )
-        log.info("TC-09 PASSED: CronJob template has Controller+Node operations")
+        log.info("TC-09 PASSED: CronJob creates jobs with Controller+Node operations")
 
     # -------------------------------------------------------------------------
     # Section 3: Node-only on Unattached Volume
