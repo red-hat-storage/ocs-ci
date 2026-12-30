@@ -5295,6 +5295,138 @@ def check_selinux_relabeling(pod_obj):
     logger.info(f"{key} is present in inspect logs of application pod running node")
 
 
+def get_csidriver_selinux_mount(provisioner):
+    """
+    Get the value of spec.seLinuxMount from the CSIDriver object.
+
+    Args:
+        provisioner (str): CSIDriver name, e.g.
+            constants.CEPHFS_PROVISIONER or constants.RBD_PROVISIONER
+
+    Returns:
+        bool: value of spec.seLinuxMount, False if the field is not set
+
+    """
+    csidriver_obj = ocp.OCP(kind=constants.CSIDRIVER)
+    selinux_mount = csidriver_obj.get(resource_name=provisioner)["spec"].get(
+        "seLinuxMount", False
+    )
+    logger.info(f"CSIDriver {provisioner} has seLinuxMount: {selinux_mount}")
+    return selinux_mount
+
+
+def verify_csidriver_selinux_mount_enabled():
+    """
+    Verify that seLinuxMount is enabled on both ceph-csi CSIDriver objects.
+
+    Raises:
+        AssertionError: if seLinuxMount is not True on either CSIDriver
+
+    """
+    for provisioner in (constants.CEPHFS_PROVISIONER, constants.RBD_PROVISIONER):
+        assert get_csidriver_selinux_mount(provisioner) is True, (
+            f"CSIDriver {provisioner} does not have seLinuxMount set to true. "
+            f"Volumes provisioned by it will be relabeled recursively."
+        )
+    logger.info("seLinuxMount is enabled on both cephfs and rbd CSIDrivers")
+
+
+def get_selinux_context_mount_options(pod_obj):
+    """
+    Get the SELinux context mount options used for the volume of an app pod.
+
+    Args:
+        pod_obj (Pod object): App pod
+
+    Returns:
+        list: mount option strings containing "context=" for the pod volume.
+            Empty list when the volume was mounted without a context option.
+
+    """
+    node_name = pod.get_pod_node(pod_obj=pod_obj).name
+    pv_name = get_pv_name_from_pod(pod_obj=pod_obj)
+
+    oc_cmd = ocp.OCP(namespace=config.ENV_DATA["cluster_namespace"])
+    cmd = f"findmnt -n -o OPTIONS --target /var/lib/kubelet/pods -R | grep {pv_name}"
+    output = oc_cmd.exec_oc_debug_cmd(node=node_name, cmd_list=[cmd], silent=True)
+
+    context_options = [
+        option
+        for line in output.splitlines()
+        for option in line.split(",")
+        if "context=" in option
+    ]
+    logger.info(
+        f"SELinux context mount options for PV {pv_name} on node {node_name}: "
+        f"{context_options}"
+    )
+    return context_options
+
+
+def get_pv_name_from_pod(pod_obj):
+    """
+    Get the PV name backing the first PVC volume of a pod.
+
+    Args:
+        pod_obj (Pod object): App pod
+
+    Returns:
+        str: PV name
+
+    Raises:
+        ResourceNotFoundError: if the pod has no PVC backed volume
+
+    """
+    for volume in pod_obj.get()["spec"].get("volumes", []):
+        pvc_name = volume.get("persistentVolumeClaim", {}).get("claimName")
+        if pvc_name:
+            pvc_obj = ocp.OCP(kind=constants.PVC, namespace=pod_obj.namespace).get(
+                resource_name=pvc_name
+            )
+            return pvc_obj["spec"]["volumeName"]
+    raise ResourceNotFoundError(f"No PVC backed volume found on pod {pod_obj.name}")
+
+
+def verify_selinux_context_mount(pod_obj, expect_context_mount=True):
+    """
+    Verify whether the app pod volume was mounted with the SELinux context
+    mount option.
+
+    Args:
+        pod_obj (Pod object): App pod
+        expect_context_mount (bool): True when the volume is expected to carry
+            a "context=" mount option, False when the pod opted out of context
+            mounting (seLinuxChangePolicy: Recursive) and recursive relabeling
+            is expected instead.
+
+    Raises:
+        AssertionError: when the observed mount options do not match the
+            expectation
+
+    """
+    context_options = get_selinux_context_mount_options(pod_obj=pod_obj)
+    if expect_context_mount:
+        assert context_options, (
+            f"Volume of pod {pod_obj.name} was not mounted with a "
+            f"'{constants.SELINUX_MOUNT_OPTION_PREFIX}' option. The SELinux "
+            f"label was applied by relabeling the volume contents instead."
+        )
+        logger.info(
+            f"Pod {pod_obj.name} volume mounted with SELinux context option "
+            f"{context_options}"
+        )
+    else:
+        assert not context_options, (
+            f"Volume of pod {pod_obj.name} was mounted with "
+            f"{context_options} even though the pod opted out of SELinux "
+            f"context mounting."
+        )
+        logger.info(
+            f"Pod {pod_obj.name} opted out of context mounting and no "
+            f"'{constants.SELINUX_MOUNT_OPTION_PREFIX}' option is present"
+        )
+
+
 def verify_log_exist_in_pods_logs(
     pod_names,
     expected_log,
