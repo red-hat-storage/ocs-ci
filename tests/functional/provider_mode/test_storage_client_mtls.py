@@ -31,6 +31,7 @@ from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import (
     green_squad,
     hci_provider_required,
+    polarion_id,
     skipif_ocs_version,
     tier1,
     tier2,
@@ -84,6 +85,7 @@ class TestMTLSFunctionality(ManageTest):
     # --- TC1 ---
 
     @tier1
+    @polarion_id("OCS-xxxx")
     def test_internal_mode_cert_auto_generated(self):
         """
         Validate the internal StorageConsumer (base client — the provider cluster itself):
@@ -159,6 +161,7 @@ class TestMTLSFunctionality(ManageTest):
     # --- TC5 ---
 
     @tier2
+    @polarion_id("OCS-xxxx")
     def test_consumer_cert_isolation(
         self, create_hypershift_clusters_push_config, destroy_hosted_cluster, request
     ):
@@ -345,6 +348,7 @@ class TestMTLSUpgradeScenarios(ManageTest):
 
     # --- TC3 ---
 
+    @polarion_id("OCS-xxxx")
     def test_clients_without_certs_still_connect(self):
         """
         After upgrade to ODF 5.1, legacy StorageConsumers (no clientCAConfigMap/clientSAN)
@@ -420,6 +424,7 @@ class TestMTLSUpgradeScenarios(ManageTest):
 
     # --- TC4 ---
 
+    @polarion_id("OCS-xxxx")
     def test_provider_alert_fires_clients_clear(self):
         """
         On a mixed-version setup (provider 5.1, clients on 5.0):

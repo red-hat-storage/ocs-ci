@@ -167,6 +167,7 @@ class TestPostInstallationState(ManageTest):
     @tier1
     @pc_or_ms_provider_required
     @skipif_ocs_version("<5.1")
+    @pytest.mark.polarion_id("OCS-xxxx")
     def test_consumers_mtls_configured(self):
         """
         For ODF 5.1+, verify that every StorageConsumer has the mTLS cert fields
