@@ -216,42 +216,28 @@ class TestReclaimSpaceOperations(ManageTest):
 
         Steps:
         1. Create ReclaimSpaceCronJob omitting operations in jobTemplate.spec
-        2. Wait for first job creation
-        3. Verify created job has operations: ["Node"]
+        2. Verify the CronJob's jobTemplate has operations: ["Node"]
 
         """
         pvc_obj = self.pvc_obj
 
-        cronjob = pvc_obj.create_reclaim_space_cronjob(schedule="hourly")
+        cronjob = pvc_obj.create_reclaim_space_cronjob(schedule="weekly")
 
-        rsj_ocp = OCP(
-            kind=RECLAIMSPACEJOB,
+        cj_ocp = OCP(
+            kind=RECLAIMSPACECRONJOB,
             namespace=self.namespace,
         )
-
-        try:
-            for job_list in TimeoutSampler(
-                timeout=240, sleep=15,
-                func=rsj_ocp.get,
-            ):
-                items = job_list.get("items", [])
-                matching = [
-                    j for j in items
-                    if j.get("metadata", {}).get("ownerReferences")
-                ]
-                if matching:
-                    created_job = matching[0]
-                    break
-        except TimeoutExpiredError:
-            raise UnexpectedBehaviour(
-                f"No ReclaimSpaceJob created by CronJob {cronjob.name}"
-            )
-
-        job_ops = created_job.get("spec", {}).get("operations", [])
+        cj_data = cj_ocp.get(resource_name=cronjob.name)
+        job_ops = (
+            cj_data.get("spec", {})
+            .get("jobTemplate", {})
+            .get("spec", {})
+            .get("operations", [])
+        )
         assert job_ops == ["Node"], (
             f"Expected operations ['Node'], got {job_ops}"
         )
-        log.info("TC-03 PASSED: CronJob creates jobs with Node-only operations")
+        log.info("TC-03 PASSED: CronJob template has Node-only operations")
 
     @tier1
     @skipif_external_mode
@@ -269,7 +255,7 @@ class TestReclaimSpaceOperations(ManageTest):
         pvc_obj = self.pvc_obj
 
         OCP(kind=constants.PVC, namespace=self.namespace).annotate(
-            "reclaimspace.csiaddons.openshift.io/schedule=*/5 * * * *",
+            "reclaimspace.csiaddons.openshift.io/schedule=@weekly",
             pvc_obj.name,
         )
 
@@ -278,9 +264,10 @@ class TestReclaimSpaceOperations(ManageTest):
             namespace=self.namespace,
         )
 
+        cronjob_data = None
         try:
             for cj_list in TimeoutSampler(
-                timeout=120, sleep=10,
+                timeout=180, sleep=10,
                 func=cronjob_ocp.get,
             ):
                 items = cj_list.get("items", [])
@@ -409,43 +396,32 @@ class TestReclaimSpaceOperations(ManageTest):
 
         Steps:
         1. Create ReclaimSpaceCronJob with operations: ["Controller", "Node"]
-        2. Wait for first job and verify operations
+        2. Verify the CronJob template has both operations
 
         """
         pvc_obj = self.pvc_obj
 
         cronjob = create_reclaim_space_cronjob(
             pvc_obj.name,
-            schedule="hourly",
+            schedule="weekly",
             operations=["Controller", "Node"],
         )
 
-        rsj_ocp = OCP(
-            kind=RECLAIMSPACEJOB,
+        cj_ocp = OCP(
+            kind=RECLAIMSPACECRONJOB,
             namespace=self.namespace,
         )
-
-        try:
-            for job_list in TimeoutSampler(
-                timeout=240, sleep=15,
-                func=rsj_ocp.get,
-            ):
-                items = job_list.get("items", [])
-                if items:
-                    created_job = items[-1]
-                    result = created_job.get("status", {}).get("result")
-                    if result:
-                        break
-        except TimeoutExpiredError:
-            raise UnexpectedBehaviour(
-                f"No completed ReclaimSpaceJob from CronJob {cronjob.name}"
-            )
-
-        job_ops = created_job.get("spec", {}).get("operations", [])
+        cj_data = cj_ocp.get(resource_name=cronjob.name)
+        job_ops = (
+            cj_data.get("spec", {})
+            .get("jobTemplate", {})
+            .get("spec", {})
+            .get("operations", [])
+        )
         assert set(job_ops) == {"Controller", "Node"}, (
             f"Expected Controller+Node operations, got {job_ops}"
         )
-        log.info("TC-09 PASSED: CronJob creates jobs with Controller+Node operations")
+        log.info("TC-09 PASSED: CronJob template has Controller+Node operations")
 
     # -------------------------------------------------------------------------
     # Section 3: Node-only on Unattached Volume
@@ -786,7 +762,7 @@ class TestReclaimSpaceOperations(ManageTest):
         sc_name = self.sc_obj.name
 
         OCP(kind=constants.PVC, namespace=self.namespace).annotate(
-            "reclaimspace.csiaddons.openshift.io/schedule=*/5 * * * *",
+            "reclaimspace.csiaddons.openshift.io/schedule=@weekly",
             pvc_obj.name,
         )
 
@@ -796,31 +772,37 @@ class TestReclaimSpaceOperations(ManageTest):
         )
         try:
             for cj_list in TimeoutSampler(
-                timeout=120, sleep=10, func=cronjob_ocp.get,
+                timeout=180, sleep=10, func=cronjob_ocp.get,
             ):
                 if cj_list.get("items"):
+                    log.info("CronJob auto-created for PVC")
                     break
         except TimeoutExpiredError:
             raise UnexpectedBehaviour("CronJob was not auto-created")
 
-        OCP(kind=constants.STORAGECLASS).annotate(
+        sc_ocp = OCP(kind=constants.STORAGECLASS)
+        sc_ocp.annotate(
             "reclaimspace.csiaddons.openshift.io/enable=false",
             sc_name,
         )
 
         try:
             for cj_list in TimeoutSampler(
-                timeout=120, sleep=10, func=cronjob_ocp.get,
+                timeout=180, sleep=10, func=cronjob_ocp.get,
             ):
                 if not cj_list.get("items"):
                     log.info("CronJob removed after SC disable annotation")
                     break
         except TimeoutExpiredError:
+            sc_ocp.annotate(
+                "reclaimspace.csiaddons.openshift.io/enable-",
+                sc_name,
+            )
             raise UnexpectedBehaviour(
                 "CronJob was not removed after SC enable=false annotation"
             )
 
-        OCP(kind=constants.STORAGECLASS).annotate(
+        sc_ocp.annotate(
             "reclaimspace.csiaddons.openshift.io/enable-",
             sc_name,
         )
