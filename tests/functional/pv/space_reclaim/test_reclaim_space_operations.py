@@ -222,7 +222,11 @@ class TestReclaimSpaceOperations(ManageTest):
         """
         pvc_obj = self.pvc_obj
 
-        cronjob = pvc_obj.create_reclaim_space_cronjob(schedule="*/1 * * * *")
+        cronjob = create_reclaim_space_cronjob(
+            pvc_obj.name,
+            reclaim_space_job_name="tc03-default-ops-cronjob",
+            schedule="*/1 * * * *",
+        )
 
         rsj_ocp = OCP(
             kind=RECLAIMSPACEJOB,
@@ -259,16 +263,19 @@ class TestReclaimSpaceOperations(ManageTest):
         TC-04: PVC annotation creates CronJob with Node-only default.
 
         Steps:
-        1. Annotate PVC with reclaimspace schedule
-        2. Wait for auto-created ReclaimSpaceCronJob
+        1. Annotate StorageClass with reclaimspace schedule to enable auto-creation
+        2. Wait for auto-created ReclaimSpaceCronJob for the PVC
         3. Verify operations is ["Node"]
+        4. Clean up SC annotation
 
         """
         pvc_obj = self.pvc_obj
+        sc_name = self.sc_obj.name
+        sc_ocp = OCP(kind=constants.STORAGECLASS)
 
-        OCP(kind=constants.PVC, namespace=self.namespace).annotate(
+        sc_ocp.annotate(
             "reclaimspace.csiaddons.openshift.io/schedule=@weekly",
-            pvc_obj.name,
+            sc_name,
         )
 
         cronjob_ocp = OCP(
@@ -287,6 +294,10 @@ class TestReclaimSpaceOperations(ManageTest):
                     cronjob_data = items[0]
                     break
         except TimeoutExpiredError:
+            sc_ocp.annotate(
+                "reclaimspace.csiaddons.openshift.io/schedule-",
+                sc_name,
+            )
             raise UnexpectedBehaviour(
                 f"No ReclaimSpaceCronJob auto-created for PVC {pvc_obj.name}"
             )
@@ -299,6 +310,11 @@ class TestReclaimSpaceOperations(ManageTest):
         )
         assert job_ops == ["Node"], (
             f"Expected operations ['Node'], got {job_ops}"
+        )
+
+        sc_ocp.annotate(
+            "reclaimspace.csiaddons.openshift.io/schedule-",
+            sc_name,
         )
         log.info("TC-04 PASSED: Annotation-created CronJob has Node-only operations")
 
@@ -417,6 +433,7 @@ class TestReclaimSpaceOperations(ManageTest):
 
         cronjob = create_reclaim_space_cronjob(
             pvc_obj.name,
+            reclaim_space_job_name="tc09-ctrl-node-cronjob",
             schedule="*/1 * * * *",
             operations=["Controller", "Node"],
         )
@@ -778,17 +795,19 @@ class TestReclaimSpaceOperations(ManageTest):
         TC-22: StorageClass enable=false annotation disables reclaim space.
 
         Steps:
-        1. Annotate PVC to create a CronJob
-        2. Annotate SC with enable=false
-        3. Verify CronJob is removed
+        1. Annotate SC with schedule to auto-create a CronJob
+        2. Wait for CronJob to appear
+        3. Annotate SC with enable=false
+        4. Verify CronJob is removed
 
         """
         pvc_obj = self.pvc_obj
         sc_name = self.sc_obj.name
+        sc_ocp = OCP(kind=constants.STORAGECLASS)
 
-        OCP(kind=constants.PVC, namespace=self.namespace).annotate(
+        sc_ocp.annotate(
             "reclaimspace.csiaddons.openshift.io/schedule=@weekly",
-            pvc_obj.name,
+            sc_name,
         )
 
         cronjob_ocp = OCP(
@@ -803,9 +822,12 @@ class TestReclaimSpaceOperations(ManageTest):
                     log.info("CronJob auto-created for PVC")
                     break
         except TimeoutExpiredError:
+            sc_ocp.annotate(
+                "reclaimspace.csiaddons.openshift.io/schedule-",
+                sc_name,
+            )
             raise UnexpectedBehaviour("CronJob was not auto-created")
 
-        sc_ocp = OCP(kind=constants.STORAGECLASS)
         sc_ocp.annotate(
             "reclaimspace.csiaddons.openshift.io/enable=false",
             sc_name,
@@ -823,12 +845,20 @@ class TestReclaimSpaceOperations(ManageTest):
                 "reclaimspace.csiaddons.openshift.io/enable-",
                 sc_name,
             )
+            sc_ocp.annotate(
+                "reclaimspace.csiaddons.openshift.io/schedule-",
+                sc_name,
+            )
             raise UnexpectedBehaviour(
                 "CronJob was not removed after SC enable=false annotation"
             )
 
         sc_ocp.annotate(
             "reclaimspace.csiaddons.openshift.io/enable-",
+            sc_name,
+        )
+        sc_ocp.annotate(
+            "reclaimspace.csiaddons.openshift.io/schedule-",
             sc_name,
         )
         log.info("TC-22 PASSED: SC disable annotation removes CronJobs")
