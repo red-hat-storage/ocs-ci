@@ -4740,8 +4740,11 @@ def create_reclaim_space_cronjob(
     Returns:
         ocs_ci.ocs.resources.ocs.OCS: An OCS object representing ReclaimSpaceJob
     """
+    safe_schedule = (
+        re.sub(r"[^a-z0-9-]", "", schedule.lower()) if schedule else "default"
+    )
     reclaim_space_cronjob_name = reclaim_space_job_name or create_unique_resource_name(
-        pvc_name, f"{constants.RECLAIMSPACECRONJOB}-{schedule}"
+        pvc_name, f"{constants.RECLAIMSPACECRONJOB}-{safe_schedule}"
     )
     job_data = templating.load_yaml(constants.CSI_RBD_RECLAIM_SPACE_CRONJOB_YAML)
     job_data["metadata"]["name"] = reclaim_space_cronjob_name

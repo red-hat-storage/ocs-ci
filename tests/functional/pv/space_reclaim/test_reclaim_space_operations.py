@@ -125,9 +125,7 @@ class TestReclaimSpaceOperations(ManageTest):
         """
         pvc_size_gi = 10
         if config.ENV_DATA["platform"] in constants.HCI_PROVIDER_CLIENT_PLATFORMS:
-            self.sc_obj = default_storage_class(
-                interface_type=constants.CEPHBLOCKPOOL
-            )
+            self.sc_obj = default_storage_class(interface_type=constants.CEPHBLOCKPOOL)
         else:
             self.sc_obj = storageclass_factory(
                 interface=constants.CEPHBLOCKPOOL,
@@ -166,8 +164,11 @@ class TestReclaimSpaceOperations(ManageTest):
         pvc_obj = self.pvc_obj
 
         pod_obj.run_io(
-            storage_type="fs", size="500M", runtime=30,
-            fio_filename="testfile", end_fsync=1,
+            storage_type="fs",
+            size="500M",
+            runtime=30,
+            fio_filename="testfile",
+            end_fsync=1,
         )
         pod_obj.get_fio_results()
         file_path = get_file_path(pod_obj, "testfile")
@@ -180,9 +181,9 @@ class TestReclaimSpaceOperations(ManageTest):
         ops = get_status_operations(job_yaml)
         assert_operation_states(ops, {"Node": "Succeeded"})
         op_names = [op["operation"] for op in ops]
-        assert "Controller" not in op_names, (
-            "Controller operation should not be present in default job"
-        )
+        assert (
+            "Controller" not in op_names
+        ), "Controller operation should not be present in default job"
         log.info("TC-01 PASSED: Default job runs Node-only reclaim")
 
     @tier2
@@ -237,7 +238,8 @@ class TestReclaimSpaceOperations(ManageTest):
         created_job = None
         try:
             for job_list in TimeoutSampler(
-                timeout=180, sleep=10,
+                timeout=180,
+                sleep=10,
                 func=rsj_ocp.get,
             ):
                 items = job_list.get("items", [])
@@ -251,9 +253,7 @@ class TestReclaimSpaceOperations(ManageTest):
             )
 
         job_ops = created_job.get("spec", {}).get("operations", [])
-        assert job_ops == ["Node"], (
-            f"Expected operations ['Node'], got {job_ops}"
-        )
+        assert job_ops == ["Node"], f"Expected operations ['Node'], got {job_ops}"
         log.info("TC-03 PASSED: CronJob creates jobs with Node-only operations")
 
     @tier2
@@ -279,45 +279,43 @@ class TestReclaimSpaceOperations(ManageTest):
             sc_name,
         )
 
-        cronjob_ocp = OCP(
-            kind=RECLAIMSPACECRONJOB,
-            namespace=self.namespace,
-        )
-
-        cronjob_data = None
         try:
-            for cj_list in TimeoutSampler(
-                timeout=180, sleep=10,
-                func=cronjob_ocp.get,
-            ):
-                items = cj_list.get("items", [])
-                if items:
-                    cronjob_data = items[0]
-                    break
-        except TimeoutExpiredError:
+            cronjob_ocp = OCP(
+                kind=RECLAIMSPACECRONJOB,
+                namespace=self.namespace,
+            )
+
+            cronjob_data = None
+            try:
+                for cj_list in TimeoutSampler(
+                    timeout=180,
+                    sleep=10,
+                    func=cronjob_ocp.get,
+                ):
+                    items = cj_list.get("items", [])
+                    if items:
+                        cronjob_data = items[0]
+                        break
+            except TimeoutExpiredError:
+                raise UnexpectedBehaviour(
+                    f"No ReclaimSpaceCronJob auto-created for PVC {pvc_obj.name}"
+                )
+
+            job_ops = (
+                cronjob_data.get("spec", {})
+                .get("jobTemplate", {})
+                .get("spec", {})
+                .get("operations", [])
+            )
+            assert job_ops == ["Node"], f"Expected operations ['Node'], got {job_ops}"
+            log.info(
+                "TC-04 PASSED: Annotation-created CronJob has Node-only operations"
+            )
+        finally:
             sc_ocp.annotate(
                 "reclaimspace.csiaddons.openshift.io/schedule-",
                 sc_name,
             )
-            raise UnexpectedBehaviour(
-                f"No ReclaimSpaceCronJob auto-created for PVC {pvc_obj.name}"
-            )
-
-        job_ops = (
-            cronjob_data.get("spec", {})
-            .get("jobTemplate", {})
-            .get("spec", {})
-            .get("operations", [])
-        )
-        assert job_ops == ["Node"], (
-            f"Expected operations ['Node'], got {job_ops}"
-        )
-
-        sc_ocp.annotate(
-            "reclaimspace.csiaddons.openshift.io/schedule-",
-            sc_name,
-        )
-        log.info("TC-04 PASSED: Annotation-created CronJob has Node-only operations")
 
     # -------------------------------------------------------------------------
     # Section 2: Explicit Controller Opt-in
@@ -365,18 +363,13 @@ class TestReclaimSpaceOperations(ManageTest):
         """
         pvc_obj = self.pvc_obj
 
-        rsj = pvc_obj.create_reclaim_space_job(
-            operations=["Controller", "Node"]
-        )
+        rsj = pvc_obj.create_reclaim_space_job(operations=["Controller", "Node"])
         job_yaml = wait_for_reclaim_space_job_result(rsj, "Succeeded")
 
         ops = get_status_operations(job_yaml)
-        assert_operation_states(
-            ops, {"Node": "Succeeded", "Controller": "Succeeded"}
-        )
+        assert_operation_states(ops, {"Node": "Succeeded", "Controller": "Succeeded"})
         assert ops[0]["operation"] == "Node", (
-            "Node should be attempted first but got "
-            f"{ops[0]['operation']} first"
+            "Node should be attempted first but got " f"{ops[0]['operation']} first"
         )
         log.info("TC-06 PASSED: Controller+Node on mounted volume both succeeded")
 
@@ -401,19 +394,15 @@ class TestReclaimSpaceOperations(ManageTest):
         pod_obj.ocp.wait_for_delete(resource_name=pod_obj.name)
         time.sleep(15)
 
-        rsj = pvc_obj.create_reclaim_space_job(
-            operations=["Controller", "Node"]
-        )
+        rsj = pvc_obj.create_reclaim_space_job(operations=["Controller", "Node"])
         job_yaml = wait_for_reclaim_space_job_result(rsj, "Succeeded")
 
         ops = get_status_operations(job_yaml)
-        assert_operation_states(
-            ops, {"Node": "Skipped", "Controller": "Succeeded"}
-        )
+        assert_operation_states(ops, {"Node": "Skipped", "Controller": "Succeeded"})
         node_op = next(op for op in ops if op["operation"] == "Node")
-        assert "not attached" in node_op.get("message", ""), (
-            f"Expected 'not attached' in skip message, got: {node_op.get('message')}"
-        )
+        assert "not attached" in node_op.get(
+            "message", ""
+        ), f"Expected 'not attached' in skip message, got: {node_op.get('message')}"
         log.info("TC-08 PASSED: Controller+Node unmounted, Node correctly skipped")
 
     @tier2
@@ -447,7 +436,8 @@ class TestReclaimSpaceOperations(ManageTest):
         created_job = None
         try:
             for job_list in TimeoutSampler(
-                timeout=180, sleep=10,
+                timeout=180,
+                sleep=10,
                 func=rsj_ocp.get,
             ):
                 items = job_list.get("items", [])
@@ -461,9 +451,10 @@ class TestReclaimSpaceOperations(ManageTest):
             )
 
         job_ops = created_job.get("spec", {}).get("operations", [])
-        assert set(job_ops) == {"Controller", "Node"}, (
-            f"Expected Controller+Node operations, got {job_ops}"
-        )
+        assert set(job_ops) == {
+            "Controller",
+            "Node",
+        }, f"Expected Controller+Node operations, got {job_ops}"
         log.info("TC-09 PASSED: CronJob creates jobs with Controller+Node operations")
 
     # -------------------------------------------------------------------------
@@ -496,9 +487,9 @@ class TestReclaimSpaceOperations(ManageTest):
         ops = get_status_operations(job_yaml)
         assert_operation_states(ops, {"Node": "Skipped"})
         node_op = ops[0]
-        assert "not attached" in node_op.get("message", ""), (
-            f"Expected 'not attached' in message, got: {node_op.get('message')}"
-        )
+        assert "not attached" in node_op.get(
+            "message", ""
+        ), f"Expected 'not attached' in message, got: {node_op.get('message')}"
         log.info("TC-10 PASSED: Node-only on unattached volume correctly failed")
 
     # -------------------------------------------------------------------------
@@ -533,9 +524,9 @@ class TestReclaimSpaceOperations(ManageTest):
                 params='{"spec": {"operations": ["Controller", "Node"]}}',
                 format_type="merge",
             )
-        assert "immutable" in str(exc_info.value).lower(), (
-            f"Expected 'immutable' error, got: {exc_info.value}"
-        )
+        assert (
+            "immutable" in str(exc_info.value).lower()
+        ), f"Expected 'immutable' error, got: {exc_info.value}"
         log.info("TC-11 PASSED: Operations immutable on ReclaimSpaceJob")
 
     @tier2
@@ -584,9 +575,10 @@ class TestReclaimSpaceOperations(ManageTest):
             .get("spec", {})
             .get("operations", [])
         )
-        assert set(updated_ops) == {"Controller", "Node"}, (
-            f"Expected Controller+Node after patch, got {updated_ops}"
-        )
+        assert set(updated_ops) == {
+            "Controller",
+            "Node",
+        }, f"Expected Controller+Node after patch, got {updated_ops}"
         log.info("TC-12 PASSED: Operations mutable on ReclaimSpaceCronJob")
 
     @tier1
@@ -640,17 +632,17 @@ class TestReclaimSpaceOperations(ManageTest):
 
         """
         try:
-            rsj = self.pvc_obj.create_reclaim_space_job(
-                operations=["Node", "Node"]
-            )
-            job_yaml = wait_for_reclaim_space_job_result(rsj, "Succeeded")
-            ops = get_status_operations(job_yaml)
-            assert len(ops) == 1, (
-                f"Expected 1 operation (deduplicated), got {len(ops)}: {ops}"
-            )
-            log.info("TC-15: Duplicate operations deduplicated by set semantics")
-        except (CommandFailed, AssertionError) as e:
+            rsj = self.pvc_obj.create_reclaim_space_job(operations=["Node", "Node"])
+        except CommandFailed as e:
             log.info(f"TC-15: Duplicate operations rejected by validation: {e}")
+            return
+
+        job_yaml = wait_for_reclaim_space_job_result(rsj, "Succeeded")
+        ops = get_status_operations(job_yaml)
+        assert (
+            len(ops) == 1
+        ), f"Expected 1 operation (deduplicated), got {len(ops)}: {ops}"
+        log.info("TC-15: Duplicate operations deduplicated by set semantics")
 
     # -------------------------------------------------------------------------
     # Section 5: Status Reporting
@@ -670,9 +662,7 @@ class TestReclaimSpaceOperations(ManageTest):
         """
         pvc_obj = self.pvc_obj
 
-        rsj = pvc_obj.create_reclaim_space_job(
-            operations=["Controller", "Node"]
-        )
+        rsj = pvc_obj.create_reclaim_space_job(operations=["Controller", "Node"])
         job_yaml = wait_for_reclaim_space_job_result(rsj, "Succeeded")
 
         ops = get_status_operations(job_yaml)
@@ -705,15 +695,11 @@ class TestReclaimSpaceOperations(ManageTest):
         pod_obj.ocp.wait_for_delete(resource_name=pod_obj.name)
         time.sleep(15)
 
-        rsj = pvc_obj.create_reclaim_space_job(
-            operations=["Controller", "Node"]
-        )
+        rsj = pvc_obj.create_reclaim_space_job(operations=["Controller", "Node"])
         job_yaml = wait_for_reclaim_space_job_result(rsj, "Succeeded")
 
         ops = get_status_operations(job_yaml)
-        assert_operation_states(
-            ops, {"Controller": "Succeeded", "Node": "Skipped"}
-        )
+        assert_operation_states(ops, {"Controller": "Succeeded", "Node": "Skipped"})
         assert job_yaml["status"]["result"] == "Succeeded"
         log.info("TC-17 PASSED: Succeeded with skipped operations")
 
@@ -761,8 +747,11 @@ class TestReclaimSpaceOperations(ManageTest):
         pod_obj = self.pod_obj
 
         pod_obj.run_io(
-            storage_type="fs", size="500M", runtime=30,
-            fio_filename="reclaimtest", end_fsync=1,
+            storage_type="fs",
+            size="500M",
+            runtime=30,
+            fio_filename="reclaimtest",
+            end_fsync=1,
         )
         pod_obj.get_fio_results()
         file_path = get_file_path(pod_obj, "reclaimtest")
@@ -773,15 +762,12 @@ class TestReclaimSpaceOperations(ManageTest):
         job_yaml = wait_for_reclaim_space_job_result(rsj, "Succeeded")
 
         ops = get_status_operations(job_yaml)
-        node_op = next(
-            (op for op in ops if op["operation"] == "Node"), None
-        )
+        node_op = next((op for op in ops if op["operation"] == "Node"), None)
         assert node_op is not None, "Node operation not found in status"
-
-        log.info(
-            f"TC-19: reclaimedSpace in Node op: "
-            f"{node_op.get('reclaimedSpace', 'not reported')}"
-        )
+        assert (
+            "reclaimedSpace" in node_op
+        ), f"reclaimedSpace not reported for Node operation: {node_op}"
+        log.info(f"TC-19: reclaimedSpace = {node_op['reclaimedSpace']}")
         log.info("TC-19 PASSED: ReclaimedSpace reported in status")
 
     # -------------------------------------------------------------------------
@@ -811,37 +797,44 @@ class TestReclaimSpaceOperations(ManageTest):
             sc_name,
         )
 
-        cronjob_ocp = OCP(
-            kind=RECLAIMSPACECRONJOB,
-            namespace=self.namespace,
-        )
         try:
-            for cj_list in TimeoutSampler(
-                timeout=180, sleep=10, func=cronjob_ocp.get,
-            ):
-                if cj_list.get("items"):
-                    log.info("CronJob auto-created for PVC")
-                    break
-        except TimeoutExpiredError:
+            cronjob_ocp = OCP(
+                kind=RECLAIMSPACECRONJOB,
+                namespace=self.namespace,
+            )
+            try:
+                for cj_list in TimeoutSampler(
+                    timeout=180,
+                    sleep=10,
+                    func=cronjob_ocp.get,
+                ):
+                    if cj_list.get("items"):
+                        log.info("CronJob auto-created for PVC")
+                        break
+            except TimeoutExpiredError:
+                raise UnexpectedBehaviour("CronJob was not auto-created")
+
             sc_ocp.annotate(
-                "reclaimspace.csiaddons.openshift.io/schedule-",
+                "reclaimspace.csiaddons.openshift.io/enable=false",
                 sc_name,
             )
-            raise UnexpectedBehaviour("CronJob was not auto-created")
 
-        sc_ocp.annotate(
-            "reclaimspace.csiaddons.openshift.io/enable=false",
-            sc_name,
-        )
+            try:
+                for cj_list in TimeoutSampler(
+                    timeout=180,
+                    sleep=10,
+                    func=cronjob_ocp.get,
+                ):
+                    if not cj_list.get("items"):
+                        log.info("CronJob removed after SC disable annotation")
+                        break
+            except TimeoutExpiredError:
+                raise UnexpectedBehaviour(
+                    "CronJob was not removed after SC enable=false annotation"
+                )
 
-        try:
-            for cj_list in TimeoutSampler(
-                timeout=180, sleep=10, func=cronjob_ocp.get,
-            ):
-                if not cj_list.get("items"):
-                    log.info("CronJob removed after SC disable annotation")
-                    break
-        except TimeoutExpiredError:
+            log.info("TC-22 PASSED: SC disable annotation removes CronJobs")
+        finally:
             sc_ocp.annotate(
                 "reclaimspace.csiaddons.openshift.io/enable-",
                 sc_name,
@@ -850,19 +843,6 @@ class TestReclaimSpaceOperations(ManageTest):
                 "reclaimspace.csiaddons.openshift.io/schedule-",
                 sc_name,
             )
-            raise UnexpectedBehaviour(
-                "CronJob was not removed after SC enable=false annotation"
-            )
-
-        sc_ocp.annotate(
-            "reclaimspace.csiaddons.openshift.io/enable-",
-            sc_name,
-        )
-        sc_ocp.annotate(
-            "reclaimspace.csiaddons.openshift.io/schedule-",
-            sc_name,
-        )
-        log.info("TC-22 PASSED: SC disable annotation removes CronJobs")
 
     @tier2
     @skipif_external_mode
@@ -952,6 +932,9 @@ class TestReclaimSpaceOperations(ManageTest):
         job_yaml = wait_for_reclaim_space_job_result(rsj, "Failed", timeout=180)
 
         retries = job_yaml.get("status", {}).get("retries", 0)
-        log.info(f"Job retried {retries} times before failing")
-        assert retries >= 1, f"Expected at least 1 retry, got {retries}"
+        backoff_limit = 2
+        log.info(f"Job retried {retries} times before failing (limit={backoff_limit})")
+        assert (
+            1 <= retries <= backoff_limit
+        ), f"Expected retries between 1 and {backoff_limit}, got {retries}"
         log.info("TC-25 PASSED: BackOffLimit respected")
