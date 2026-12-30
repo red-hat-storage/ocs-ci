@@ -18,6 +18,7 @@ from ocs_ci.helpers import helpers
 from ocs_ci.helpers.helpers import (
     create_reclaim_space_job,
     create_reclaim_space_cronjob,
+    create_unique_resource_name,
     fetch_used_size,
     default_storage_class,
 )
@@ -224,7 +225,7 @@ class TestReclaimSpaceOperations(ManageTest):
 
         cronjob = create_reclaim_space_cronjob(
             pvc_obj.name,
-            reclaim_space_job_name="tc03-default-ops-cronjob",
+            reclaim_space_job_name=create_unique_resource_name("tc03", "rscronjob"),
             schedule="*/1 * * * *",
         )
 
@@ -433,7 +434,7 @@ class TestReclaimSpaceOperations(ManageTest):
 
         cronjob = create_reclaim_space_cronjob(
             pvc_obj.name,
-            reclaim_space_job_name="tc09-ctrl-node-cronjob",
+            reclaim_space_job_name=create_unique_resource_name("tc09", "rscronjob"),
             schedule="*/1 * * * *",
             operations=["Controller", "Node"],
         )
