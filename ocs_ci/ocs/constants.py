@@ -40,7 +40,6 @@ TEMPLATE_DEPLOYMENT_DIR_NMSTATE = os.path.join(TEMPLATE_DIR, "nmstate-deployment
 TEMPLATE_DEPLOYMENT_DIR_INF = os.path.join(
     TEMPLATE_DIR, "ingress-node-firewall-deployment"
 )
-TEMPLATE_CEPH_DIR = os.path.join(TEMPLATE_DIR, "ceph")
 TEMPLATE_CSI_DIR = os.path.join(TEMPLATE_DIR, "CSI")
 TEMPLATE_CSI_LVM_DIR = os.path.join(TEMPLATE_CSI_DIR, "lvm")
 TEMPLATE_CSI_RBD_DIR = os.path.join(TEMPLATE_CSI_DIR, "rbd")
@@ -103,6 +102,8 @@ PROVIDER_CLIENT_DEPLOYMENT_DIR = os.path.join(
     TEMPLATE_DIR, "provider-client-deployment"
 )
 RESILIENCY_DIR = os.path.join(TOP_DIR, "ocs_ci", "resiliency")
+SCRIPTS_DIR = os.path.join(TOP_DIR, "scripts")
+RBD_SCRIPTS_DIR = os.path.join(SCRIPTS_DIR, "python", "rbd")
 
 # OCP Deployment constants
 CHRONY_TEMPLATE = os.path.join(
@@ -1073,6 +1074,16 @@ CEPHFS_NODEPLUGIN_LABEL = "app=openshift-storage.cephfs.csi.ceph.com-nodeplugin"
 RBD_NODEPLUGIN_LABEL = "app=openshift-storage.rbd.csi.ceph.com-nodeplugin"
 CEPHFS_CTRLPLUGIN_LABEL = "app=openshift-storage.cephfs.csi.ceph.com-ctrlplugin"
 RBD_CTRLPLUGIN_LABEL = "app=openshift-storage.rbd.csi.ceph.com-ctrlplugin"
+CSI_OMAP_GENERATOR_CONTAINER = "csi-omap-generator"
+RBD_IMAGE_FEATURE_EXCLUSIVE_LOCK = "exclusive-lock"
+RBD_IMAGE_FEATURE_OBJECT_MAP = "object-map"
+RBD_IMAGE_FEATURE_FAST_DIFF = "fast-diff"
+REQUIRED_RBD_IMAGE_FEATURES = (
+    RBD_IMAGE_FEATURE_EXCLUSIVE_LOCK,
+    RBD_IMAGE_FEATURE_OBJECT_MAP,
+    RBD_IMAGE_FEATURE_FAST_DIFF,
+)
+BASIC_RBD_IMAGE_FEATURES = "layering,deep-flatten"
 PROMETHEUS_POD_LABEL = "app.kubernetes.io/name=prometheus"
 ROOK_OPERATOR_PODS = "app.kubernetes.io/created-by=rook-ceph-operator"
 ODF_EXTERNAL_SNAPSHOTTER = "app.kubernetes.io/name=odf-external-snapshotter-operator"
