@@ -1037,7 +1037,7 @@ class Deployment(object):
             hosted_client_clusters = {
                 name: data
                 for name, data in config.ENV_DATA.get("clusters", {}).items()
-                if data.get("cluster_type") == "hci_client"
+                if data.get("cluster_type") in constants.HOSTED_CLIENT_CLUSTER_TYPES
             }
             if not hosted_client_clusters:
                 return

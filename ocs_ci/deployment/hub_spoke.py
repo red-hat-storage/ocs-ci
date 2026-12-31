@@ -514,6 +514,25 @@ def create_agent_service_config():
     Create AgentServiceConfig resource in case it does not exist
 
     """
+    # Assisted Service and Agent etcd PVCs use the hub's default StorageClass.
+    if not helpers.get_default_storage_class():
+        storage_classes = helpers.get_all_storageclass_names()
+        for storage_class in (
+            constants.CEPHBLOCKPOOL_SC,
+            constants.THIN_CSI_STORAGECLASS,
+        ):
+            if storage_class in storage_classes:
+                logger.info(
+                    "Setting %s as the default Agent hub StorageClass", storage_class
+                )
+                helpers.change_default_storageclass(scname=storage_class)
+                break
+        else:
+            raise UnexpectedDeploymentConfiguration(
+                "The Agent hub has no default StorageClass. Configure a default "
+                "StorageClass that supports ReadWriteOnce PVCs before deploying."
+            )
+
     if not len(OCP(kind=constants.AGENT_SERVICE_CONFIG).get(dont_raise=True)["items"]):
         template_yaml = os.path.join(
             constants.TEMPLATE_DIR, "hosted-cluster", "agent_service_config.yaml"
@@ -1448,19 +1467,29 @@ class HostedClients(HyperShiftBase):
             list: the list of HostedODF objects for all hosted OCP clusters deployed by the method successfully
         """
 
-        # stage 1 deploy multiple hosted OCP clusters
-        # Check which desired clusters already exist and only deploy the ones that don't.
+        # Agent clusters are provisioned by their downstream deployment jobs.
+        clusters = config.ENV_DATA.get("clusters", {})
         if not cluster_names:
             cluster_names = [
                 name
-                for name, data in config.ENV_DATA.get("clusters", {}).items()
-                if data.get("cluster_type") == "hci_client"
+                for name, data in clusters.items()
+                if data.get("cluster_type") in constants.HOSTED_CLIENT_CLUSTER_TYPES
             ]
 
         existing_clusters = get_hosted_cluster_names()
         clusters_to_deploy = [
             name for name in cluster_names if name not in existing_clusters
         ]
+        missing_agents = [
+            name
+            for name in clusters_to_deploy
+            if clusters.get(name, {}).get("cluster_type") == constants.HCP_AGENT
+        ]
+        if missing_agents:
+            raise UnexpectedDeploymentConfiguration(
+                f"Agent HostedClusters missing from the hub: {', '.join(missing_agents)}. "
+                "Complete their downstream OCP deployments before onboarding."
+            )
         if clusters_to_deploy:
             deploy_hosted_ocp_clusters(clusters_to_deploy)
         else:
@@ -1808,7 +1837,7 @@ class HostedClients(HyperShiftBase):
             name
             for name in cluster_names
             if config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-            == "hci_client"
+            in constants.HOSTED_CLIENT_CLUSTER_TYPES
         ]
 
         if not cluster_names:
@@ -1861,12 +1890,8 @@ class HostedClients(HyperShiftBase):
         cluster_names = [
             name
             for name in cluster_names
-            if (
-                config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-                is None
-                or config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-                == "hci_client"
-            )
+            if config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
+            in (None, *constants.HOSTED_CLIENT_CLUSTER_TYPES)
         ]
 
         for name in cluster_names:
@@ -1904,12 +1929,8 @@ class HostedClients(HyperShiftBase):
         cluster_names = [
             name
             for name in cluster_names
-            if (
-                config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-                is None
-                or config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
-                == "hci_client"
-            )
+            if config.ENV_DATA.get("clusters", {}).get(name, {}).get("cluster_type")
+            in (None, *constants.HOSTED_CLIENT_CLUSTER_TYPES)
         ]
 
         password_paths = []
@@ -2660,9 +2681,17 @@ class HypershiftHostedOCP(
 
         enable_wildcard_routes()
 
+        cluster_config = config.ENV_DATA.get("clusters", {}).get(self.name, {})
+        agent_platform = (
+            cluster_config.get(
+                "hosted_cluster_platform",
+                config.DEPLOYMENT.get("hosted_cluster_platform"),
+            )
+            == constants.HOSTED_CLUSTER_AGENT
+        )
         initial_default_sc = helpers.get_default_storage_class()
         logger.info(f"Initial default StorageClass: {initial_default_sc}")
-        if not initial_default_sc == constants.CEPHBLOCKPOOL_SC:
+        if not agent_platform and constants.CEPHBLOCKPOOL_SC not in initial_default_sc:
             logger.info(
                 f"Changing the default StorageClass to {constants.CEPHBLOCKPOOL_SC}"
             )
@@ -2702,7 +2731,7 @@ class HypershiftHostedOCP(
         self.ensure_hcp_binaries(download_hcp_binary=download_hcp_binary)
 
         # Enable central infrastructure management service for agent
-        if config.DEPLOYMENT.get("hosted_cluster_platform") == "agent":
+        if agent_platform:
             # create Provisioning resource if not present
 
             create_patch_provisioning()

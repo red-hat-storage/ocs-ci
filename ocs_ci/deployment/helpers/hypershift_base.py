@@ -1037,8 +1037,7 @@ class HyperShiftBase:
             f"--ssh-key {os.path.expanduser(config.DEPLOYMENT.get('ssh_key'))} "
             f"--image-content-sources {self.idms_mirrors_path} "
             "--annotations 'hypershift.openshift.io/skip-release-image-validation=true' "
-            "--olm-catalog-placement Guest "
-            f"--etcd-storage-class {constants.DEFAULT_STORAGECLASS_RBD} "
+            "--olm-catalog-placement Guest"
         )
 
         if auto_repair:
