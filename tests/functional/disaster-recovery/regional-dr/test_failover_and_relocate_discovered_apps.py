@@ -217,6 +217,8 @@ class TestFailoverAndRelocateWithDiscoveredApps:
 
         # Verify ApplicationCleanupPending alert resolved after cleanup (OCS 4.22+)
         if get_semantic_ocs_version_from_config() >= Version("4.22", partial=True):
+            # Fresh ACM UI session after long cleanup; previous session may be stale
+            acm_obj = AcmAddClusters()
             # Verify alert resolved for each workload
             for rdr_workload in rdr_workloads:
                 verify_pending_cleanup_alert_resolved(
@@ -332,6 +334,8 @@ class TestFailoverAndRelocateWithDiscoveredApps:
                     vrg_name=rdr_workload.discovered_apps_placement_name,
                 )
 
+            # Fresh ACM UI session after relocate cleanup
+            acm_obj = AcmAddClusters()
             # Verify alert resolved for each workload
             for rdr_workload in rdr_workloads:
                 verify_pending_cleanup_alert_resolved(
