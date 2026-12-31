@@ -11,7 +11,7 @@ Run with:
         --cluster-name <n> \
         --cluster-path <path> \
         -m 'pre_fdf_migration or fdf_migration or post_fdf_migration' \
-        --fdf-upgrade-registry cp.stg.icr.io/cp/df \
+        --fdf-upgrade-registry preprod.icr.io/cp/df \
         --fdf-upgrade-image-tag 4.21.9-4 \
         --ocsci-conf conf/upgrade/fdf_migration.yaml \
         --ocsci-conf conf/ocsci/manual_subscription_plan_approval.yaml

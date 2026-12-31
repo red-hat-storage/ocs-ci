@@ -132,7 +132,7 @@ run-ci tests/
     --cluster-name kerberos_ID-fdf-deployment \
     --cluster-path /home/my_user/my-fdf-dir \
     -m 'pre_upgrade or fdf_upgrade or post_upgrade' \
-    --fdf-upgrade-registry cp.stg.icr.io/cp/df \
+    --fdf-upgrade-registry preprod.icr.io/cp/df \
     --fdf-upgrade-image-tag v4.22
 ```
 
@@ -140,7 +140,7 @@ Alternatively, you can specify these values in a configuration file:
 
 ```yaml
 DEPLOYMENT:
-  fdf_upgrade_registry: "cp.stg.icr.io/cp/df"
+  fdf_upgrade_registry: "preprod.icr.io/cp/df"
   fdf_upgrade_image_tag: "v4.22"
 ```
 
