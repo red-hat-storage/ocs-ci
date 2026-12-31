@@ -8,7 +8,7 @@ from ocs_ci.utility import templating
 from ocs_ci.helpers import helpers
 from ocs_ci.ocs.resources.pvc import PVC
 from ocs_ci.ocs.resources.pod import Pod, get_pods_having_label
-from ocs_ci.utility.utils import exec_cmd
+from ocs_ci.utility.utils import exec_cmd, update_container_with_mirrored_image
 
 
 log = logging.getLogger(__name__)
@@ -148,6 +148,7 @@ class FillPoolJob(object):
         container = pod_spec["containers"][0]
         volume = pod_spec["volumes"][0]
         container["image"] = constants.FEDORA_FIO_IMAGE
+        update_container_with_mirrored_image(job_data)
 
         # Prepare PVC name and update volume claim
         pvc_name = pvc_name or create_unique_resource_name("fill-pool", "pvc")
