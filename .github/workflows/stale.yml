@@ -2,23 +2,36 @@ name: Mark stale issues and pull requests
 
 on:
   schedule:
-    # Run every day at 8pm UTC
-    - cron: '0 20 * * *'
+    # Run every 6 hours to drain backlog within the 100-ops budget
+    - cron: '0 */6 * * *'
+  # Allow manual runs after merge to validate without waiting for cron
+  workflow_dispatch:
+
+concurrency:
+  # Avoid overlapping stale runs if a previous run is still draining the backlog
+  group: stale-issues-and-prs
+  cancel-in-progress: false
 
 jobs:
   stale:
 
     runs-on: ubuntu-latest
     permissions:
+      actions: write  # required for v11 stateful resume via Actions cache
       issues: write
       pull-requests: write
 
     steps:
-    - uses: actions/stale@v4
+    - uses: actions/stale@v11
       with:
         repo-token: ${{ secrets.GITHUB_TOKEN }}
         days-before-stale: 90
         days-before-close: 30
+        # Sort by updated_at (not created) and process oldest idle items first
+        # so overdue closes / unmarked long-idle PRs are not starved. v11 also
+        # resumes from the first unprocessed item after hitting the ops limit.
+        sort-by: updated
+        ascending: true
         stale-issue-message: >
           This issue has been automatically marked as stale because it has not had
           recent activity. It will be closed in 30 days if no further activity occurs.
