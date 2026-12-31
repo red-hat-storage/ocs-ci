@@ -1,6 +1,10 @@
 import pytest
 import logging
 
+from ocs_ci.deployment.helpers.ceph_cluster import (
+    get_wipe_devices_from_other_clusters_flag,
+    set_wipe_devices_from_other_clusters_flag,
+)
 from ocs_ci.ocs import constants
 from ocs_ci.framework import config
 from ocs_ci.ocs.node import (
@@ -144,3 +148,17 @@ def add_capacity_setup(add_nodes):
         if wnodes_not_in_ocs:
             log.info("Label the worker nodes that are not in OCS")
             label_nodes(wnodes_not_in_ocs)
+
+
+@pytest.fixture()
+def enable_wipe_devices_from_other_clusters(request):
+    """
+    Set the StorageCluster wipeDevicesFromOtherClusters flag to True, and restore
+    its original value on teardown.
+
+    """
+    original_value = get_wipe_devices_from_other_clusters_flag()
+    request.addfinalizer(
+        lambda: set_wipe_devices_from_other_clusters_flag(original_value)
+    )
+    set_wipe_devices_from_other_clusters_flag(True)

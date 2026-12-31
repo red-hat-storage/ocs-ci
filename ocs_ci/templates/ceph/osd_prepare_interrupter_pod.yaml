@@ -1,0 +1,30 @@
+---
+# Privileged hostPID pod that runs osd_prepare_interrupter.sh on the target node
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{ pod_name }}"
+  namespace: "{{ namespace }}"
+spec:
+  nodeName: "{{ node_name }}"
+  hostPID: true
+  restartPolicy: Never
+  serviceAccountName: rook-ceph-osd
+  automountServiceAccountToken: false
+  activeDeadlineSeconds: 1500
+  containers:
+    - name: interrupter
+      image: "{{ image }}"
+      securityContext:
+        privileged: true
+        runAsUser: 0
+      volumeMounts:
+        - name: dev
+          mountPath: /dev
+      # The command is set by the helper, since it runs the osd_prepare_interrupter.sh script
+      command: ["sh", "-c", "true"]
+  volumes:
+    - name: dev
+      hostPath:
+        path: /dev
+        type: Directory

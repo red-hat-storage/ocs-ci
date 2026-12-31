@@ -207,7 +207,9 @@ def verify_deviceclasses_steps():
     check_ceph_state_post_add_deviceclass()
 
 
-def verify_available_pvs_for_deviceclass(sc_name=None, wait=True, timeout=180):
+def verify_available_pvs_for_deviceclass(
+    sc_name=None, wait=True, timeout=180, num_of_pvs=None
+):
     """
     Verify that sufficient available PVs exist for a new device class, and add
     disks to OSD nodes if needed.
@@ -218,6 +220,7 @@ def verify_available_pvs_for_deviceclass(sc_name=None, wait=True, timeout=180):
         wait (bool): If True, it will wait for the new PVs to be available after adding disks.
         timeout (int): The maximum time to wait for the new PVs to be available after adding disks,
             in seconds.
+        num_of_pvs (int): The number of available PVs required. If None, it will be the number of OSD nodes.
 
     Returns:
         int: The number of PVs that are available for the new device class after adding disks if needed.
@@ -231,22 +234,22 @@ def verify_available_pvs_for_deviceclass(sc_name=None, wait=True, timeout=180):
     )
 
     available_pvs_count = len(available_pvs)
-    available_nodes_count = len(osd_node_names)
-    if available_pvs_count >= available_nodes_count:
+    required_pvs_count = num_of_pvs or len(osd_node_names)
+    if available_pvs_count >= required_pvs_count:
         log.info(
             f"There are already enough available PVs ({available_pvs_count}) to create a new device class, "
             f"no need to add new disks. The existing available PVs will be used for the new device class."
         )
         return available_pvs_count
     log.info("Adding new disks to the osd nodes to be used for the new device class")
-    provision_pvs_count = available_nodes_count - available_pvs_count
+    provision_pvs_count = required_pvs_count - available_pvs_count
     log.info(f"Number of PVs needed to be provisioned: {provision_pvs_count}")
     add_disks_matching_lvs_size(osd_node_names[:provision_pvs_count])
 
     if wait:
         log.info("Waiting for the new PVs to be available after adding disks")
         wait_for_pvs_in_lvs_to_reach_status(
-            sc_name, available_nodes_count, constants.STATUS_AVAILABLE, timeout=timeout
+            sc_name, required_pvs_count, constants.STATUS_AVAILABLE, timeout=timeout
         )
 
-    return available_nodes_count
+    return required_pvs_count

@@ -3,7 +3,11 @@ import random
 import time
 
 from ocs_ci.ocs.constants import VOLUME_MODE_BLOCK
-from ocs_ci.ocs.resources.pod import calculate_md5sum_of_pod_files
+from ocs_ci.ocs.resources.pod import (
+    cal_md5sum,
+    calculate_md5sum_of_pod_files,
+    verify_data_integrity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -238,3 +242,46 @@ def run_io_on_small_groups_of_pods(
             wait_between_groups,
         )
         time.sleep(wait_between_groups)
+
+
+def write_file_with_fio(pod_obj, file_name, size_mb):
+    """
+    Write a file to the pod volume with fio and calculate its md5sum.
+
+    Args:
+        pod_obj (Pod): Pod that mounts the volume
+        file_name (str): File name
+        size_mb (int): File size in MiB
+
+    Returns:
+        str: The md5sum of the file
+    """
+    pod_obj.run_io(
+        storage_type="fs",
+        size=f"{size_mb}M",
+        io_direction="wo",
+        runtime=0,
+        rate="1g",
+        rate_process=None,
+        bs="1M",
+        fio_filename=file_name,
+        end_fsync=1,
+    )
+    pod_obj.get_fio_results()
+    return cal_md5sum(pod_obj, file_name)
+
+
+def verify_files_md5sum(pod_obj, expected_md5sums):
+    """
+    Verify that the files exist on the pod volume and have the saved checksums.
+
+    Args:
+        pod_obj (Pod): Pod that mounts the volume
+        expected_md5sums (dict): File name to md5sum
+
+    Raises:
+        AssertionError: If a file doesn't exist or its md5sum mismatches
+    """
+    for file_name, md5sum in expected_md5sums.items():
+        logger.info(f"Checksum of {file_name} on pod {pod_obj.name} is unchanged")
+        verify_data_integrity(pod_obj, file_name, md5sum)
