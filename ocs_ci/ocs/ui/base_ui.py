@@ -197,6 +197,9 @@ class BaseUI:
         self.fusion_access_storage_cluster = self.deep_get(
             locators_for_current_ocp_version(), "fusion_access_storage_cluster"
         )
+        self.stretch_cluster_loc = self.deep_get(
+            locators_for_current_ocp_version(), "stretch_cluster"
+        )
         self.configure_performance_loc = self.deep_get(
             locators_for_current_ocp_version(), "configure_performance"
         )

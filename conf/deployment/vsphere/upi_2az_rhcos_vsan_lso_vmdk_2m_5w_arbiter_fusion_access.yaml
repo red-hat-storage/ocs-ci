@@ -1,0 +1,41 @@
+---
+# Deployment configuration for RHSTOR-8877 — Fusion Access HA (Stretch Cluster)
+
+DEPLOYMENT:
+  # --- Zone labelling ---
+  # vSphere UPI has no native AZ concept; dummy_zone_node_labels drives the
+  # topology.kubernetes.io/zone labelling from the ENV_DATA zone lists below.
+  dummy_zone_node_labels: true
+  fdf_skip_storage_setup: true
+
+  # --- Fusion Access for SAN (iSCSI) ---
+  fusion_access_ha_deployment: true
+  fdf_standalone_deployment: true
+
+ENV_DATA:
+  platform: 'vsphere'
+  deployment_type: 'upi'
+  skip_ocs_deployment: true
+  worker_replicas: 5
+  master_replicas: 2
+
+  # Zone assignments -------------------------------------------------------
+  # Required topology (enforced by validate_stretch_cluster_topology()):
+  #   arbiter zone: 1 worker node only (never a master)
+  #   data-1 zone:  2 worker nodes + 1 master node
+  #   data-2 zone:  2 worker nodes + 1 master node
+  worker_availability_zones:
+    - 'arbiter'
+    - 'data-1'
+    - 'data-2'
+    - 'data-1'
+    - 'data-2'
+  master_availability_zones:
+    - 'data-1'
+    - 'data-2'
+
+  # Node sizing ------------------------------------------------------------
+  worker_num_cpus: '16'
+  master_num_cpus: '16'
+  master_memory: '65536'
+  compute_memory: '65536'
