@@ -67,14 +67,16 @@ class MCEInstaller(object):
         self.ns_obj = ocp.OCP(kind=constants.NAMESPACES)
         self.hypershift_override_image_cm = "hypershift-override-images-new"
         self.multicluster_engine = ocp.OCP(
-            kind="MultiClusterEngine",
-            resource_name=constants.MULTICLUSTER_ENGINE,
+            kind=constants.MULTICLUSTER_ENGINE,
             namespace=self.mce_namespace,
         )
         self.catsrc = ocp.OCP(
             kind=constants.CATSRC, namespace=constants.MARKETPLACE_NAMESPACE
         )
-        self.subs = ocp.OCP(kind=constants.PROVIDER_SUBSCRIPTION)
+        self.subs = ocp.OCP(
+            kind=constants.SUBSCRIPTION_COREOS,
+            namespace=self.mce_namespace,
+        )
         self.version_before_upgrade = None
         # In case if we are using registry image
         self.version_change = None
@@ -142,10 +144,12 @@ class MCEInstaller(object):
         Creates multiclusterengine operator group
 
         """
-        logger.info("Check if mce operator already exist")
-        if not self.multicluster_engine.is_exist(
-            resource_name=constants.MULTICLUSTER_ENGINE
-        ):
+        logger.info("Check if mce operator group already exists")
+        og_obj = ocp.OCP(
+            kind=constants.OPERATOR_GROUP,
+            namespace=self.mce_namespace,
+        )
+        if not og_obj.is_exist(resource_name=constants.MCE_OPERATOR):
             operatorgroup_yaml_file = templating.load_yaml(
                 constants.MCE_OPERATOR_GROUP_YAML
             )
@@ -336,8 +340,10 @@ class MCEInstaller(object):
             raise CommandFailed("override configmap not created successfully")
 
         # annotate multicluster engine operator with the override cm
+        mce_name = self.get_mce_resource_name()
         self.multicluster_engine.annotate(
-            annotation=f"imageOverridesCM={self.hypershift_override_image_cm}"
+            annotation=f"imageOverridesCM={self.hypershift_override_image_cm}",
+            resource_name=mce_name,
         )
 
     def enable_hypershift_preview(self):
@@ -348,7 +354,7 @@ class MCEInstaller(object):
         which is required for HyperShift hosted control plane functionality.
 
         Equivalent to:
-            oc patch mce multiclusterengine --type=merge \
+            oc patch mce <mce_name> --type=merge \
                 -p '{"spec":{"overrides":{"components":[{"name":"hypershift-preview","enabled": true}]}}}'
 
         Returns:
@@ -370,9 +376,10 @@ class MCEInstaller(object):
             }
         )
 
+        mce_name = self.get_mce_resource_name()
         try:
             self.multicluster_engine.patch(
-                resource_name=constants.MULTICLUSTER_ENGINE,
+                resource_name=mce_name,
                 params=patch_params,
                 format_type="merge",
             )
@@ -476,6 +483,21 @@ class MCEInstaller(object):
             return False
         return True
 
+    def get_mce_resource_name(self):
+        """
+        Get the name of the existing MultiClusterEngine resource.
+
+        Returns:
+            str: The name of the MultiClusterEngine resource, or constants.MULTICLUSTER_ENGINE if none exists.
+        """
+        try:
+            items = self.multicluster_engine.get(dont_raise=True).get("items", [])
+            if items:
+                return items[0]["metadata"]["name"]
+        except Exception:
+            pass
+        return constants.MULTICLUSTER_ENGINE
+
     def mce_exists(self):
         """
         Check if MCE exists
@@ -483,9 +505,11 @@ class MCEInstaller(object):
         Returns:
             bool: True if MCE exists, False otherwise
         """
-        return self.multicluster_engine.is_exist(
-            resource_name=constants.MULTICLUSTER_ENGINE
-        )
+        try:
+            items = self.multicluster_engine.get(dont_raise=True).get("items", [])
+            return len(items) > 0
+        except Exception:
+            return False
 
     def wait_mce_resources(self):
         """
@@ -602,8 +626,9 @@ class MCEInstaller(object):
         if not self.mce_exists():
             logger.warning("MCE is not deployed, cannot get version")
             return ""
+        mce_name = self.get_mce_resource_name()
         cmd = (
-            f"oc get mce -n {self.mce_namespace} {constants.MULTICLUSTER_ENGINE} "
+            f"oc get mce -n {self.mce_namespace} {mce_name} "
             "-o jsonpath='{.status.currentVersion}'"
         )
         cmd_res = exec_cmd(cmd, shell=True)
