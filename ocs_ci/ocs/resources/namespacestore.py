@@ -520,6 +520,8 @@ def namespace_store_factory(
             as value.
             Namespace store dictionary examples - 'CloudName': [(amount, region), (amount, region)]
             i.e. - 'aws': [(3, us-west-1),(2, eu-west-2)]
+            For self-ref-mcg, the second item may be the name of an existing MCG bucket to target
+            instead of a region, i.e. - 'self-ref-mcg': [(1, 'my-existing-bucket')]
 
         Returns:
             list: A list of the NamespaceStore objects created by the factory in the current scope
@@ -531,6 +533,12 @@ def namespace_store_factory(
                 for nss_tup in nss_lst:
                     for _ in range(nss_tup[0] if isinstance(nss_tup[0], int) else 1):
                         if platform.lower() == constants.ARCHIVE_PLATFORM:
+                            uls_name = nss_tup[1]
+                        elif (
+                            platform.lower() == constants.SELF_REF_MCG_PLATFORM
+                            and isinstance(nss_tup[1], str)
+                        ):
+                            # Target an existing MCG bucket instead of creating a ULS
                             uls_name = nss_tup[1]
                         elif platform.lower() == "nsfs":
                             # Use nss_tup[0] as PVC name only if it's a string

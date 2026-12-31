@@ -53,3 +53,21 @@ class NSFS:
     s3_client: object = None
     nss: NamespaceStore = None
     nsfs_only: bool = False
+
+
+@dataclass
+class NbToNbLogReplicationSetup:
+    """
+    The buckets of a NooBaa-to-NooBaa log-based replication setup.
+
+    source_bucket_name is the underlying data bucket (bucket logging is enabled on it).
+    source_ns_bucket wraps it via a self-ref-mcg namespacestore and is the replication source.
+    logs_bucket is where the bucket logs are written.
+    target_bucket is the replication destination.
+
+    """
+
+    source_bucket_name: str
+    source_ns_bucket: ObjectBucket
+    logs_bucket: ObjectBucket
+    target_bucket: ObjectBucket

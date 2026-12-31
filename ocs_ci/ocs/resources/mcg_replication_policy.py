@@ -105,6 +105,20 @@ class AzureLogBasedReplicationPolicy(LogBasedReplicationPolicy):
         return dict
 
 
+class NoobaaLogBasedReplicationPolicy(AwsLogBasedReplicationPolicy):
+    """
+    A class to handle the NooBaa log-based bucket replication policy JSON structure,
+    i.e. log-based replication that is driven by NooBaa's own bucket logs.
+
+    """
+
+    def to_dict(self):
+        dict = super().to_dict()
+        dict["log_replication_info"]["endpoint_type"] = "NOOBAA"
+
+        return dict
+
+
 class ReplicationPolicyWithVersioning(McgReplicationPolicy):
     """
     A class to handle the MCG bucket replication policy JSON structure with versioning.
