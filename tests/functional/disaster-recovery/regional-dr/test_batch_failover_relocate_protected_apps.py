@@ -3,16 +3,22 @@ from time import sleep
 
 import pytest
 
+from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import rdr, turquoise_squad
 from ocs_ci.framework.testlib import skipif_ocs_version, tier1
 from ocs_ci.helpers import dr_helpers
+from ocs_ci.helpers.dr_helpers import get_cluster_set_name
 from ocs_ci.helpers.dr_helpers_ui import (
     batch_failover_relocate_protected_applications,
+    create_appset_pull_model_via_ui,
+    delete_application_ui,
     navigate_to_protected_applications_page,
     select_all_protected_applications,
 )
+from ocs_ci.helpers.helpers import create_unique_resource_name
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.acm.acm import AcmAddClusters
+from ocs_ci.ocs.dr.dr_workload import BusyBox_AppSet
 from ocs_ci.ocs.resources.drpc import DRPC
 
 logger = logging.getLogger(__name__)
@@ -123,6 +129,75 @@ def _cleanup_discovered_apps_on_source(
         )
 
 
+def _appset_env_details(pvc_interface):
+    """Return ENV_DATA AppSet workload details for the given PVC interface."""
+    interface = (
+        constants.RBD_INTERFACE
+        if pvc_interface == constants.CEPHBLOCKPOOL
+        else constants.CEPHFS_INTERFACE
+    )
+    return config.ENV_DATA[f"dr_workload_appset_{interface}"][0]
+
+
+def _deploy_appset_via_ui(acm_obj, pvc_interface, ui_appsets=None):
+    """
+    Create AppSet via ACM Pull-model wizard, then CLI-protect with DRPC.
+
+    Appends the workload to ui_appsets right after UI create (before protect)
+    so a finalizer can clean up if protect or later steps fail.
+
+    Args:
+        acm_obj (AcmAddClusters): ACM page navigator
+        pvc_interface (str): CEPHBLOCKPOOL or CEPHFILESYSTEM
+        ui_appsets (list): Optional list to register the workload for teardown
+
+    Returns:
+        BusyBox_AppSet: Protected workload instance
+    """
+    details = _appset_env_details(pvc_interface)
+    interface = (
+        constants.RBD_INTERFACE
+        if pvc_interface == constants.CEPHBLOCKPOOL
+        else constants.CEPHFS_INTERFACE
+    )
+    app_name = create_unique_resource_name("workload", "appset")[:25] + "-" + interface
+    placement_name = f"{app_name}-placement"
+    cluster_set = config.ENV_DATA.get("cluster_set") or get_cluster_set_name()[0]
+
+    workload = BusyBox_AppSet(
+        workload_dir=details["workload_dir"],
+        workload_pod_count=details["pod_count"],
+        workload_pvc_count=details["pvc_count"],
+        workload_pvc_selector=details["dr_workload_app_pvc_selector"],
+        appset_model="pull",
+        pvc_interface=pvc_interface,
+        workload_path=details.get("workload_path", details["workload_dir"]),
+        workload_namespace=app_name,
+        appset_placement_name=placement_name,
+        ui_deployed=True,
+    )
+
+    logger.info(
+        f"UI deploy AppSet ({interface}): name={app_name}, "
+        f"placement={placement_name}, path={details.get('workload_path')}"
+    )
+    create_appset_pull_model_via_ui(
+        acm_obj,
+        name=app_name,
+        repo_url=config.ENV_DATA["dr_workload_repo_url"],
+        revision=config.ENV_DATA["dr_workload_repo_branch"],
+        path=details.get("workload_path", details["workload_dir"]),
+        remote_namespace=app_name,
+        cluster_set=cluster_set,
+        primary_cluster=workload.preferred_primary_cluster,
+    )
+    if ui_appsets is not None:
+        ui_appsets.append(workload)
+        logger.info(f"Registered UI AppSet '{app_name}' for teardown")
+    workload.protect_workload()
+    return workload
+
+
 @rdr
 @tier1
 @turquoise_squad
@@ -131,37 +206,68 @@ class TestBatchFailoverRelocateProtectedApps:
     """
     Batch Failover and Relocate for a group of protected applications (OCS 4.23+).
 
-    Deploys 2 AppSet (RBD + CephFS) and 2 Discovered (RBD + CephFS) workloads,
-    then performs batch Failover and Relocate from the Protected Applications page.
+    Deploys 2 AppSet (RBD + CephFS) via UI Pull-model wizard (CLI DR protect) and
+    2 Discovered (RBD + CephFS) via CLI, then batch Failover/Relocate from the
+    Protected Applications page. AppSets are deleted via UI in the test body.
     """
 
     @pytest.mark.parametrize("via_ui", [True])
     def test_batch_failover_relocate_protected_apps(
         self,
         via_ui,
+        request,
         setup_acm_ui,
-        dr_workload,
         discovered_apps_dr_workload,
     ):
         """
         Verify batch Failover and Relocate from Protected Applications page for
         AppSet and Discovered applications with mixed RBD and CephFS storage.
 
-        via_ui=True ensures session-scoped setup_acm_ui performs ACM login even
-        when other collected tests only parametrize via_ui=False.
+        via_ui=True ensures session-scoped setup_acm_ui performs ACM login.
+
+        AppSet: deploy via ACM Pull-model wizard, CLI DR protect, delete via UI
+        (test body). Discovered: CLI deploy/protect/delete via fixture.
+        On failure, a finalizer CLI-deletes any registered UI AppSets by name.
         """
-        logger.test_step("Deploy AppSet workloads (RBD and CephFS)")
-        # Factory returns a cumulative list; take [-1] for the newly created workload
-        appset_rbd = dr_workload(
-            num_of_subscription=0,
-            num_of_appset=1,
-            pvc_interface=constants.CEPHBLOCKPOOL,
-        )[-1]
-        appset_cephfs = dr_workload(
-            num_of_subscription=0,
-            num_of_appset=1,
-            pvc_interface=constants.CEPHFILESYSTEM,
-        )[-1]
+        acm_obj = AcmAddClusters()
+        ui_appsets = []
+        deleted_via_ui = False
+
+        def _teardown_ui_appsets():
+            nonlocal deleted_via_ui
+            if deleted_via_ui:
+                logger.info(
+                    "UI AppSets already deleted in test body; skipping finalizer"
+                )
+                return
+            if not ui_appsets:
+                return
+            logger.info(
+                f"Finalizer cleaning up {len(ui_appsets)} UI-deployed AppSet(s)"
+            )
+            for wl in ui_appsets:
+                try:
+                    logger.info(
+                        f"Finalizer delete AppSet namespace={wl.workload_namespace}"
+                    )
+                    wl.delete_workload()
+                except Exception:
+                    logger.exception(
+                        f"Finalizer failed to delete AppSet "
+                        f"{wl.workload_namespace}; continuing"
+                    )
+
+        request.addfinalizer(_teardown_ui_appsets)
+
+        logger.test_step(
+            "Deploy AppSet workloads via UI (RBD and CephFS) + CLI protect"
+        )
+        appset_rbd = _deploy_appset_via_ui(
+            acm_obj, constants.CEPHBLOCKPOOL, ui_appsets=ui_appsets
+        )
+        appset_cephfs = _deploy_appset_via_ui(
+            acm_obj, constants.CEPHFILESYSTEM, ui_appsets=ui_appsets
+        )
 
         logger.test_step("Deploy Discovered workloads (RBD and CephFS)")
         discovered_rbd = discovered_apps_dr_workload(
@@ -177,7 +283,9 @@ class TestBatchFailoverRelocateProtectedApps:
 
         workload_entries = [
             _build_workload_entry(
-                appset_rbd, is_discovered=False, pvc_interface=constants.CEPHBLOCKPOOL
+                appset_rbd,
+                is_discovered=False,
+                pvc_interface=constants.CEPHBLOCKPOOL,
             ),
             _build_workload_entry(
                 appset_cephfs,
@@ -233,8 +341,6 @@ class TestBatchFailoverRelocateProtectedApps:
         # when ENV_DATA preferred_primary_cluster override is set)
         _record_discovered_source_clusters(workload_entries)
 
-        acm_obj = AcmAddClusters()
-
         logger.test_step("Batch Failover: select all apps and initiate Failover")
         navigate_to_protected_applications_page(acm_obj)
         select_all_protected_applications(acm_obj, expected_count=len(workload_entries))
@@ -277,3 +383,18 @@ class TestBatchFailoverRelocateProtectedApps:
             target_key="primary_cluster",
         )
         logger.info("Batch Relocate completed and verified for all applications")
+
+        logger.test_step("Remove DR protection from AppSet workloads via CLI")
+        for appset_wl in (appset_rbd, appset_cephfs):
+            dr_helpers.remove_dr_protection_from_appset(appset_wl)
+
+        logger.test_step("Delete AppSet workloads via UI")
+        deleted = delete_application_ui(
+            acm_obj,
+            workloads_to_delete=[
+                appset_rbd.workload_namespace,
+                appset_cephfs.workload_namespace,
+            ],
+        )
+        assert deleted, "Failed to delete AppSet applications from UI"
+        deleted_via_ui = True
