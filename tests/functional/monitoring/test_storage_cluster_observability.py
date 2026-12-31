@@ -13,6 +13,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     blue_squad,
     polarion_id,
     metrics_for_external_mode_required,
+    post_ocp_upgrade,
 )
 from ocs_ci.framework.testlib import tier2, skipif_managed_service
 from ocs_ci.ocs import constants, monitoring, metrics
@@ -28,6 +29,7 @@ def _is_ceph_resource(cr_config):
     return cr_config.kind.startswith("Ceph")
 
 
+@post_ocp_upgrade
 @polarion_id("OCS-8506")
 @blue_squad
 @tier2
@@ -210,7 +212,10 @@ def test_storage_cluster_observability(prometheus_session):
             r"==\s*2(?:\s|$|[^\d.])", primary_expr
         ), f"Alert {cr_config.alert}: failure condition '== 2' not in primary expression"
 
-        if _is_ceph_resource(cr_config) and cr_config.alert != "OCSCephClusterPhaseFailure":
+        if (
+            _is_ceph_resource(cr_config)
+            and cr_config.alert != "OCSCephClusterPhaseFailure"
+        ):
             suppression_pattern = (
                 r"unless\s+on\s*\(\s*namespace\s*\)\s+"
                 r"ocs_cephcluster_status_phase(?:\s*\{[^}]*\})?"
