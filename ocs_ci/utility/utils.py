@@ -465,6 +465,32 @@ def mask_secrets(plaintext, secrets):
     return plaintext
 
 
+def find_pattern_matches_in_text(text, patterns):
+    """
+    Find the lines of a text that match regular expression patterns.
+
+    Only line numbers are returned and not the matched text, so the result is
+    safe to log when the text may contain secrets.
+
+    Args:
+        text (str): The text to search in
+        patterns (dict): Names of the patterns mapped to regular expressions
+
+    Returns:
+        dict: Names of the patterns that matched mapped to the sorted list of
+            1-based numbers of the lines that matched. Patterns that did not
+            match are not included.
+
+    """
+    compiled_patterns = {name: re.compile(regex) for name, regex in patterns.items()}
+    matches = {}
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        for name, compiled_pattern in compiled_patterns.items():
+            if compiled_pattern.search(line):
+                matches.setdefault(name, []).append(line_number)
+    return matches
+
+
 def _is_base64_block(text_block: str, min_length: int = 100) -> bool:
     """
     Check if a text block is likely base64 encoded data.
@@ -767,6 +793,7 @@ def exec_cmd(
     lock_timeout=7200,
     output_file=None,
     cmd_log_level=None,
+    suppress_stdout_log=False,
     **kwargs,
 ):
     """
@@ -794,6 +821,9 @@ def exec_cmd(
             Accepts a logging level int (logging.INFO) or a level name (``"INFO"``).
             When None (default), the level is read from the ``RUN["cmd_log_level"]``
             config value, which can be overridden via ``--ocsci-conf`` yaml files.
+        suppress_stdout_log (bool): If True, the stdout of the command is not
+            written to the log, not even truncated. Use it for commands whose
+            output may contain secrets. The stdout is still returned.
 
     Raises:
         CommandFailed: In case the command execution fails
@@ -856,6 +886,7 @@ def exec_cmd(
                 log.info(f"Found oc plugin {subcmd}")
         cmd = list_insert_at_position(cmd, kube_index, ["--kubeconfig"])
         cmd = list_insert_at_position(cmd, kube_index + 1, [kubeconfig_path])
+    timeout_exc = None
     try:
         if kwargs.get("shell"):
             masked_cmd = mask_secrets(cmd, secrets)
@@ -874,18 +905,30 @@ def exec_cmd(
         # stdin is managed internally. Do not inject stdin=PIPE if the caller set stdin.
         if "input" not in kwargs and "stdin" not in kwargs:
             run_kw["stdin"] = subprocess.PIPE
-        completed_process = subprocess.run(cmd, **run_kw, **kwargs)
+        try:
+            completed_process = subprocess.run(cmd, **run_kw, **kwargs)
+        except subprocess.TimeoutExpired as ex:
+            if not secrets:
+                raise
+            # The exception holds the unmasked command, it is raised again
+            # below, outside of this handler, with the masked command.
+            timeout_exc = ex
     finally:
         if threading_lock and cmd[0] == "oc":
             threading_lock.release()
-    masked_stdout = mask_secrets(completed_process.stdout.decode(), secrets)
-    log_stdout = filter_verbose_yaml(masked_stdout)
-    truncated_stdout = truncate_long_lines(log_stdout)
-    if len(completed_process.stdout) > 0:
-        truncated_stdout = truncate_large_base64(truncated_stdout)
-        log.debug(f"Command stdout: {truncated_stdout}")
+    if timeout_exc:
+        raise subprocess.TimeoutExpired(masked_cmd, timeout_exc.timeout)
+    if suppress_stdout_log:
+        log.debug("Command stdout is not logged, as it may contain sensitive data")
     else:
-        log.debug("Command stdout is empty")
+        masked_stdout = mask_secrets(completed_process.stdout.decode(), secrets)
+        log_stdout = filter_verbose_yaml(masked_stdout)
+        truncated_stdout = truncate_long_lines(log_stdout)
+        if len(completed_process.stdout) > 0:
+            truncated_stdout = truncate_large_base64(truncated_stdout)
+            log.debug(f"Command stdout: {truncated_stdout}")
+        else:
+            log.debug("Command stdout is empty")
 
     masked_stderr = mask_secrets(completed_process.stderr.decode(), secrets)
     if len(completed_process.stderr) > 0:
