@@ -15,7 +15,7 @@ and Workload.run() methods along with user provided parameters.
 import logging
 from time import sleep
 
-from ocs_ci.ocs.exceptions import CommandFailed
+from ocs_ci.ocs.exceptions import CommandFailed, UnexpectedBehaviour
 from ocs_ci.utility.retry import retry
 from ocs_ci.utility.workloads.helpers import find_distro, DISTROS
 
@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 # Adding retry here to make this more stable for dpkg lock issues and network
 # issues when installing some packages.
-@retry(CommandFailed, tries=10, delay=10, backoff=1)
+@retry((CommandFailed, UnexpectedBehaviour), tries=10, delay=10, backoff=1)
 def setup(**kwargs):
     """
     setup fio workload
@@ -39,7 +39,10 @@ def setup(**kwargs):
         bool: True if setup succeeds else False
     """
     io_pod = kwargs["pod"]
-    if "fio-" in io_pod.exec_cmd_on_pod(command="fio --version"):
+    fio_version = io_pod.exec_cmd_on_pod(command="fio --version")
+    if fio_version is None:
+        raise UnexpectedBehaviour("fio --version command output is not obtained from pod")
+    if "fio-" in fio_version:
         return True
     # For first cut doing simple fio install
     distro = find_distro(io_pod)
