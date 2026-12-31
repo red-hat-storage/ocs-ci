@@ -226,8 +226,16 @@ def fix_nodes_with_wrong_ostree_image(vsphere_object, csr_nodes):
             )
             retcode, stdout, stderr = node.rpm_ostree_rebase(correct_image)
             if retcode != 0:
-                logger.error(f"rpm-ostree rebase failed on {node_name}: {stderr}")
-                continue
+                logger.warning(
+                    f"rpm-ostree rebase failed on {node_name}: {stderr}. "
+                    f"Retrying once."
+                )
+                retcode, stdout, stderr = node.rpm_ostree_rebase(correct_image)
+                if retcode != 0:
+                    logger.error(
+                        f"rpm-ostree rebase retry failed on {node_name}: {stderr}"
+                    )
+                    continue
 
             logger.info(f"Rebooting {node_name} after successful rebase")
             node.reboot()
