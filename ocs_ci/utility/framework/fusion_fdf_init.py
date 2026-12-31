@@ -86,6 +86,21 @@ class Initializer(BaseInitializer):
             if args.live_deploy:
                 config.DEPLOYMENT["live_deployment"] = args.live_deploy
 
+            # For Metro-DR, default to FDF 5.0 so c1 and c2 get the same build.
+            if (
+                config.MULTICLUSTER
+                and config.MULTICLUSTER.get("multicluster_mode") == "mdr"
+                and config.DEPLOYMENT.get("fusion_access")
+            ):
+                if not args.fdf_version:
+                    logger.warning(
+                        "Metro-DR mode detected without explicit --fdf-version. "
+                        "Defaulting to fdf-5.0 to ensure c1 and c2 get the same build."
+                    )
+                    base_dir = os.path.join(constants.FRAMEWORK_CONF_DIR, "fdf_version")
+                    cfg_file = os.path.join(base_dir, "fdf-5.0.yaml")
+                    load_config([cfg_file])
+
         # Set report path if provided
         if hasattr(args, "report") and args.report:
             config.REPORTING["report_path"] = args.report

@@ -1102,8 +1102,14 @@ FDF_SAN_LOCATORS = {
         "//button",
         By.XPATH,
     ),
-    # All nodes radio button
-    "all_nodes_radio": ("//input[@id='use-all-nodes']", By.XPATH),
+    "node_table_select_all": (
+        "//table[@aria-label='Selectable table']//thead//input[@type='checkbox']",
+        By.XPATH,
+    ),
+    "node_table_row_checkboxes": (
+        "//table[@aria-label='Selectable table']//tbody//input[@type='checkbox']",
+        By.XPATH,
+    ),
     # LUN table checkbox for row i — use @aria-label to anchor the table,
     "lun_table_checkbox": (
         "//table[@aria-label='LUNs table']//tbody//tr[{i}]//input[@type='checkbox']",
@@ -1139,17 +1145,18 @@ SCALE_DASHBOARD_LOCATORS = {
         "//*[@data-test='Connection-health-item-icon']//*[@data-test='success-icon']",
         By.XPATH,
     ),
-    # Row locator for a specific LUN group — anchored on td[1] (name column)
     "lun_group_row_by_name": (
-        "//table//tbody//tr[contains(td[1], '{lun_group_name}')]",
+        "//tbody/tr[td[@data-label='Name' or position()=1]"
+        "[contains(normalize-space(.), '{lun_group_name}')]]",
         By.XPATH,
     ),
-    # Status cell locator for a specific LUN group row.
     "lun_group_status_ok_by_name": (
-        "//tr[contains(td[1], '{lun_group_name}')]"
-        "//td[@data-label='Status' or position()=2]"
-        "[text()='Healthy' or text()='OK' or text()='Connected'"
-        " or .//*[text()='Healthy' or text()='OK' or text()='Connected']]",
+        "//tbody/tr[td[@data-label='Name' or position()=1]"
+        "[contains(normalize-space(.), '{lun_group_name}')]]"
+        "/td[@data-label='Status' or position()=2]"
+        "[contains(normalize-space(.), 'Healthy')"
+        " or contains(normalize-space(.), 'OK')"
+        " or contains(normalize-space(.), 'Connected')]",
         By.XPATH,
     ),
 }
