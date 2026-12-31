@@ -3874,7 +3874,9 @@ def verify_cluster_data_protected_status(
         drpc_name (str): DRPC resource name for the application
     """
 
-    if workload_type == constants.APPLICATION_SET:
+    if drpc_name:
+        drpc_obj = DRPC(namespace=namespace, resource_name=drpc_name)
+    elif workload_type == constants.APPLICATION_SET:
         namespace = constants.GITOPS_CLUSTER_NAMESPACE
         drpc_obj = DRPC(
             namespace=namespace,
