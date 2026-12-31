@@ -13,12 +13,14 @@ import uuid
 import os
 
 import yaml
+from paramiko.ssh_exception import SSHException
 
 from ocs_ci.framework import config
 from ocs_ci.ocs import defaults, constants
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.exceptions import (
     CommandFailed,
+    ExternalClusterAdminKeyringFetchFailed,
     ExternalClusterCephfsMissing,
     ExternalClusterCephSSHAuthDetailsMissing,
     ExternalClusterCrushRuleCreationFailed,
@@ -40,6 +42,7 @@ from ocs_ci.ocs.resources.packagemanifest import (
 )
 from ocs_ci.utility import version, ssl_certs
 from ocs_ci.utility.connection import Connection
+from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import (
     upload_file,
     encode,
@@ -49,6 +52,11 @@ from ocs_ci.utility.utils import (
     wait_for_machineconfigpool_status,
     create_config_ini_file,
 )
+
+# Ceph keyring keys are base64 and, in practice, always at least this long.
+# Used to reject garbage (e.g. SSH/bastion banner text) masquerading as a key.
+MIN_CEPH_KEY_LENGTH = 20
+CEPH_KEY_PATTERN = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 logger = logging.getLogger(__name__)
 
@@ -351,17 +359,69 @@ class ExternalCluster(object):
         )
         return remote_rgw_cert_ca_path
 
+    @retry(
+        (
+            ExternalClusterAdminKeyringFetchFailed,
+            ConnectionError,
+            TimeoutError,
+            OSError,
+            SSHException,
+        ),
+        tries=5,
+        delay=10,
+        backoff=2,
+    )
     def get_admin_keyring(self):
         """
         Fetches admin keyring from external RHCS cluster and updates to config.EXTERNAL_MODE
+
+        The output of the remote SSH command is parsed as JSON rather than
+        scanning whitespace-split tokens, so that unrelated text landing on
+        stdout (e.g. a jump-host/bastion login banner) cannot be silently
+        mistaken for the key. The extracted key is also validated before
+        being trusted, and any failure raises instead of leaving a stale or
+        corrupted value in config.EXTERNAL_MODE, which would otherwise be
+        baked verbatim into the toolbox pod's keyring.
+
+        Raises:
+            ExternalClusterAdminKeyringFetchFailed: If the command fails, its
+                output cannot be parsed, or the extracted key does not look
+                like a valid Ceph keyring key. Retried a few times to ride
+                out transient SSH/connection issues before giving up.
+
         """
-        cmd = "ceph auth get client.admin"
-        _, out, _ = self.rhcs_conn.exec_cmd(cmd)
-        client_admin = out.split()
-        for index, value in enumerate(client_admin):
-            if value == "key":
-                config.EXTERNAL_MODE["admin_keyring"]["key"] = client_admin[index + 2]
-                return
+        cmd = "ceph auth get client.admin -f json"
+        retcode, out, err = self.rhcs_conn.exec_cmd(cmd)
+        if retcode != 0:
+            raise ExternalClusterAdminKeyringFetchFailed(
+                f"Failed to fetch client.admin keyring from external RHCS cluster "
+                f"({self.host}). Return code: {retcode}, Error: {err}, Output: {out}"
+            )
+
+        try:
+            auth_entries = json.loads(out)
+            key = auth_entries[0]["key"]
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as ex:
+            raise ExternalClusterAdminKeyringFetchFailed(
+                f"Could not parse client.admin keyring from output of '{cmd}' "
+                f"on {self.host}. This can happen if unexpected text (e.g. a "
+                f"jump-host/bastion banner) was mixed into the SSH output. "
+                f"Error: {ex}. Raw output: {out!r}"
+            ) from ex
+
+        key = key.strip()
+        if not key or "\n" in key or not CEPH_KEY_PATTERN.match(key):
+            raise ExternalClusterAdminKeyringFetchFailed(
+                f"Fetched client.admin key from {self.host} does not look like a "
+                f"valid Ceph keyring key: {key!r}"
+            )
+        if len(key) < MIN_CEPH_KEY_LENGTH:
+            raise ExternalClusterAdminKeyringFetchFailed(
+                f"Fetched client.admin key from {self.host} is suspiciously "
+                f"short ({len(key)} chars): {key!r}"
+            )
+
+        config.EXTERNAL_MODE["admin_keyring"]["key"] = key
 
     def fetch_cephadm_root_ca_cert_pem(self):
         """
