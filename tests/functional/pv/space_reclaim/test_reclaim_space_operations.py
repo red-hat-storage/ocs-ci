@@ -10,17 +10,14 @@ from ocs_ci.framework.testlib import (
     ManageTest,
     tier1,
     tier2,
-    polarion_id,
     skipif_managed_service,
     skipif_external_mode,
     skipif_ocs_version,
 )
-from ocs_ci.helpers import helpers
 from ocs_ci.helpers.helpers import (
     create_reclaim_space_job,
     create_reclaim_space_cronjob,
     create_unique_resource_name,
-    fetch_used_size,
     default_storage_class,
 )
 from ocs_ci.ocs.exceptions import (
@@ -31,7 +28,6 @@ from ocs_ci.ocs.exceptions import (
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.pod import (
     get_file_path,
-    check_file_existence,
     delete_pods,
 )
 from ocs_ci.utility.utils import TimeoutSampler
@@ -793,7 +789,6 @@ class TestReclaimSpaceOperations(ManageTest):
         4. Verify CronJob is removed
 
         """
-        pvc_obj = self.pvc_obj
         sc_name = self.sc_obj.name
         sc_ocp = OCP(kind=constants.STORAGECLASS)
 
