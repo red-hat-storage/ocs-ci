@@ -139,7 +139,16 @@ class TestPvcExpansionWhenFull(ManageTest):
             threshold_attr (str): The attribute to set when the alert is fired
         """
         log.info(f"Run IO to utilize PVCs until {alert_type} threshold is reached.")
-        self.fill_up_pvcs(fill_up_mb)
+        try:
+            self.fill_up_pvcs(fill_up_mb)
+        except CommandFailed as exc:
+            if threshold_attr == "critical_alert":
+                # The entire size may not able to be blocked to write due to metadata presence that is not considered
+                # in the calcutaltion of 96%
+                if "No space left on device" in str(exc):
+                    log.warning("The PVC is almost full. Failed to write entire data.")
+                else:
+                    raise
 
         log.info(f"Wait for {alert_type} alerts to start firing for PVCs.")
         for response in TimeoutSampler(300, 5, prometheus_api.get, "alerts"):
