@@ -33,7 +33,13 @@ from ocs_ci.ocs.node import wait_for_nodes_status
 from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.utils import get_primary_cluster_config
 from ocs_ci.utility import version as util_version
-from ocs_ci.utility.utils import get_infra_id, get_ocp_version, run_cmd, TimeoutSampler
+from ocs_ci.utility.utils import (
+    get_infra_id,
+    get_ocp_version,
+    mask_secrets,
+    run_cmd,
+    TimeoutSampler,
+)
 from ocs_ci.ocs.node import get_nodes
 
 logger = logging.getLogger(__name__)
@@ -76,7 +82,14 @@ def login(region=None, resource_group=None):
     if resource_group:
         login_cmd += f" -g {resource_group}"
     logger.info("Logging to IBM cloud")
-    run_cmd(login_cmd, secrets=[api_key])
+    try:
+        run_cmd(login_cmd, secrets=[api_key])  # IgnoreDeprecation
+    finally:
+        # Scrub the plaintext API key from this frame's locals so a failure
+        # traceback (e.g. pytest --showlocals) can never expose it, even
+        # though it is already masked in the log messages above.
+        login_cmd = mask_secrets(login_cmd, [api_key])
+        api_key = None
     logger.info("Successfully logged in to IBM cloud")
     config.RUN["ibmcloud_last_login"] = time.time()
 
