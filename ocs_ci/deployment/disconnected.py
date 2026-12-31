@@ -3,6 +3,7 @@ This module contains functionality required for disconnected installation.
 """
 
 import glob
+import json
 import logging
 import os
 from pathlib import Path
@@ -13,7 +14,10 @@ import yaml
 
 from ocs_ci.framework import config
 from ocs_ci.helpers.disconnected import get_oc_mirror_tool, get_opm_tool
-from ocs_ci.deployment.helpers.idms_parser import convert_idms_to_registries_conf
+from ocs_ci.deployment.helpers.idms_parser import (
+    convert_idms_to_registries_conf,
+    extract_image_content_sources,
+)
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.exceptions import CommandFailed, NotFoundError
 from ocs_ci.ocs.resources.catalog_source import CatalogSource, disable_default_sources
@@ -26,7 +30,6 @@ from ocs_ci.utility.utils import (
     create_directory_path,
     exec_cmd,
     get_latest_ds_olm_tag,
-    get_ocp_release_mirror_path,
     get_ocp_version,
     login_to_mirror_registry,
     prepare_customized_pull_secret,
@@ -734,10 +737,16 @@ def prepare_disconnected_ocs_deployment(upgrade=False):
         return mirrored_index_image
 
 
-@retry((CommandFailed,), tries=3, delay=10, backoff=2)
+@retry((CommandFailed,), tries=5, delay=30, backoff=2)
 def mirror_ocp_release_images(ocp_image_path, ocp_version):
     """
-    Mirror OCP release images to mirror registry.
+    Mirror OCP release images to mirror registry via oc-mirror v2.
+
+    oc-mirror v2 is used instead of `oc adm release mirror`, because it also
+    mirrors the sigstore signatures of the images. Those signatures are
+    required by the ClusterImagePolicy shipped in the OCP release payload
+    (4.21+), without them the cluster-version-operator is unable to pull the
+    release image and fails with SignatureValidationFailed.
 
     Args:
         ocp_image_path (str): OCP release image path
@@ -746,75 +755,104 @@ def mirror_ocp_release_images(ocp_image_path, ocp_version):
     Returns:
         tuple (str, str, str, str): tuple with four strings:
             - mirrored image path,
-            - tag or checksum
+            - checksum of the mirrored release image
             - imageContentSources (for install-config.yaml)
             - ImageDigestMirrorSet (for running cluster)
+
+    Raises:
+        NotFoundError: when oc-mirror didn't generate the ImageDigestMirrorSet
+
     """
-    if ocp_version.startswith("sha256"):
-        mirror_path = (
-            constants.OCP_RELEASE_IMAGE_MIRROR_PATH_V5
-            if "release-5" in ocp_image_path
-            else constants.OCP_RELEASE_IMAGE_MIRROR_PATH
-        )
-    else:
-        mirror_path = get_ocp_release_mirror_path(ocp_version)
-    dest_image_repo = f"{config.DEPLOYMENT['mirror_registry']}/{mirror_path}"
-    if ocp_version.startswith("sha256"):
-        ocp_image = f"{ocp_image_path}@{ocp_version}"
-        dest_ocp_image = f"{dest_image_repo}@{ocp_version}"
-    else:
-        ocp_image = f"{ocp_image_path}:{ocp_version}"
-        dest_ocp_image = f"{dest_image_repo}:{ocp_version}"
+    mirror_registry = config.DEPLOYMENT["mirror_registry"]
     pull_secret_path = os.path.join(constants.DATA_DIR, "pull-secret")
+
+    if not ocp_version.startswith("sha256"):
+        # ImageDigestMirrorSet (used by oc-mirror v2) only redirects image
+        # references that are pulled by digest, never by tag. Resolve the tag
+        # to a digest upfront, so both the image we tell oc-mirror to mirror,
+        # and the image path/version this function returns (later used to
+        # trigger `oc adm upgrade --to-image=...`), consistently reference
+        # the release by digest.
+        inspect_result = exec_cmd(
+            f"skopeo inspect --authfile {pull_secret_path} "
+            f"docker://{ocp_image_path}:{ocp_version}"
+        )
+        ocp_version = json.loads(inspect_result.stdout.decode())["Digest"]
+
+    ocp_image = f"{ocp_image_path}@{ocp_version}"
+
+    get_oc_mirror_tool()
     # login to mirror registry
     login_to_mirror_registry(pull_secret_path)
+    # oc-mirror doesn't have an --authfile parameter, we have to make the auth
+    # file available in the ~/.docker/config.json location
+    docker_config_file = os.path.expanduser("~/.docker/config.json")
+    if not os.path.exists(docker_config_file):
+        os.makedirs(os.path.dirname(docker_config_file), exist_ok=True)
+        os.symlink(pull_secret_path, docker_config_file)
+
+    # prepare imageset-config.yaml file describing the release to mirror
+    imageset_config_data = templating.load_yaml(constants.OC_MIRROR_IMAGESET_CONFIG_V2)
+    imageset_config_data["mirror"].pop("operators", None)
+    imageset_config_data["mirror"]["platform"] = {"release": ocp_image}
+    imageset_config_file = os.path.join(
+        config.ENV_DATA["cluster_path"], "imageset-config-ocp-release.yaml"
+    )
+    templating.dump_data_to_temp_yaml(imageset_config_data, imageset_config_file)
 
     # mirror OCP release images (this might take very long time)
-    logger.info(f"Mirror images related to OCP release image: {ocp_image}")
-    cmd = (
-        f"oc adm release mirror -a {pull_secret_path} --insecure "
-        f"--max-per-registry=2 --from={ocp_image} "
-        f"--to={dest_image_repo} "
-        f"--to-release-image={dest_ocp_image} "
-        f"--print-mirror-instructions=idms "
-        # following two arguments leads to failure of this command, we have to
-        # investigate it more to see, if they are required or not
-        # f"--release-image-signature-to-dir {config.ENV_DATA['cluster_path']} "
-        # "--apply-release-image-signature"
-        # f"--print-mirror-instructions=idms", this parameter is added to print
-        # instructions of ImageDigestMirrorSet for using images from mirror registries
+    workspace_dir = os.path.join(
+        config.ENV_DATA["cluster_path"], "oc-mirror-ocp-release"
     )
-    result = exec_cmd(cmd, timeout=7200)
-    # parse imageContentSources and ImageContentSourcePolicy from oc adm release mirror command output
-    stdout_lines = result.stdout.decode().splitlines()
-    ics_index = (
-        stdout_lines.index(
-            "To use the new mirrored repository to install, add the following section to the install-config.yaml:"
-        )
-        + 2
+    create_directory_path(workspace_dir)
+    # nightly builds are not signed and oc-mirror refuses to mirror them,
+    # unless the release signature verification is skipped
+    ignore_release_signature = (
+        "--ignore-release-signature "
+        if ocp_image_path.startswith(constants.CI_RELEASE_REGISTRY)
+        else ""
     )
-    idms_index = (
-        stdout_lines.index(
-            "To use the new mirrored repository for upgrades, use the following to create an ImageDigestMirrorSet:"
-        )
-        + 2
+    exec_cmd(
+        f"oc mirror --config {imageset_config_file} docker://{mirror_registry} "
+        f"--workspace file://{workspace_dir} --v2 "
+        f"--dest-tls-verify=false --image-timeout 30m "
+        # disconnected mirror registries/proxies are prone to dropping
+        # connections under load (blob upload fails with "EOF"); lowering
+        # parallelism and letting oc-mirror retry failing blobs more than
+        # the default 5 times makes a single `oc mirror` invocation more
+        # likely to succeed without having to restart mirroring of
+        # already-copied images from scratch
+        f"--parallel-images 2 --retry-times 10 {ignore_release_signature}",
+        timeout=7200,
     )
-    ics = "\n".join(stdout_lines[ics_index : stdout_lines.index("", ics_index)])
-    idms = "\n".join(stdout_lines[idms_index:])
 
-    # parse haproxy-router image from the oc adm release mirror command output
-    haproxy_router_line = [
-        line
-        for line in stdout_lines
-        if "haproxy-router" in line and config.DEPLOYMENT["mirror_registry"] in line
-    ][0]
-    config.DEPLOYMENT["haproxy_router_image"] = haproxy_router_line.split()[1]
+    # oc-mirror generates the ImageDigestMirrorSet, which is also the source
+    # of the imageContentSources section for install-config.yaml
+    idms_file = os.path.join(
+        workspace_dir, "working-dir", "cluster-resources", "idms-oc-mirror.yaml"
+    )
+    if not os.path.isfile(idms_file):
+        raise NotFoundError(
+            f"File generated by 'oc mirror ...' command not found: {idms_file}"
+        )
+    with open(idms_file) as f:
+        idms_content = yaml.safe_load(f)
+    image_content_sources = extract_image_content_sources(idms_content)
+    logger.debug(f"Mirrors configured by oc-mirror: {image_content_sources}")
+
+    # repository where oc-mirror pushed the release image
+    release_image_mirrors = [
+        entry["mirrors"][0]
+        for entry in image_content_sources
+        if entry["source"] == ocp_image_path and entry["mirrors"]
+    ]
+    logger.debug(f"Mirrors configured by oc-mirror: {release_image_mirrors}")
 
     return (
-        f"{config.DEPLOYMENT['mirror_registry']}/{mirror_path}",
+        release_image_mirrors[0] if release_image_mirrors else mirror_registry,
         ocp_version,
-        ics,
-        idms,
+        yaml.safe_dump({"imageContentSources": image_content_sources}),
+        yaml.safe_dump(idms_content),
     )
 
 
