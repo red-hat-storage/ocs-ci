@@ -12,5 +12,5 @@ spec:
   - clusterName: PLACE_HOLDER
     storageClusterRef:
       name: ocs-storagecluster
-  manageS3: true
   type: async
+  storageVendor: odf
