@@ -569,11 +569,15 @@ class MCEInstaller(object):
         # GA to unreleased upgrade to higher version
         if self.version_change:
             self.set_catalogsource_image()
+            # Point subscription at the dev catalog so OLM picks up the downstream build
+            self.patch_subscription_with_mce_catsrc()
             self.patch_channel()
             upgrade_pass = "version change upgrade"
         else:
             # Z stream upgrade
             self.set_catalogsource_image()
+            # Point subscription at the dev catalog so OLM picks up the downstream build
+            self.patch_subscription_with_mce_catsrc()
             upgrade_pass = "z-stream upgrade"
 
         # Post upgrade verification when engine is installed
