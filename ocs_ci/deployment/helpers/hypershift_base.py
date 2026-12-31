@@ -1215,19 +1215,25 @@ class HyperShiftBase:
             f"Downloading kubeconfig for HyperShift hosted cluster {name} to {kubeconfig_path}"
         )
 
+        # Right after the hosted cluster creation the control plane namespace and the
+        # kubeconfig secret may not exist yet, so retry for a few minutes.
+        @retry(CommandFailed, tries=12, delay=30, backoff=1)
+        def _download():
+            if from_hcp:
+                exec_cmd(
+                    f"{self.hcp_binary_path} create kubeconfig --name {name} > {kubeconfig_path}",
+                    shell=True,
+                )
+            else:
+                # kubeconfig will be stored with name 'kubeconfig'
+                OCP().exec_oc_cmd(
+                    f"extract secret/admin-kubeconfig -n clusters-{name} "
+                    f"--to {os.path.dirname(kubeconfig_path)} --confirm"
+                )
+
         try:
             with config.RunWithProviderConfigContextIfAvailable():
-                if from_hcp:
-                    exec_cmd(
-                        f"{self.hcp_binary_path} create kubeconfig --name {name} > {kubeconfig_path}",
-                        shell=True,
-                    )
-                else:
-                    # kubeconfig will be stored with name 'kubeconfig'
-                    OCP().exec_oc_cmd(
-                        f"extract secret/admin-kubeconfig -n clusters-{name} "
-                        f"--to {os.path.dirname(kubeconfig_path)} --confirm"
-                    )
+                _download()
         except Exception as e:
             logger.error(
                 f"Failed to download kubeconfig for HyperShift hosted cluster {name}\n{e}"
@@ -1265,12 +1271,17 @@ class HyperShiftBase:
             f"{name} to {password_path}"
         )
 
+        # The control plane namespace may not exist yet right after the cluster creation
+        @retry(CommandFailed, tries=12, delay=30, backoff=1)
+        def _download():
+            OCP().exec_oc_cmd(
+                f"extract secret/kubeadmin-password -n clusters-{name} "
+                f"--to {auth_path} --confirm"
+            )
+
         try:
             with config.RunWithProviderConfigContextIfAvailable():
-                OCP().exec_oc_cmd(
-                    f"extract secret/kubeadmin-password -n clusters-{name} "
-                    f"--to {auth_path} --confirm"
-                )
+                _download()
         except CommandFailed:
             logger.exception(
                 "Failed to download kubeadmin-password for HyperShift "

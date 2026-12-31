@@ -228,7 +228,8 @@ class FusionDeployment:
             else self.operator_name
         )
         results = run_cmd(
-            f"oc get subscription {sub_name} -n {self.namespace} --kubeconfig {self.kubeconfig} -o yaml"
+            f"oc get {constants.SUBSCRIPTION_COREOS} {sub_name} -n {self.namespace} "
+            f"--kubeconfig {self.kubeconfig} -o yaml"
         )
         build = yaml.safe_load(results)["status"]["installedCSV"]
         version = ".".join(build.split(".")[1:])
