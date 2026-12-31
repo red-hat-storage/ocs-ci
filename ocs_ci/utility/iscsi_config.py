@@ -213,8 +213,11 @@ def configure_target(target_node_ssh, target_iqn, worker_iqns):
 def configure_initiators(worker_node_names):
     """
     Configures a worker node as an iSCSI initiator.
-    This function installs necessary packages, discovers targets, logs in to the target,
-    and enables the iSCSI service.
+    This function discovers targets, marks the node for automatic login on boot,
+    logs in to the target, and enables the iSCSI services.
+
+    Setting node.startup=automatic persists the session across worker reboots
+    so iscsid / iscsi re-login without manual rediscovery.
 
     Args:
         worker_node_names (list): List of worker node names (strings).
@@ -232,8 +235,13 @@ def configure_initiators(worker_node_names):
 
     cmds = [
         f"iscsiadm -m discovery -t sendtargets -p {target_ip}:3260",
+        (
+            f"iscsiadm -m node -T {target_iqn} -p {target_ip}:3260 "
+            f"-o update -n node.startup -v automatic"
+        ),
         f"iscsiadm -m node -T {target_iqn} -p {target_ip}:3260 --login",
-        "systemctl enable --now iscsid || systemctl enable --now open-iscsi",
+        "systemctl enable --now iscsid || true",
+        "systemctl enable --now iscsi || systemctl enable --now open-iscsi || true",
     ]
 
     for node_name in worker_node_names:
@@ -879,6 +887,56 @@ def validate_iscsi_sessions():
     log.info(f"Session validation passed for all {len(worker_node_names)} node(s)")
 
 
+def validate_iscsi_node_startup():
+    """
+    Validate that iSCSI node records are set to automatic startup so sessions
+    re-establish after worker reboot.
+
+    Raises:
+        AssertionError: If node.startup is not automatic on any worker.
+        ValueError: If iSCSI target IP or IQN is not configured in ENV_DATA.
+        ValueError: If no worker nodes are found.
+    """
+    target_ip = config.ENV_DATA.get("iscsi_target_ip")
+    target_iqn = config.ENV_DATA.get("iscsi_target_iqn")
+    if not target_ip or not target_iqn:
+        raise ValueError("iSCSI target IP or IQN not configured in ENV_DATA")
+
+    worker_node_names = get_worker_node_names()
+    if not worker_node_names:
+        raise ValueError("No worker nodes found")
+
+    log.info("Validating iSCSI node.startup=automatic...")
+    ocp_obj = ocp.OCP()
+    check_cmd = (
+        f"iscsiadm -m node -T {target_iqn} -p {target_ip}:3260 -o show | "
+        f"grep -E '^node.startup[[:space:]]*=[[:space:]]*automatic$'"
+    )
+    failed_nodes = []
+
+    for node_name in worker_node_names:
+        try:
+            stdout = ocp_obj.exec_oc_debug_cmd(
+                node=node_name, cmd_list=[check_cmd], use_root=True, timeout=120
+            )
+            if "node.startup" not in stdout or "automatic" not in stdout:
+                failed_nodes.append(node_name)
+                log.warning(
+                    f"node.startup is not automatic on {node_name}: {stdout.strip()}"
+                )
+            else:
+                log.info(f"node.startup=automatic verified on {node_name}")
+        except Exception as e:
+            failed_nodes.append(node_name)
+            log.error(f"Failed to check node.startup on {node_name}: {e}")
+
+    if failed_nodes:
+        raise AssertionError(
+            f"iSCSI node.startup is not automatic on worker nodes: {failed_nodes}"
+        )
+    log.info(f"node.startup validation passed for all {len(worker_node_names)} node(s)")
+
+
 def validate_iscsi_devices():
     """
     Validate iSCSI devices are visible on worker nodes.
@@ -910,7 +968,7 @@ def validate_iscsi_devices():
 
 def run_iscsi_setup_validations():
     """
-    Run all three iSCSI validations: connectivity, sessions, and devices.
+    Run iSCSI validations: connectivity, sessions, devices, and automatic startup.
     Called at the end of iscsi_setup() and can be used by tests for post-deploy verification.
 
     Raises:
@@ -928,8 +986,12 @@ def run_iscsi_setup_validations():
         log.warning("No worker nodes found, skipping validations")
         return
 
-    log.info("Running iSCSI setup validations (connectivity, sessions, devices)...")
+    log.info(
+        "Running iSCSI setup validations "
+        "(connectivity, sessions, devices, node.startup)..."
+    )
     validate_iscsi_connectivity()
     validate_iscsi_sessions()
     validate_iscsi_devices()
+    validate_iscsi_node_startup()
     log.info("All iSCSI setup validations passed.")
