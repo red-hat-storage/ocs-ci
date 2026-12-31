@@ -386,6 +386,12 @@ higher priority).
 * `hcp_version` - version of HCP client to be deployed on machine running the tests
 * `metallb_version` - MetalLB operator version to install
 * `deploy_acm_hub_cluster` - Deploy ACM hub cluster or not (Default: false)
+* `acm_unreleased_image` / `mce_unreleased_image` - Override of the CatalogSource image of unreleased ACM / MCE
+  (used with `acm_hub_unreleased: true` / `unreleased_mce: true`). Optional, if not set the image is looked up automatically.
+    * OCP 5.1 and higher (`quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc`, see [docs](https://github.com/red-hat-storage/ocs-ci/blob/master/docs/usecases/acm-mce-unreleased-art-fbc.md)):
+      a digest (`sha256:...`), a tag of the art-fbc image (for example `mce-5.1__v4.22__backplane-rhel9-operator`,
+      resolved to a digest with `oc image info`) or a full image reference (used as is).
+    * Lower OCP versions: DOWNSTREAM tag of `quay.io:443/acm-d/acm-dev-catalog` / `mce-dev-catalog`.
 * `cnv_deployment` - Deploy CNV or not (Default: false) necessary for Converged clusters with hosted clients
 * `deploy_hyperconverged` - Deploy hyperconverged operator or not (Default: false).  Necessary for Converged clusters with hosted clients with unreleased OCP version
 * `clusters` - section for hosted clusters

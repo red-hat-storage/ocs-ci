@@ -25,6 +25,8 @@ from ocs_ci.utility.utils import (
     wait_custom_resource_defenition_available,
     TimeoutSampler,
     get_acm_mce_build_tag,
+    get_art_fbc_catsrc_image,
+    is_acm_mce_art_fbc_flow,
 )
 from ocs_ci.utility.retry import retry
 from ocs_ci.ocs.resources.catalog_source import CatalogSource
@@ -633,6 +635,8 @@ class MCEInstaller(object):
             str: Full image reference for CatalogSource spec.image
 
         """
+        if is_acm_mce_art_fbc_flow():
+            return get_art_fbc_catsrc_image("mce")
         if not config.ENV_DATA.get("mce_unreleased_image"):
             mce_image_tag = get_acm_mce_build_tag(
                 constants.MCE_CATSRC_IMAGE, config.ENV_DATA.get("mce_version")

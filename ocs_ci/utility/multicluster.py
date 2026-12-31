@@ -8,6 +8,7 @@ import tempfile
 
 from ocs_ci.framework import config as ocsci_config, config
 from ocs_ci.ocs import constants
+from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.catalog_source import CatalogSource
 from ocs_ci.ocs.utils import (
     get_non_acm_cluster_indexes,
@@ -19,9 +20,13 @@ from ocs_ci.ocs.utils import (
 from ocs_ci.ocs.constants import MDR_ROLES, RDR_ROLES, ACM_RANK, MANAGED_CLUSTER_RANK
 from ocs_ci.utility import templating
 from ocs_ci.utility.utils import (
+    TimeoutSampler,
     run_cmd,
+    exec_cmd,
     wait_for_machineconfigpool_status,
     get_acm_mce_build_tag,
+    get_art_fbc_catsrc_image,
+    is_acm_mce_art_fbc_flow,
 )
 
 log = logging.getLogger(__name__)
@@ -315,6 +320,159 @@ def get_multicluster_upgrade_parametrizer():
     ]()
 
 
+def wait_for_machineconfigpools_updated(timeout=1900):
+    """
+    Wait until the worker and master MachineConfigPools of the current cluster have
+    rolled out their latest rendered config: Updated, not Updating, not Degraded and all
+    machines updated and ready. Unlike counting only the ready machines, this verifies
+    that the nodes run the latest rendered config, so it is safe to use on a retry after
+    an interrupted run, when the IDMS objects already exist.
+
+    Args:
+        timeout (int): Time in seconds to wait for each MachineConfigPool
+
+    Raises:
+        TimeoutExpiredError: If a MachineConfigPool is not updated in time
+
+    """
+    for role in (constants.WORKER_MACHINE, constants.MASTER_MACHINE):
+        pool_obj = OCP(kind=constants.MACHINECONFIGPOOL, resource_name=role)
+        for pool in TimeoutSampler(timeout=timeout, sleep=10, func=pool_obj.get):
+            status = pool.get("status", {})
+            conditions = {
+                condition["type"]: condition["status"]
+                for condition in status.get("conditions", [])
+            }
+            machine_count = status.get("machineCount", 0)
+            if (
+                conditions.get("Updated") == "True"
+                and conditions.get("Updating") == "False"
+                and conditions.get("Degraded") == "False"
+                and status.get("updatedMachineCount", 0) == machine_count
+                and status.get("readyMachineCount", 0) == machine_count
+            ):
+                log.info(f"MachineConfigPool {role} is updated")
+                break
+
+
+def get_brew_catalog_consumers():
+    """
+    Get the CatalogSources of the current cluster that still use the Brew routing
+    (acm-idms), i.e. catalogs with the quay.io:443/acm-d ACM/MCE dev catalog images
+    or the Brew IIB images (for example the OADP catalog).
+
+    Returns:
+        list: names of the CatalogSources that still use the Brew images
+
+    """
+    brew_images = (
+        constants.ACM_CATSRC_IMAGE,
+        constants.MCE_CATSRC_IMAGE,
+        constants.BREW_REPO,
+    )
+    catsrc_items = (
+        OCP(kind=constants.CATSRC, namespace=constants.MARKETPLACE_NAMESPACE)
+        .get()
+        .get("items", [])
+    )
+    return [
+        item["metadata"]["name"]
+        for item in catsrc_items
+        if any(image in item.get("spec", {}).get("image", "") for image in brew_images)
+    ]
+
+
+def apply_acm_art_fbc_idms():
+    """
+    Apply ART FBC ImageDigestMirrorSet (acm-art-mirror) on the current cluster
+    and delete the ACM brew IDMS (acm-idms) if nothing on the cluster uses it anymore.
+
+    The ART IDMS is applied first and the failure to apply it is not ignored,
+    so the existing ACM brew IDMS is kept if the ART IDMS can not be applied.
+    Creating or deleting an IDMS is skipped if it is already done, but the
+    MachineConfigPools are always verified to be updated (also on a retry of an
+    interrupted run) before the ACM brew IDMS is deleted and before returning.
+    The ACM brew IDMS is kept if a CatalogSource on the cluster still uses the Brew
+    images, since the ART IDMS does not contain all the Brew routes (for example OADP).
+
+    """
+    if OCP(
+        kind=constants.IMAGEDIGESTMIRRORSET,
+        resource_name=constants.ACM_ART_FBC_IDMS_NAME,
+    ).is_exist():
+        log.info(
+            f"ImageDigestMirrorSet {constants.ACM_ART_FBC_IDMS_NAME} already exists"
+        )
+    else:
+        exec_cmd(f"oc apply -f {constants.ACM_ART_FBC_IDMS_YAML}")
+        wait_for_machineconfigpool_status(node_type="all")
+        log.info(f"ImageDigestMirrorSet {constants.ACM_ART_FBC_IDMS_NAME} applied")
+    # the nodes must run the ART mirror before the Brew one is retired
+    wait_for_machineconfigpools_updated()
+    if OCP(
+        kind=constants.IMAGEDIGESTMIRRORSET,
+        resource_name=constants.ACM_BREW_IDMS_NAME,
+    ).is_exist():
+        brew_consumers = get_brew_catalog_consumers()
+        if brew_consumers:
+            log.warning(
+                f"Keeping ImageDigestMirrorSet {constants.ACM_BREW_IDMS_NAME}, "
+                f"CatalogSources {brew_consumers} still use the Brew images"
+            )
+            return
+        exec_cmd(
+            f"oc delete {constants.IMAGEDIGESTMIRRORSET} {constants.ACM_BREW_IDMS_NAME}"
+        )
+        wait_for_machineconfigpool_status(node_type="all")
+        log.info(f"ImageDigestMirrorSet {constants.ACM_BREW_IDMS_NAME} deleted")
+    wait_for_machineconfigpools_updated()
+
+
+def apply_acm_art_fbc_idms_to_acm_and_imported_clusters(
+    cluster_names, include_acm_hubs=True
+):
+    """
+    Apply ART FBC ImageDigestMirrorSet (acm-art-mirror) on all ACM clusters (active
+    and passive) and on the clusters imported to ACM, if the active ACM hub is
+    unreleased and ART FBC flow is used (OCP 5.1 and higher).
+
+    Args:
+        cluster_names (list): names of the clusters imported to ACM
+        include_acm_hubs (bool): If True, apply also on all ACM clusters (active and
+            passive). Use False when only the given clusters are needed, so a failure
+            on another ACM hub does not block the caller (for example the import of
+            the recovery cluster, which is done after the old primary is detached).
+
+    """
+    active_acm_index = config.get_active_acm_index()
+    if active_acm_index is None:
+        return
+    with config.RunWithConfigContext(active_acm_index):
+        if not (
+            config.ENV_DATA.get("acm_hub_unreleased") and is_acm_mce_art_fbc_flow()
+        ):
+            return
+    acm_indexes = get_all_acm_indexes()
+    cluster_indexes = list(acm_indexes) if include_acm_hubs else []
+    for cluster_name in cluster_names:
+        cluster_index = config.get_cluster_index_by_name(cluster_name)
+        if cluster_index not in cluster_indexes:
+            cluster_indexes.append(cluster_index)
+    for cluster_index in cluster_indexes:
+        if config.clusters[cluster_index].DEPLOYMENT.get("disconnected", False):
+            log.info(
+                f"Skipping ART FBC ImageDigestMirrorSet on disconnected cluster "
+                f"{config.get_cluster_name_by_index(cluster_index)}"
+            )
+            continue
+        log.info(
+            "Applying ART FBC ImageDigestMirrorSet on cluster "
+            f"{config.get_cluster_name_by_index(cluster_index)}"
+        )
+        with config.RunWithConfigContext(cluster_index):
+            apply_acm_art_fbc_idms()
+
+
 def create_mce_catsrc():
     """
     Create MCE CatalogSource in the marketplace namespace
@@ -323,32 +481,41 @@ def create_mce_catsrc():
     3. Wait for Catalogsource to be in READY state
 
     """
-    # if idms were not created during acm deployment, create it now
-    log.info("Creating ImageDigestMirrorSet for ACM Deployment if not present")
-    try:
-        # attempt to apply the IDMS from the template. `oc apply` is idempotent so
-        # if the resource already exists it will be updated/unchanged instead of erroring.
-        run_cmd(f"oc apply -f {constants.ACM_BREW_IDMS_YAML}")
-        wait_for_machineconfigpool_status(node_type="all")
-        log.info("ACM Brew ImageDigestMirrorSet applied (or already present)")
-    except Exception as ex:
-        # If application failed for any reason, log and continue to create catalogsource
-        log.warning(f"Failed to apply ACM Brew ImageDigestMirrorSet: {ex}")
+    art_fbc_flow = is_acm_mce_art_fbc_flow()
+    if art_fbc_flow:
+        log.info("Creating ART FBC ImageDigestMirrorSet for ACM/MCE Deployment")
+        # Failure to apply the ART IDMS is not ignored, the catalogsource is not created
+        apply_acm_art_fbc_idms()
+    else:
+        # if idms were not created during acm deployment, create it now
+        log.info("Creating ImageDigestMirrorSet for ACM Deployment if not present")
+        try:
+            # attempt to apply the IDMS from the template. `oc apply` is idempotent so
+            # if the resource already exists it will be updated/unchanged instead of erroring.
+            exec_cmd(f"oc apply -f {constants.ACM_BREW_IDMS_YAML}")
+            wait_for_machineconfigpool_status(node_type="all")
+            log.info("ACM Brew ImageDigestMirrorSet applied (or already present)")
+        except Exception as ex:
+            # If application failed for any reason, log and continue to create catalogsource
+            log.warning(f"Failed to apply ACM Brew ImageDigestMirrorSet: {ex}")
 
     log.info("Creating Konflux Catalogsource for MCE ")
     mce_konflux_catsrc_yaml_data = templating.load_yaml(
         constants.MCE_CATALOGSOURCE_YAML
     )
-    if not config.ENV_DATA.get("mce_unreleased_image"):
-        mce_image_tag = get_acm_mce_build_tag(
-            constants.MCE_CATSRC_IMAGE, config.ENV_DATA.get("mce_version")
-        )
+    if art_fbc_flow:
+        mce_konflux_catsrc_yaml_data["spec"]["image"] = get_art_fbc_catsrc_image("mce")
     else:
-        mce_image_tag = config.ENV_DATA.get("mce_unreleased_image")
+        if not config.ENV_DATA.get("mce_unreleased_image"):
+            mce_image_tag = get_acm_mce_build_tag(
+                constants.MCE_CATSRC_IMAGE, config.ENV_DATA.get("mce_version")
+            )
+        else:
+            mce_image_tag = config.ENV_DATA.get("mce_unreleased_image")
 
-    mce_konflux_catsrc_yaml_data["spec"][
-        "image"
-    ] = f"{constants.MCE_CATSRC_IMAGE}:{mce_image_tag}"
+        mce_konflux_catsrc_yaml_data["spec"][
+            "image"
+        ] = f"{constants.MCE_CATSRC_IMAGE}:{mce_image_tag}"
 
     mce_konflux_catsrc_yaml_data_manifest = tempfile.NamedTemporaryFile(
         mode="w+", prefix="mce_konflux_catsrc_yaml_data_manifest", delete=False

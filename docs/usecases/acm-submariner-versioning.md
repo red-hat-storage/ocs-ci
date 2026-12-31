@@ -84,6 +84,8 @@ ocp_to_submariner_unreleased_mapping = {
 
 NOTE: In Future, maintainers will only need to create MR changing these values True to False based on the GA'ed versions. E.g 4.23 has to be False once they GA the ACM and Submariner Versions used.
 
+NOTE: For OCP 5.1 and higher, unreleased ACM/MCE are installed from the ART FBC catalog. See [acm-mce-unreleased-art-fbc.md](acm-mce-unreleased-art-fbc.md).
+
 ---
 
 ### Auto-Configuration Functions
