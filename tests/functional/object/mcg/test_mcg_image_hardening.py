@@ -7,6 +7,7 @@ from ocs_ci.framework.testlib import MCGTest
 from ocs_ci.framework.pytest_customization.marks import (
     mcg,
     polarion_id,
+    post_upgrade,
     red_squad,
     skipif_ocs_version,
     tier2,
@@ -132,6 +133,7 @@ class TestMCGImageHardening(MCGTest):
     """
 
     @tier2
+    @post_upgrade
     @polarion_id("OCS-8472")
     def test_mcg_image_hardening(self):
         """
