@@ -1,5 +1,7 @@
-import pytest
 import logging
+import math
+
+import pytest
 
 from ocs_ci.framework.pytest_customization.marks import brown_squad
 from ocs_ci.framework.testlib import (
@@ -11,14 +13,18 @@ from ocs_ci.framework.testlib import (
     skipif_external_mode,
 )
 from ocs_ci.framework import config
+from ocs_ci.helpers.ceph_helpers import wait_for_percent_used_capacity_reached
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources import pod as pod_helpers
 from ocs_ci.ocs.resources import storage_cluster
+from ocs_ci.ocs.resources.job import wait_for_job_completion
 from ocs_ci.ocs.node import get_ocs_nodes, wait_for_nodes_status
 from ocs_ci.ocs.resources.storage_cluster import osd_encryption_verification
 from ocs_ci.ocs.cluster import (
+    CephCluster,
     check_ceph_health_after_add_capacity,
+    get_percent_used_capacity,
     is_flexible_scaling_enabled,
     is_vsphere_ipi_cluster,
 )
@@ -27,15 +33,6 @@ logger = logging.getLogger(__name__)
 
 
 @brown_squad
-@pytest.mark.parametrize(
-    argnames=["num_of_nodes", "workload_storageutilization_rbd"],
-    argvalues=[
-        pytest.param(
-            *[1, (0.11, True, 120)], marks=pytest.mark.polarion_id("OCS-1313")
-        ),
-    ],
-    indirect=["workload_storageutilization_rbd"],
-)
 @ignore_leftovers
 @tier4b
 @skipif_managed_service
@@ -47,33 +44,32 @@ class TestAddCapacityNodeRestart(ManageTest):
     in the middle of the process.
     """
 
+    @pytest.mark.polarion_id("OCS-1313")
     def test_add_capacity_node_restart(
-        self,
-        add_capacity_setup,
-        nodes,
-        multi_pvc_factory,
-        pod_factory,
-        workload_storageutilization_rbd,
-        num_of_nodes,
+        self, add_capacity_setup, nodes, supported_configuration, fill_job_factory
     ):
-        """
-        test add capacity when one of the worker nodes got restart in the middle of the process
-        """
-        logger.info(
-            "Condition 1 to start the test is met: storageutilization is completed"
-        )
-        # Please notice: When the branch 'wip-add-capacity-e_e' will be merged into master
-        # the test will include more much data both before, and after calling 'add_capacity'function.
-
-        node_list = get_ocs_nodes(num_of_nodes=num_of_nodes)
-        assert node_list, "Condition 2 to start test failed: No node to restart"
+        """Fill the cluster to 11% and restart one node during capacity expansion."""
+        node_list = get_ocs_nodes(num_of_nodes=1)
+        assert node_list, "No node to restart"
 
         max_osds = 15
         osd_pods_before = pod_helpers.get_osd_pods()
-        assert (
-            len(osd_pods_before) < max_osds
-        ), "Condition 3 to start test failed: We have maximum of osd's in the cluster"
-        logger.info("All start conditions are met!")
+        assert len(osd_pods_before) < max_osds, "Maximum OSD count reached"
+
+        target_percent = 11
+        used_percent = get_percent_used_capacity()
+        if used_percent >= target_percent:
+            pytest.skip(f"Cluster usage already meets the {target_percent}% target")
+
+        capacity_gib = CephCluster().get_ceph_capacity()
+        data_gib = capacity_gib * (target_percent - used_percent) / 100
+        # Incompressible fio writes 92% of the PVC to leave filesystem headroom.
+        pvc_gib = math.ceil(data_gib / 0.92)
+        fill_job = fill_job_factory(
+            fill_mode="incompressible", storage=f"{pvc_gib}Gi", block_size="4M"
+        )
+        wait_for_job_completion(fill_job.name, fill_job.namespace, timeout=3600)
+        wait_for_percent_used_capacity_reached(target_percent, timeout=120)
 
         osd_size = storage_cluster.get_osd_size()
         logger.info("Calling add_capacity function...")
