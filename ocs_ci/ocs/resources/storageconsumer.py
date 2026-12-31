@@ -963,7 +963,10 @@ def verify_consumer_configmap(
     elif (
         not internal_consumer
         and not (disable_blockpools or disable_cephfs)
-        and not is_cluster_y_version_upgraded()
+        and not (
+            is_cluster_y_version_upgraded()
+            and convergence_ver(config.ENV_DATA["ocs_version"])
+        )
     ):
         ceph_data_on_consumer_match["cephfs-subvolumegroup"] = (
             ceph_data.get("cephfs-subvolumegroup", "") == f"{consumer_name}"

@@ -27,6 +27,7 @@ from ocs_ci.framework.pytest_customization.marks import (
     libtest,
     purple_squad,
     runs_on_provider,
+    skipif_ocs_version,
 )
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.exceptions import ClusterNotFoundException, CommandFailed
@@ -193,6 +194,56 @@ class TestProviderHosted(object):
 
         cluster_names = list(config.ENV_DATA["clusters"].keys())
         assert HostedODF(cluster_names[-1]).get_storage_client_status() == "Connected"
+
+    @runs_on_provider
+    @hci_provider_required
+    @skipif_ocs_version("<5.1")
+    def test_storage_client_mtls_configured(self):
+        """
+        For ODF 5.1+, verify that each HCP hosted cluster's StorageClient has the
+        mTLS fields set: spec.clientCertSecret, spec.serverCAConfigMap, spec.serverSAN.
+        These fields are configured by the client operator when mTLS is enabled.
+        """
+        logger.info("Test StorageClient mTLS fields configured for ODF 5.1+")
+        HostedClients().download_hosted_clusters_kubeconfig_files()
+
+        cluster_names = list(config.ENV_DATA.get("clusters", {}).keys())
+        assert cluster_names, "No hosted cluster names found in config"
+
+        for cluster_name in cluster_names:
+            hosted_odf = HostedODF(cluster_name)
+            storage_client_ocp = OCP(
+                kind="StorageClient",
+                namespace=hosted_odf.namespace_client,
+                cluster_kubeconfig=hosted_odf.cluster_kubeconfig,
+            )
+            clients = storage_client_ocp.get()
+            items = clients.get("items", [])
+            assert items, (
+                f"No StorageClient found on hosted cluster '{cluster_name}' "
+                f"namespace '{hosted_odf.namespace_client}'"
+            )
+            for sc in items:
+                name = sc["metadata"]["name"]
+                spec = sc.get("spec", {})
+                assert spec.get("clientCertSecret", {}).get("name"), (
+                    f"StorageClient '{name}' on '{cluster_name}': "
+                    f"spec.clientCertSecret not set for ODF 5.1 mTLS"
+                )
+                assert spec.get("serverCAConfigMap", {}).get("name"), (
+                    f"StorageClient '{name}' on '{cluster_name}': "
+                    f"spec.serverCAConfigMap not set for ODF 5.1 mTLS"
+                )
+                assert spec.get("serverSAN"), (
+                    f"StorageClient '{name}' on '{cluster_name}': "
+                    f"spec.serverSAN not set for ODF 5.1 mTLS"
+                )
+                logger.info(
+                    f"StorageClient '{name}' on '{cluster_name}': mTLS fields verified "
+                    f"(clientCertSecret={spec['clientCertSecret']['name']}, "
+                    f"serverCAConfigMap={spec['serverCAConfigMap']['name']}, "
+                    f"serverSAN={spec['serverSAN']})"
+                )
 
     @runs_on_provider
     @hci_provider_required
