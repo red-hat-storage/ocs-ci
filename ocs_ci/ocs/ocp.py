@@ -24,12 +24,16 @@ from ocs_ci.ocs.exceptions import (
 from ocs_ci.utility.proxy import update_kubeconfig_with_proxy_url_for_client
 from ocs_ci.utility.retry import retry, catch_exceptions
 from ocs_ci.utility.utils import TimeoutSampler
-from ocs_ci.utility.utils import exec_cmd, run_cmd, update_container_with_mirrored_image
+from ocs_ci.utility.utils import (
+    exec_cmd,
+    run_cmd,
+    update_container_with_mirrored_image,
+    wait_for_machineconfigpool_status,
+)
 from ocs_ci.utility.templating import dump_data_to_temp_yaml, load_yaml
 from ocs_ci.utility import version
 from ocs_ci.ocs import constants
 from ocs_ci.framework import config
-
 
 log = logging.getLogger(__name__)
 
@@ -2157,6 +2161,80 @@ def get_ocp_upgrade_channel():
     log.info(f"Subscription Channel: {channel}")
 
     return channel
+
+
+def disable_default_cluster_image_policy(wait_for_mcp=True, timeout=1900):
+    """
+    Disable the default "openshift" ClusterImagePolicy shipped by the CVO since
+    OCP 4.21.
+
+    That policy makes CRI-O require a Red Hat sigstore signature for images from
+    quay.io/openshift-release-dev. CI nightly payloads are not signed, so pulling
+    their component images fails with "SignatureValidationFailed: A signature was
+    required, but no signature exists" and the deployment or the upgrade never
+    progresses.
+
+    Clusters installed by openshift-install opt out of the policy through the
+    OPENSHIFT_INSTALL_EXPERIMENTAL_DISABLE_IMAGE_POLICY environment variable set
+    in Deployment.do_deploy_ocp(). With the Assisted Installer the installer runs
+    on the assisted-service side, so that variable never reaches it and the
+    equivalent ClusterVersion override has to be applied on the running cluster.
+
+    Marking the policy as unmanaged only stops the CVO from recreating it, so the
+    existing object has to be deleted as well. Deleting it makes the MCO rewrite
+    /etc/containers/policy.json and
+    /etc/containers/registries.d/sigstore-registries.yaml through the
+    99-<pool>-generated-registries MachineConfig.
+
+    Args:
+        wait_for_mcp (bool): True to wait for the machineconfigpools to apply the
+            updated container runtime configuration
+        timeout (int): time in seconds to wait for the machineconfigpools
+
+    """
+    policy_name = constants.DEFAULT_CLUSTER_IMAGE_POLICY
+    cluster_version = OCP(kind=constants.CLUSTER_VERSION, resource_name="version")
+    overrides = cluster_version.get().get("spec", {}).get("overrides", [])
+    is_unmanaged = any(
+        override.get("kind") == constants.CLUSTER_IMAGE_POLICY
+        and override.get("name") == policy_name
+        for override in overrides
+    )
+    if is_unmanaged:
+        log.info(
+            f"ClusterImagePolicy {policy_name} is already marked as unmanaged in "
+            "the ClusterVersion overrides"
+        )
+    else:
+        overrides.append(
+            {
+                "group": "config.openshift.io",
+                "kind": constants.CLUSTER_IMAGE_POLICY,
+                "name": policy_name,
+                "namespace": "",
+                "unmanaged": True,
+            }
+        )
+        params = json.dumps({"spec": {"overrides": overrides}})
+        log.info(
+            f"Marking ClusterImagePolicy {policy_name} as unmanaged in the "
+            "ClusterVersion overrides"
+        )
+        OCP().exec_oc_cmd(f"patch clusterversions/version --type=merge -p '{params}'")
+
+    policy = OCP(kind=constants.CLUSTER_IMAGE_POLICY, resource_name=policy_name)
+    if not policy.is_exist():
+        log.info(f"ClusterImagePolicy {policy_name} does not exist, nothing to delete")
+        return
+
+    log.info(f"Deleting ClusterImagePolicy {policy_name}")
+    policy.delete(resource_name=policy_name)
+    if wait_for_mcp:
+        log.info(
+            "Waiting for the machineconfigpools to apply the updated container "
+            "runtime configuration"
+        )
+        wait_for_machineconfigpool_status(node_type="all", timeout=timeout)
 
 
 def patch_ocp_upgrade_channel(channel_variable=config.UPGRADE["ocp_channel"]):
