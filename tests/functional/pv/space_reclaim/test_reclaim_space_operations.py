@@ -13,6 +13,7 @@ from ocs_ci.framework.testlib import (
     polarion_id,
     skipif_managed_service,
     skipif_external_mode,
+    skipif_ocs_version,
 )
 from ocs_ci.helpers import helpers
 from ocs_ci.helpers.helpers import (
@@ -112,6 +113,7 @@ def assert_operation_states(status_operations, expected):
 
 
 @green_squad
+@skipif_ocs_version("<4.18")
 class TestReclaimSpaceOperations(ManageTest):
     """
     Tests for RHSTOR-9604: Improve reclaim storage space operation.
@@ -593,7 +595,7 @@ class TestReclaimSpaceOperations(ManageTest):
         2. Verify creation fails with validation error
 
         """
-        with pytest.raises((CommandFailed, AssertionError)):
+        with pytest.raises(CommandFailed, match="[Ii]nvalid|validat"):
             create_reclaim_space_job(
                 self.pvc_obj.name,
                 operations=[],
@@ -612,7 +614,7 @@ class TestReclaimSpaceOperations(ManageTest):
         2. Verify creation fails with enum validation error
 
         """
-        with pytest.raises((CommandFailed, AssertionError)):
+        with pytest.raises(CommandFailed, match="[Ii]nvalid|validat|[Uu]nsupported"):
             create_reclaim_space_job(
                 self.pvc_obj.name,
                 operations=["Invalid"],
@@ -634,6 +636,9 @@ class TestReclaimSpaceOperations(ManageTest):
         try:
             rsj = self.pvc_obj.create_reclaim_space_job(operations=["Node", "Node"])
         except CommandFailed as e:
+            assert (
+                "duplicate" in str(e).lower() or "invalid" in str(e).lower()
+            ), f"Unexpected error (not a validation rejection): {e}"
             log.info(f"TC-15: Duplicate operations rejected by validation: {e}")
             return
 
@@ -852,18 +857,37 @@ class TestReclaimSpaceOperations(ManageTest):
         TC-23: Suspend CronJob to disable individual PVC reclaim.
 
         Steps:
-        1. Create CronJob with tight schedule
-        2. Mark unmanaged and suspend
-        3. Verify no new jobs created
+        1. Create CronJob with per-minute schedule
+        2. Wait for first job to confirm scheduling works
+        3. Suspend the CronJob
+        4. Count existing jobs, wait, verify no new jobs created
 
         """
         pvc_obj = self.pvc_obj
 
         cronjob = create_reclaim_space_cronjob(
             pvc_obj.name,
-            schedule="hourly",
+            reclaim_space_job_name=create_unique_resource_name("tc23", "rscronjob"),
+            schedule="*/1 * * * *",
             operations=["Node"],
         )
+
+        rsj_ocp = OCP(
+            kind=RECLAIMSPACEJOB,
+            namespace=self.namespace,
+        )
+
+        try:
+            for job_list in TimeoutSampler(
+                timeout=180,
+                sleep=10,
+                func=rsj_ocp.get,
+            ):
+                if job_list.get("items"):
+                    log.info("First job created, scheduling confirmed")
+                    break
+        except TimeoutExpiredError:
+            raise UnexpectedBehaviour("CronJob did not create any jobs")
 
         cj_ocp = OCP(
             kind=RECLAIMSPACECRONJOB,
@@ -879,9 +903,17 @@ class TestReclaimSpaceOperations(ManageTest):
             format_type="merge",
         )
 
-        updated = cj_ocp.get(resource_name=cronjob.name)
-        assert updated["spec"].get("suspend") is True, "CronJob not suspended"
-        log.info("TC-23 PASSED: CronJob suspended successfully")
+        jobs_before = len(rsj_ocp.get().get("items", []))
+        log.info(f"Jobs before suspend verification: {jobs_before}")
+
+        time.sleep(90)
+
+        jobs_after = len(rsj_ocp.get().get("items", []))
+        log.info(f"Jobs after 90s wait: {jobs_after}")
+        assert (
+            jobs_after == jobs_before
+        ), f"New jobs created while suspended: before={jobs_before}, after={jobs_after}"
+        log.info("TC-23 PASSED: Suspension stops job creation")
 
     # -------------------------------------------------------------------------
     # Section 8: Error Scenarios
