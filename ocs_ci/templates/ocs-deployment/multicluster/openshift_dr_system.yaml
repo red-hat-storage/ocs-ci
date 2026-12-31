@@ -2,3 +2,5 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: openshift-dr-system
+  labels:
+    cluster.open-cluster-management.io/backup: cluster.open-cluster-management.io

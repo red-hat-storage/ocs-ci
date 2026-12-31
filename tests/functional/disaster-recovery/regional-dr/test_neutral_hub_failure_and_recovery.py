@@ -31,6 +31,7 @@ from ocs_ci.helpers.dr_helpers import (
     relocate,
     get_scheduling_interval,
     create_klusterlet_config,
+    wait_for_klusterlet_config,
     remove_parameter_klusterlet_config,
     configure_rdr_hub_recovery,
 )
@@ -39,6 +40,7 @@ from ocs_ci.ocs.resources.drpc import DRPC
 from ocs_ci.ocs.resources.pod import wait_for_pods_to_be_running
 from ocs_ci.ocs.utils import get_active_acm_index
 
+from ocs_ci.utility import version
 from ocs_ci.utility.utils import TimeoutSampler, run_cmd
 
 logger = logging.getLogger(__name__)
@@ -130,9 +132,13 @@ class TestNeutralHubFailureAndRecovery:
         time.sleep(480)
 
         config.switch_ctx(get_passive_acm_index())
-        # Create KlusterletConfig
-        logger.info("Create klusterletconfig on passive hub")
-        create_klusterlet_config()
+        ocs_ver = version.get_semantic_ocs_version_from_config()
+        # From OCS 5.1, the global KlusterletConfig is auto-created on the
+        # passive hub after the restore CR is applied, so manual creation is
+        # only needed on older versions.
+        if ocs_ver < version.VERSION_5_1:
+            logger.info("Create klusterletconfig on passive hub")
+            create_klusterlet_config()
 
         # Restore new hub
         logger.info("Restore backups on the passive hub cluster")
@@ -143,6 +149,9 @@ class TestNeutralHubFailureAndRecovery:
         # Verify the restore is completed
         logger.info("Verify if backup restore is successful or not")
         verify_restore_is_completed()
+
+        if ocs_ver >= version.VERSION_5_1:
+            wait_for_klusterlet_config()
 
         # Validate if the managed clusters are successfully imported on the new hub
         for cluster in [primary_cluster_name, secondary_cluster_name]:
@@ -209,7 +218,11 @@ class TestNeutralHubFailureAndRecovery:
                     executor.submit(
                         failover,
                         failover_cluster=secondary_cluster_name,
-                        namespace=wl.workload_namespace,
+                        namespace=(
+                            constants.GITOPS_CLUSTER_NAMESPACE
+                            if wl.workload_type != constants.SUBSCRIPTION
+                            else wl.workload_namespace
+                        ),
                         workload_type=wl.workload_type,
                         workload_placement_name=(
                             wl.appset_placement_name
@@ -242,7 +255,7 @@ class TestNeutralHubFailureAndRecovery:
         config.switch_to_cluster_by_name(primary_cluster_name)
         logger.info("Recover the primary managed cluster")
         nodes_multicluster[active_primary_index].start_nodes(
-            active_primary_cluster_node_objs
+            nodes=active_primary_cluster_node_objs
         )
         wait_for_nodes_status([node.name for node in active_primary_cluster_node_objs])
 
@@ -251,11 +264,13 @@ class TestNeutralHubFailureAndRecovery:
         # appliedManifestWorkEvictionGracePeriod should only be removed if
         # no DRPCs are in the Paused `PROGRESSION` or if `PROGRESSION` is in Cleaning Up state in case workloads are
         # successfully FailedOver or Relocated after hub recovery was performed`
-        logger.info(
-            "Edit the global KlusterletConfig on the new hub and "
-            "remove the parameter appliedManifestWorkEvictionGracePeriod and its value."
-        )
-        remove_parameter_klusterlet_config()
+        # From OCS 5.1 the global KlusterletConfig is auto-created, so it is not edited
+        if ocs_ver < version.VERSION_5_1:
+            logger.info(
+                "Edit the global KlusterletConfig on the new hub and "
+                "remove the parameter appliedManifestWorkEvictionGracePeriod and its value."
+            )
+            remove_parameter_klusterlet_config()
 
         logger.info(
             "Wait for approx. an hour to surpass 1hr of default eviction period timeout"
@@ -308,7 +323,11 @@ class TestNeutralHubFailureAndRecovery:
                     executor.submit(
                         relocate,
                         preferred_cluster=primary_cluster_name,
-                        namespace=wl.workload_namespace,
+                        namespace=(
+                            constants.GITOPS_CLUSTER_NAMESPACE
+                            if wl.workload_type != constants.SUBSCRIPTION
+                            else wl.workload_namespace
+                        ),
                         workload_type=wl.workload_type,
                         workload_placement_name=(
                             wl.appset_placement_name
