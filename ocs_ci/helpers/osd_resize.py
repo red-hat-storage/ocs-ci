@@ -1,4 +1,5 @@
 import logging
+import time
 import pytest
 
 from ocs_ci.utility.retry import retry
@@ -311,8 +312,8 @@ def ceph_verification_steps_post_resize_osd(
     """
     Try to execute the function 'base_ceph_verification_steps_post_resize_osd' a number of tries
     until success, ignoring the exception 'StorageSizeNotReflectedException'.
-    In every iteration, if we get the exception 'StorageSizeNotReflectedException', it will restart
-    the osd pods and try again until it reaches the maximum tries.
+    Before retrying, restart only original OSD pods that are still present and
+    not terminating. Otherwise, wait for the reported sizes to update.
 
     Args:
         old_osd_pods (list): The old osd pod objects before resizing the osd
@@ -341,12 +342,20 @@ def ceph_verification_steps_post_resize_osd(
             return
         except StorageSizeNotReflectedException as local_ex:
             ex = local_ex
-            logger.warning(
-                f"The Ceph verification steps failed due to the error: {str(local_ex)}. "
-                f"Try to restart the OSD pods before the next iteration"
-            )
-            old_osd_pods = get_osd_pods()
-            delete_pods(old_osd_pods, wait=False)
+            logger.warning(f"Ceph verification failed: {local_ex}")
+            if i == num_of_tries:
+                break
+            old_names = {pod.name for pod in old_osd_pods}
+            remaining = [
+                pod
+                for pod in get_osd_pods()
+                if pod.name in old_names
+                and not pod.data["metadata"].get("deletionTimestamp")
+            ]
+            if remaining:
+                delete_pods(remaining, wait=False)
+            else:
+                time.sleep(30)
 
     logger.warning(
         f"Failed to complete the Ceph verification steps post resize osd after {num_of_tries} tries"
