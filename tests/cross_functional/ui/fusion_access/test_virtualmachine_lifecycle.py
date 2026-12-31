@@ -25,6 +25,10 @@ from ocs_ci.ocs.ui.page_objects.virtualmachine_ui import VirtualMachineUI
 
 logger = logging.getLogger(__name__)
 
+# Persist pre-upgrade VM identity for @post_fdf_upgrade verification
+CACHE_KEY_VM_NAME = "fusion_access/pre_upgrade_vm_name"
+CACHE_KEY_VM_NAMESPACE = "fusion_access/pre_upgrade_vm_namespace"
+
 
 @ui
 @yellow_squad
@@ -50,7 +54,7 @@ class TestVirtualMachineLifecycle(ManageTest):
     @pytest.mark.polarion_id("OCS-8066")
     @fa_functional
     @pre_fdf_upgrade
-    def test_create_virtualmachine_from_instancetype(self):
+    def test_create_virtualmachine_from_instancetype(self, request):
         """
         Test to create a VirtualMachine via the new UI wizard.
 
@@ -72,6 +76,15 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info("=" * 80)
         logger.info("Starting VirtualMachine Creation Test")
         logger.info("=" * 80)
+
+        # Invalidate stale cache before fallible prep; repopulated only after
+        # the VM reaches Running below.
+        request.config.cache.set(CACHE_KEY_VM_NAME, None)
+        request.config.cache.set(CACHE_KEY_VM_NAMESPACE, None)
+        logger.info(
+            f"Cleared pytest cache keys '{CACHE_KEY_VM_NAME}' and "
+            f"'{CACHE_KEY_VM_NAMESPACE}' before pre-upgrade VM preparation"
+        )
 
         logger.info("\nStep 1: Create new project")
         logger.info("-" * 80)
@@ -173,3 +186,10 @@ class TestVirtualMachineLifecycle(ManageTest):
         logger.info(f"VirtualMachine '{vm_name}' is now Running")
         logger.info("VM Created: PASS")
         logger.info("VM Running: PASS")
+
+        request.config.cache.set(CACHE_KEY_VM_NAME, vm_name)
+        request.config.cache.set(CACHE_KEY_VM_NAMESPACE, namespace)
+        logger.info(
+            f"Cached pre-upgrade VM '{vm_name}' in namespace '{namespace}' for "
+            "post-FDF-upgrade verification"
+        )
