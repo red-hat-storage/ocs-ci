@@ -1,31 +1,37 @@
 """
-Test for RDR (Regional Disaster Recovery) deployment.
+Test for RDR (Regional Disaster Recovery) and MDR (Regional Disaster Recovery) deployment.
 
 This test can be invoked using run-ci multicluster subcommand without --deploy flag.
 It directly calls do_deploy_rdr() based on configuration from --ocsci-conf files.
 
 Usage:
-    run-ci multicluster 3 \
-        tests/functional/disaster-recovery/regional-dr/test_deploy_rdr.py \
+    run-ci multicluster 4 \
+        tests/functional/disaster-recovery/test_deploy_dr.py \
         --ocsci-conf conf/ocsci/multicluster_acm_ocp_deployment.yaml \
         --ocsci-conf conf/ocsci/multicluster_dr_rbd.yaml \
         --ocsci-conf conf/ocsci/multicluster_mode_rdr.yaml \
         --cluster1 --cluster-name acm-hub --cluster-path /path/to/acm ... \
-        --cluster2 --cluster-name primary --cluster-path /path/to/primary ... \
-        --cluster3 --cluster-name secondary --cluster-path /path/to/secondary ...
+        --cluster2 --cluster-name base-cluster --cluster-path /path/to/base-cluster ... \
+        --cluster3 --cluster-name primary --cluster-path /path/to/primary ... \
+        --cluster4 --cluster-name secondary --cluster-path /path/to/secondary ...
 
-Required config parameters in multicluster_mode_rdr.yaml:
+    base-cluster is required for provider - client configuration when configuring DR for clients
+
+Required config parameters in multicluster_mode_rdr.yaml or multicluster_mode_mdr.yaml:
     multicluster: true
 
+    For RDR:
     MULTICLUSTER:
         multicluster_mode: "regional-dr"
+    For MDR:
+        multicluster_mode: "metro-dr"
 
     ENV_DATA:
         # Skip flags - set to true to skip specific deployment stages
         skip_acm_deployment: false           # Skip ACM Hub deployment
         skip_mce_deployment: false           # Skip MCE deployment
         skip_acm_import: false               # Skip ACM cluster import
-        skip_submariner_deployment: false    # Skip Submariner deployment
+        skip_submariner_deployment: false    # Skip Submariner deployment. This is always false for MDR
         skip_gitops_deployment: false        # Skip GitOps deployment
         skip_oadp_deployment: false          # Skip OADP deployment
         skip_dr_deployment: false            # Skip RDR deployment
@@ -47,45 +53,46 @@ log = logging.getLogger(__name__)
 
 def test_deploy_rdr():
     """
-    Test RDR (Regional Disaster Recovery) deployment with post-deployment validation.
+    Test RDR (Regional Disaster Recovery) and MDR (Regional Disaster Recovery) deployment with post-deployment
+    validation.
 
-    This test directly invokes do_deploy_rdr() without requiring
+    This test directly invokes do_deploy_rdr() (which can handle RDR and MDR) without requiring
     --deploy flag or @deployment marker. Configuration is loaded
     via --ocsci-conf parameters in the run-ci multicluster command.
 
     The test performs:
-    1. Configuration validation for RDR deployment
-    2. RDR deployment (operators, mirror peers, policies, OADP, etc.)
+    1. Configuration validation for DR deployment
+    2. DR deployment (operators, mirror peers, policies, OADP, etc.)
     3. Post-deployment health checks on all managed clusters
     4. Ceph health verification across all clusters
 
     Raises:
         AssertionError: If required configuration is missing or validation fails
-        Exception: If RDR deployment fails
+        Exception: If DR deployment fails
     """
     log.info("=" * 80)
-    log.info("Starting RDR deployment test")
+    log.info("Starting DR deployment test")
     log.info("=" * 80)
 
     # ========================================================================
     # STEP 1: Validate required configuration
     # ========================================================================
     log.info("\n" + "=" * 80)
-    log.info("STEP 1: Validating RDR deployment configuration")
+    log.info("STEP 1: Validating DR deployment configuration")
     log.info("=" * 80)
 
     if not config.multicluster:
         raise AssertionError(
-            "multicluster must be set to true in config for RDR deployment. "
+            "multicluster must be set to true in config for DR deployment. "
             "Please ensure your config file has 'multicluster: true'"
         )
 
     multicluster_mode = config.MULTICLUSTER.get("multicluster_mode", "")
-    if multicluster_mode != constants.RDR_MODE:
+    if multicluster_mode not in (constants.RDR_MODE, constants.MDR_MODE):
         raise AssertionError(
-            f"multicluster_mode must be set to '{constants.RDR_MODE}' for RDR deployment. "
+            f"multicluster_mode must be set to '{constants.RDR_MODE} or {constants.MDR_MODE}' for DR deployment. "
             f"Current value: '{multicluster_mode}'. "
-            "Please set 'MULTICLUSTER.multicluster_mode: regional-dr' in your config file"
+            "Please set 'MULTICLUSTER.multicluster_mode: <value>' in your config file"
         )
 
     log.info("✓ Configuration validation passed")
@@ -335,6 +342,13 @@ def test_deploy_rdr():
                     log.info(
                         f"Skipping IDMS for cluster index {cluster.MULTICLUSTER['multicluster_index']}"
                     )
+                elif (
+                    cluster.ENV_DATA.get("cluster_type", "").lower()
+                    == constants.HCI_CLIENT
+                ):
+                    log.info(
+                        f"Skipping IDMS for HCP cluster index {cluster.MULTICLUSTER['multicluster_index']}"
+                    )
                 else:
                     try:
                         if apply_idms(cluster):
@@ -447,18 +461,18 @@ def test_deploy_rdr():
         log.info("Skipping OADP deployment")
 
     # ========================================================================
-    # STEP 4: Deploy RDR
+    # STEP 4: Deploy DR
     # ========================================================================
     log.info("\n" + "=" * 80)
-    log.info("STEP 4: Deploying Regional DR")
+    log.info("STEP 4: Deploying DR")
     log.info("=" * 80)
 
     # Check skip flag
     if config.ENV_DATA.get("skip_dr_deployment", False):
-        log.info("RDR deployment is disabled (skip_dr_deployment: true)")
-        log.info("Skipping RDR deployment")
+        log.info("DR deployment is disabled (skip_dr_deployment: true)")
+        log.info("Skipping DR deployment")
     else:
-        log.info("Calling do_deploy_rdr() to deploy Regional DR components...")
+        log.info("Calling do_deploy_rdr() to deploy DR components")
         log.info("This will deploy:")
         log.info("  - ODF Multicluster Orchestrator operator")
         log.info("  - Mirror peer configuration")
@@ -470,9 +484,9 @@ def test_deploy_rdr():
 
         try:
             deployment.do_deploy_rdr()
-            log.info("✓ RDR deployment completed successfully")
+            log.info("✓ DR deployment completed successfully")
         except Exception as e:
-            log.error(f"✗ RDR deployment failed with error: {e}")
+            log.error(f"✗ DR deployment failed with error: {e}")
             raise
 
     # ========================================================================
@@ -587,5 +601,5 @@ def test_deploy_rdr():
         )
 
     log.info("=" * 80)
-    log.info("✓ RDR deployment and validation completed successfully")
+    log.info("✓ DR deployment and validation completed successfully")
     log.info("=" * 80)
