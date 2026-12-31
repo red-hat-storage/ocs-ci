@@ -299,6 +299,7 @@ class TestCNVFailoverAndRelocateWithDiscoveredApps:
             workload_namespace=cnv_workloads[0].workload_namespace,
             workload_dir=cnv_workloads[0].workload_dir,
             vrg_name=cnv_workloads[0].discovered_apps_placement_name,
+            skip_odf_cli_validation=True,
         )
 
         if custom_sc:

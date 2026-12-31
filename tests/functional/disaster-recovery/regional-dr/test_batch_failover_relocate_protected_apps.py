@@ -104,6 +104,7 @@ def _cleanup_discovered_apps_on_source(
             WaitOnUserToCleanUp / Completed. Higher than the helper default
             (300s) to allow batch Relocate time to reach cleanup.
     """
+    dr_action = "app-failover" if source_key == "primary_cluster" else "app-relocate"
     for entry in workload_entries:
         if not entry["is_discovered"]:
             continue
@@ -120,6 +121,7 @@ def _cleanup_discovered_apps_on_source(
             workload_dir=workload.workload_dir,
             vrg_name=entry["vrg_name"],
             progression_timeout=progression_timeout,
+            dr_action=dr_action,
         )
 
 

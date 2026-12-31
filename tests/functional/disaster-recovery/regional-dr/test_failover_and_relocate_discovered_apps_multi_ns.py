@@ -110,6 +110,7 @@ class TestFailoverAndRelocateWithDiscoveredAppsMultiNs:
         do_discovered_apps_cleanup_multi_ns(
             old_primary=primary_cluster_name_before_failover,
             workload_instance=rdr_workload,
+            dr_action="app-failover",
         )
 
         for index in range(len(rdr_workload)):

@@ -106,6 +106,7 @@ class TestFailoverAndRelocateWithDiscoveredAppsWorkloads:
             workload_namespace=rdr_workload.workload_namespace,
             workload_dir=rdr_workload.workload_dir,
             vrg_name=rdr_workload.discovered_apps_placement_name,
+            dr_action="app-failover",
         )
 
         # Verify resources creation on secondary cluster (failoverCluster)
