@@ -9,6 +9,8 @@ from ocs_ci.ocs import constants, defaults
 from ocs_ci.ocs.resources.ocs import OCS
 from ocs_ci.ocs.resources.pvc import get_all_pvcs, PVC
 from ocs_ci.ocs.resources.pod import get_pod_obj, get_pod_logs
+from ocs_ci.ocs.resources.csv import get_operator_deployment
+from ocs_ci.ocs.resources.deployment import Deployment
 from ocs_ci.helpers import helpers
 import ocs_ci.utility.prometheus
 from ocs_ci.ocs.exceptions import (
@@ -17,6 +19,12 @@ from ocs_ci.ocs.exceptions import (
     CommandFailed,
 )
 from ocs_ci.utility.retry import retry
+from ocs_ci.utility.prometheus import (
+    PrometheusAPI,
+    wait_for_alert_firing,
+    wait_for_alert_cleared,
+)
+from ocs_ci.utility.utils import exec_cmd
 from ocs_ci.ocs import metrics
 from ocs_ci.framework import config
 
@@ -469,30 +477,99 @@ def validate_no_prometheus_rule_failures(threading_lock=None):
     return all(test_results.values())
 
 
-def get_cr_status_phase_metrics(prometheus, namespace=None):
-    """
-    Retrieve CR status phase metrics from Prometheus.
+def validate_cr_phase_failure_alert(
+    cr_kind,
+    cr_name,
+    namespace=None,
+    failure_state_ready_event=None,
+    threading_lock=None,
+):
+    """Validate CR phase failure alert and recovery with metric verification.
 
     Args:
-        prometheus (PrometheusAPI): Prometheus API instance
-        namespace (str): Optional namespace to filter metrics (default: None)
-
-    Returns:
-        dict: Dictionary mapping metric names to query results.
-            Values are either:
-            - A list of series (query succeeded, metric may or may not exist)
-            - None (query failed due to exception)
-
+        cr_kind (str): CR kind (e.g., "CephBlockPool", "NooBaa")
+        cr_name (str): CR instance name
+        namespace (str): Namespace where CR is located
+        failure_state_ready_event (threading.Event): Optional event signaled after
+            failure metric verification, before alert firing validation.
+        threading_lock (threading.RLock): Required for PrometheusAPI thread synchronization.
     """
-    result = {}
-    for cr in metrics.CR_STATUS_PHASES:
+
+    namespace = namespace or config.ENV_DATA.get(
+        "cluster_namespace", "openshift-storage"
+    )
+    cr_config = next((c for c in metrics.CR_STATUS_PHASES if c.kind == cr_kind), None)
+    if not cr_config:
+        raise ValueError(f"No metric config found for {cr_kind}")
+
+    operator = get_operator_deployment(cr_kind, namespace)
+    deployment = Deployment(**operator)
+    replicas = operator["spec"].get("replicas", 1)
+    cr_obj = OCP(kind=cr_kind, namespace=namespace)
+    prometheus_api = PrometheusAPI(threading_lock=threading_lock)
+
+    cr = cr_obj.get(resource_name=cr_name)
+    original_phase = cr.get("status", {}).get("phase")
+
+    cleanup_error = None
+
+    try:
+        deployment.scale(0)
+        deployment.wait_for_available_replicas(timeout=300)
+
+        patch_data = json.dumps({"status": {"phase": cr_config.failure_phase}})
+        exec_cmd(
+            f"oc patch {cr_kind} {cr_name} -n {namespace} --subresource status "
+            f"--type merge -p '{patch_data}'"
+        )
+
+        deployment.scale(replicas)
+        deployment.wait_for_available_replicas(timeout=300)
+
+        series = get_cr_status_phase_metrics(prometheus_api, namespace).get(
+            cr_config.metric
+        )
+
+        if not series:
+            raise AssertionError(f"No metric data for {cr_config.metric}")
+
+        metric_phase = int(float(series[0]["value"][1]))
+        assert (
+            metric_phase == cr_config.failure_phase
+        ), f"Expected phase {cr_config.failure_phase}, got {metric_phase}"
+
+        if failure_state_ready_event:
+            failure_state_ready_event.set()
+
+        wait_for_alert_firing(prometheus_api, cr_config.alert, timeout=600)
+
+    except Exception as e:
+        cleanup_error = e
+        raise
+
+    finally:
         try:
-            query = cr.metric
-            if namespace:
-                query = f'{query}{{namespace="{namespace}"}}'
-            series = prometheus.query(query)
-            result[cr.metric] = series
+            deployment.scale(replicas)
+            deployment.wait_for_available_replicas(timeout=300)
         except Exception as e:
-            logger.warning(f"Failed to query {cr.metric}: {e}")
-            result[cr.metric] = None
-    return result
+            logger.warning(f"Failed to restore operator replicas: {e}")
+            if cleanup_error is None:
+                cleanup_error = e
+
+        try:
+            patch_data = json.dumps({"status": {"phase": original_phase}})
+            exec_cmd(
+                f"oc patch {cr_kind} {cr_name} -n {namespace} --subresource status "
+                f"--type merge -p '{patch_data}'"
+            )
+        except Exception as e:
+            logger.error(f"Failed to restore CR phase: {e}")
+            if cleanup_error is None:
+                cleanup_error = e
+            else:
+                logger.error(f"CR phase restore failed; original error was: {cleanup_error}")
+
+    if cleanup_error is not None:
+        raise cleanup_error
+
+    wait_for_alert_cleared(prometheus_api, cr_config.alert, timeout=300)

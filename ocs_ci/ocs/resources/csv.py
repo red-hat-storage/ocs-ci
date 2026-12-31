@@ -7,6 +7,7 @@ import logging
 from ocs_ci.ocs import constants
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.defaults import OCS_OPERATOR_NAME, ODF_OPERATOR_NAME
+from ocs_ci.ocs.exceptions import ResourceNotFoundError
 from ocs_ci.utility.utils import TimeoutSampler
 
 log = logging.getLogger(__name__)
@@ -241,3 +242,55 @@ def check_operatorcondition_upgradeable_false(
             f"or not found: {e}."
         )
         return False
+
+
+def get_operator_deployment(cr_kind, namespace):
+    """
+    Discover the operator Deployment managing a CR kind via CSV metadata.
+
+    Args:
+        cr_kind (str): CR kind (e.g., "CephBlockPool", "NooBaa")
+        namespace (str): Namespace where operators are installed
+
+    Returns:
+        dict: The Deployment object
+
+    Raises:
+        ResourceNotFoundError: If no operator found, multiple operators own CR kind,
+                              or CSV/Deployment structure is ambiguous
+
+    """
+    csvs = OCP(kind="ClusterServiceVersion", namespace=namespace).get()
+
+    matching_csvs = [
+        csv
+        for csv in csvs.get("items", [])
+        if any(
+            crd.get("kind") == cr_kind
+            for crd in csv.get("spec", {})
+            .get("customresourcedefinitions", {})
+            .get("owned", [])
+        )
+    ]
+
+    if len(matching_csvs) != 1:
+        raise ResourceNotFoundError(
+            f"Expected one operator for {cr_kind}, found {len(matching_csvs)}"
+        )
+
+    deployments = (
+        matching_csvs[0]
+        .get("spec", {})
+        .get("install", {})
+        .get("spec", {})
+        .get("deployments", [])
+    )
+
+    if len(deployments) != 1:
+        raise ResourceNotFoundError(
+            f"Expected one Deployment, found {len(deployments)}"
+        )
+
+    return OCP(kind="Deployment", namespace=namespace).get(
+        resource_name=deployments[0]["name"]
+    )
