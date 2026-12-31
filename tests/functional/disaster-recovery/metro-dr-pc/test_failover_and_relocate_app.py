@@ -44,9 +44,8 @@ logger = logging.getLogger(__name__)
 @turquoise_squad
 class TestFailoverAndRelocateApplication:
     """
-    Test Failover and Relocate actions for MDR using the same workloads
-    (Subscription and ApplicationSet, with RBD or CephFS PVC interface)
-    as used in the RDR test suite.
+    Test Failover and Relocate actions for MDR using two ApplicationSet
+    workloads (with RBD or CephFS PVC interface).
     """
 
     @pytest.fixture(autouse=True)
@@ -107,7 +106,7 @@ class TestFailoverAndRelocateApplication:
     ):
         """
         Tests MDR application failover and relocate between managed clusters
-        using Subscription and ApplicationSet workloads with RBD or CephFS
+        using two ApplicationSet workloads with RBD or CephFS
         PVC interface. There are two test cases:
             1) Failover and relocate when the primary cluster is UP
             2) Failover to secondary cluster when primary cluster is DOWN and
@@ -122,22 +121,33 @@ class TestFailoverAndRelocateApplication:
         if config.RUN.get("mdr_failover_via_ui"):
             acm_obj = AcmAddClusters()
 
-        # Deploy both Subscription and ApplicationSet workloads with the given pvc_interface
+        # Deploy two ApplicationSet workloads with the given pvc_interface
         workloads = dr_workload(
-            num_of_subscription=1, num_of_appset=1, pvc_interface=pvc_interface
+            num_of_subscription=0, num_of_appset=2, pvc_interface=pvc_interface
         )
 
+        # Both ApplicationSet DRPCs live in the same namespace (openshift-gitops),
+        # so the DRPC name is needed to pick the right one. Both workloads are
+        # placed on the same cluster, hence the first one is used to find the
+        # primary/secondary clusters.
+        drpc_name = f"{workloads[0].appset_placement_name}-drpc"
+
         set_current_primary_cluster_context(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         primary_cluster_index = config.cur_index
         node_objs = get_node_objs()
         self.primary_cluster_name = get_current_primary_cluster_name(
             namespace=workloads[0].workload_namespace,
-            workload_type=constants.SUBSCRIPTION,
+            workload_type=constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         secondary_cluster_name = get_current_secondary_cluster_name(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
 
         # Verify dataProtected status for all workloads
@@ -145,11 +155,7 @@ class TestFailoverAndRelocateApplication:
             verify_cluster_data_protected_status(
                 workload_type=wl.workload_type,
                 namespace=wl.workload_namespace,
-                workload_placement_name=(
-                    wl.appset_placement_name
-                    if wl.workload_type == constants.APPLICATION_SET
-                    else None
-                ),
+                workload_placement_name=wl.appset_placement_name,
             )
 
         wait_time = 120
@@ -194,7 +200,7 @@ class TestFailoverAndRelocateApplication:
                 config.switch_acm_ctx()
                 failover_relocate_ui(
                     acm_obj,
-                    workload_to_move=f"{wl.workload_name}-1",
+                    workload_to_move=wl._get_applicationset_name(),
                     policy_name=wl.dr_policy_name,
                     failover_or_preferred_cluster=secondary_cluster_name,
                     action=constants.ACTION_FAILOVER,
@@ -205,16 +211,14 @@ class TestFailoverAndRelocateApplication:
                     failover_cluster=secondary_cluster_name,
                     namespace=wl.workload_namespace,
                     workload_type=wl.workload_type,
-                    workload_placement_name=(
-                        wl.appset_placement_name
-                        if wl.workload_type == constants.APPLICATION_SET
-                        else None
-                    ),
+                    workload_placement_name=wl.appset_placement_name,
                 )
 
         # Verify application resources are running on secondary (new primary) cluster
         set_current_primary_cluster_context(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         for wl in workloads:
             wait_for_all_resources_creation(
@@ -250,14 +254,18 @@ class TestFailoverAndRelocateApplication:
 
         # Validate data integrity on the new primary (failoverCluster)
         set_current_primary_cluster_context(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         for wl in workloads:
             validate_data_integrity(wl.workload_namespace)
 
         # Verify that application resources are deleted from the old primary cluster
         set_current_secondary_cluster_context(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         for wl in workloads:
             mdr_post_failover_check(namespace=wl.workload_namespace)
@@ -276,7 +284,9 @@ class TestFailoverAndRelocateApplication:
 
         # Verify resources are deleted from old primary cluster
         set_current_secondary_cluster_context(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         for wl in workloads:
             wait_for_all_resources_deletion(wl.workload_namespace)
@@ -287,7 +297,9 @@ class TestFailoverAndRelocateApplication:
         )
         time.sleep(wait_time)
         secondary_cluster_name = get_current_secondary_cluster_name(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
 
         for wl in workloads:
@@ -298,7 +310,7 @@ class TestFailoverAndRelocateApplication:
                 check_cluster_status_on_acm_console(acm_obj)
                 failover_relocate_ui(
                     acm_obj,
-                    workload_to_move=f"{wl.workload_name}-1",
+                    workload_to_move=wl._get_applicationset_name(),
                     policy_name=wl.dr_policy_name,
                     failover_or_preferred_cluster=secondary_cluster_name,
                     action=constants.ACTION_RELOCATE,
@@ -309,23 +321,23 @@ class TestFailoverAndRelocateApplication:
                     preferred_cluster=secondary_cluster_name,
                     namespace=wl.workload_namespace,
                     workload_type=wl.workload_type,
-                    workload_placement_name=(
-                        wl.appset_placement_name
-                        if wl.workload_type == constants.APPLICATION_SET
-                        else None
-                    ),
+                    workload_placement_name=wl.appset_placement_name,
                 )
 
         # Verify resources are deleted from secondary cluster (old failoverCluster)
         set_current_secondary_cluster_context(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         for wl in workloads:
             wait_for_all_resources_deletion(wl.workload_namespace)
 
         # Verify resources are created on preferred (original primary) cluster
         set_current_primary_cluster_context(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         for wl in workloads:
             wait_for_all_resources_creation(
@@ -343,7 +355,9 @@ class TestFailoverAndRelocateApplication:
 
         # Validate data integrity after relocate
         set_current_primary_cluster_context(
-            workloads[0].workload_namespace, constants.SUBSCRIPTION
+            workloads[0].workload_namespace,
+            constants.APPLICATION_SET,
+            resource_name=drpc_name,
         )
         for wl in workloads:
             validate_data_integrity(wl.workload_namespace)
