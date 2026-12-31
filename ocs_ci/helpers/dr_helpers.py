@@ -2165,8 +2165,20 @@ def validate_drpolicy_replication_ids(drpolicy_name, sc_names):
             pc = pc_by_sc[sc_name]
             pc_group_rep_id = pc.get("groupreplicationID")
             if not pc_group_rep_id:
+                # With CG enabled the caller named this SC precisely because a
+                # grouping-capable peerClass is expected. Silently skipping here
+                # lets a half-reconciled peerClass through, and the resulting VRG
+                # never gets a VolumeGroupReplication.
+                if is_cg_enabled():
+                    raise UnexpectedBehaviour(
+                        f"No groupreplicationID in DRPolicy {drpolicy_name}"
+                        f" peerClass for SC {sc_name} while consistency groups"
+                        f" are enabled; peerClass is not grouping-ready"
+                        f" (grouping={pc.get('grouping', False)})"
+                    )
                 logger.info(
-                    f"No groupreplicationID in peerClass for SC" f" {sc_name}, skipping"
+                    f"No groupreplicationID in peerClass for SC {sc_name} and"
+                    f" consistency groups are disabled, skipping"
                 )
                 continue
 
