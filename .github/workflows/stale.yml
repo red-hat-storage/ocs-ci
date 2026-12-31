@@ -14,13 +14,15 @@ jobs:
       pull-requests: write
 
     steps:
-    - uses: actions/stale@v4
+    - uses: actions/stale@v11
       with:
         repo-token: ${{ secrets.GITHUB_TOKEN }}
         days-before-stale: 90
         days-before-close: 30
-        # Process oldest updated items first so overdue closes / unmarked
-        # long-idle PRs are not starved by newer activity.
+        # Sort by updated_at (not created) and process oldest idle items first
+        # so overdue closes / unmarked long-idle PRs are not starved. v11 also
+        # resumes from the first unprocessed item after hitting the ops limit.
+        sort-by: updated
         ascending: true
         stale-issue-message: >
           This issue has been automatically marked as stale because it has not had
