@@ -8380,6 +8380,10 @@ def create_workload_factory():
         return instances
 
     def _teardown():
+        # TEMPORARY — REVERT BEFORE MERGE. Leaves workloads in place so a
+        # failing dryRun run can be debugged on the live cluster.
+        log.warning("TEMP: skipping AppSet workload teardown for debugging")
+        return
         if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
             for instance in instances:
                 try:
@@ -9078,6 +9082,10 @@ def discovered_apps_dr_workload(request):
         return instances
 
     def teardown():
+        # TEMPORARY — REVERT BEFORE MERGE. Leaves workloads in place so a
+        # failing dryRun run can be debugged on the live cluster.
+        log.warning("TEMP: skipping DiscoveredApps workload teardown for debugging")
+        return
         if ocsci_config.MULTICLUSTER["multicluster_mode"] == constants.RDR_MODE:
             # multi_ns workloads share a single DRPC across instances, so
             # dedupe by drpc_name to gather exactly once per DRPC.
@@ -9095,6 +9103,7 @@ def discovered_apps_dr_workload(request):
                         "continuing with teardown so delete_workload still runs. "
                         f"Error: {gather_ex}"
                     )
+        failed_to_delete = []
         for index, instance in enumerate(instances):
             try:
                 log.info(instance.__dict__)
@@ -9107,8 +9116,17 @@ def discovered_apps_dr_workload(request):
                 instance.delete_workload(
                     skip_vrg_check=not is_last, drpc_name=drpc_name
                 )
-            except ResourceNotDeleted:
-                raise ResourceNotDeleted("Workload deletion was unsuccessful")
+            except ResourceNotDeleted as e:
+                log.warning(
+                    f"Failed to delete workload {instance.workload_namespace}: {e}",
+                    exc_info=True,
+                )
+                failed_to_delete.append(instance.workload_namespace)
+
+        if failed_to_delete:
+            raise ResourceNotDeleted(
+                f"Workload deletion was unsuccessful for namespaces: {failed_to_delete}"
+            )
 
     request.addfinalizer(teardown)
     return factory
