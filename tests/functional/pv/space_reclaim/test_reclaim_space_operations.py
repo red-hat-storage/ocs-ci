@@ -10,6 +10,7 @@ from ocs_ci.framework.testlib import (
     ManageTest,
     tier1,
     tier2,
+    polarion_id,
     skipif_managed_service,
     skipif_external_mode,
     skipif_ocs_version,
@@ -148,6 +149,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier1
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8519")
     def test_default_node_only_reclaim_filesystem(self):
         """
         TC-01: Default ReclaimSpaceJob runs only Node reclaim on filesystem PVC.
@@ -187,6 +189,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8520")
     def test_default_node_only_reclaim_block(self):
         """
         TC-02: Default ReclaimSpaceJob runs only Node reclaim on block PVC.
@@ -210,6 +213,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8521")
     def test_default_cronjob_node_only(self):
         """
         TC-03: Default ReclaimSpaceCronJob creates jobs with Node-only operations.
@@ -257,6 +261,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8522")
     def test_pvc_annotation_creates_node_only_cronjob(self):
         """
         TC-04: PVC annotation creates CronJob with Node-only default.
@@ -322,6 +327,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier1
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8523")
     def test_controller_only_unmounted(self):
         """
         TC-05: Explicit Controller-only on unmounted volume.
@@ -349,6 +355,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier1
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8524")
     def test_controller_and_node_mounted(self):
         """
         TC-06: Explicit Controller+Node on mounted volume.
@@ -374,6 +381,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8525")
     def test_controller_node_unmounted_node_skipped(self):
         """
         TC-08: Explicit Controller+Node on unmounted volume - Node skipped.
@@ -406,6 +414,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8526")
     def test_cronjob_controller_and_node(self):
         """
         TC-09: CronJob with explicit Controller+Node.
@@ -462,6 +471,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier1
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8527")
     def test_node_only_unattached_skipped_failed(self):
         """
         TC-10: Node-only job on unattached volume is skipped/failed.
@@ -497,6 +507,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier1
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8528")
     def test_operations_immutable_on_job(self):
         """
         TC-11: Operations is immutable on ReclaimSpaceJob.
@@ -530,6 +541,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8529")
     def test_operations_mutable_on_cronjob(self):
         """
         TC-12: Operations is mutable on ReclaimSpaceCronJob.
@@ -582,6 +594,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier1
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8530")
     def test_empty_operations_rejected(self):
         """
         TC-13: Empty operations list rejected.
@@ -601,6 +614,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8531")
     def test_invalid_operation_rejected(self):
         """
         TC-14: Invalid operation value rejected.
@@ -620,6 +634,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8532")
     def test_duplicate_operations(self):
         """
         TC-15: Duplicate operations (set semantics).
@@ -652,6 +667,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8533")
     def test_status_operations_populated(self):
         """
         TC-16: Status.operations populated for each requested op.
@@ -679,6 +695,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8534")
     def test_succeeded_with_skipped_operations(self):
         """
         TC-17: Succeeded result with skipped operations.
@@ -707,6 +724,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8535")
     def test_failed_when_all_skipped(self):
         """
         TC-18: Failed result when all operations skipped.
@@ -734,6 +752,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8536")
     def test_reclaimed_space_aggregation(self):
         """
         TC-19: ReclaimedSpace aggregation.
@@ -778,6 +797,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8537")
     def test_storageclass_disable_annotation(self):
         """
         TC-22: StorageClass enable=false annotation disables reclaim space.
@@ -847,6 +867,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8538")
     def test_suspend_cronjob(self):
         """
         TC-23: Suspend CronJob to disable individual PVC reclaim.
@@ -917,6 +938,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8539")
     def test_nonexistent_pvc_fails(self):
         """
         TC-24: Job targeting non-existent PVC fails.
@@ -940,6 +962,7 @@ class TestReclaimSpaceOperations(ManageTest):
     @tier2
     @skipif_external_mode
     @skipif_managed_service
+    @polarion_id("OCS-8540")
     def test_backoff_limit_respected(self):
         """
         TC-25: Job retries and respects backOffLimit.
