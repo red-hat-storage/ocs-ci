@@ -2,8 +2,8 @@ name: Mark stale issues and pull requests
 
 on:
   schedule:
-    # Run every day at 8pm UTC
-    - cron: '0 20 * * *'
+    # Run every 6 hours to drain backlog within the 100-ops budget
+    - cron: '0 */6 * * *'
 
 jobs:
   stale:
@@ -19,6 +19,9 @@ jobs:
         repo-token: ${{ secrets.GITHUB_TOKEN }}
         days-before-stale: 90
         days-before-close: 30
+        # Process oldest updated items first so overdue closes / unmarked
+        # long-idle PRs are not starved by newer activity.
+        ascending: true
         stale-issue-message: >
           This issue has been automatically marked as stale because it has not had
           recent activity. It will be closed in 30 days if no further activity occurs.
