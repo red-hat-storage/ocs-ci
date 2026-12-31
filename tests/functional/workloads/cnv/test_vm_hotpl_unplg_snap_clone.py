@@ -6,11 +6,14 @@ from ocs_ci.framework.testlib import E2ETest
 from ocs_ci.helpers.cnv_helpers import (
     cal_md5sum_vm,
     run_dd_io,
+    shorten_hotplug_pvc_name,
     verifyvolume,
     verify_hotplug,
+    verify_hotplug_stages,
+    verify_volume_in_vmi,
+    wait_for_hotplug_stage,
 )
 from ocs_ci.ocs import constants
-from ocs_ci.utility.utils import TimeoutSampler
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +28,7 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
     """
 
     def hotplug_and_run_io(
-        self, vm_obj, pvc, file_paths, before_disks, cross_pvc=False
+        self, vm_obj, pvc, file_paths, before_disks, cross_pvc=False, persist=True
     ):
         """
         Hotplugs a PVC to a VM and runs I/O operations.
@@ -40,23 +43,26 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
             before_disks (str): The output of 'lsblk -o NAME,SIZE,MOUNTPOINT -P' before hotplugging.
             cross_pvc (bool, optional): If True, indicates that the I/O operation is for a pvc of pvc
                                         based vm to dvt based VM and vice a versa. Defaults to False.
+            persist (bool, optional): If True, the volume is hotplugged with --persist, which adds it
+                                      to the VM spec so that it survives a reboot. Defaults to True.
 
         Returns:
             str: The MD5 checksum of the source file after I/O operation if cross_pvc is False.
 
         Raises:
-            Exception: If there is an error during hotplugging or I/O operation.
+            AssertionError: If the hotplugged disk does not reach the guest of the VM.
         """
-        logger.info(f"Hotplugging PVC '{pvc.name}' to VM '{vm_obj.name}'")
-        vm_obj.addvolume(volume_name=pvc.name)
-        sample = TimeoutSampler(
-            timeout=600,
-            sleep=5,
-            func=verify_hotplug,
-            vm_obj=vm_obj,
-            disks_before_hotplug=before_disks,
+        logger.info(
+            f"Hotplugging PVC '{pvc.name}' to VM '{vm_obj.name}' (persist={persist})"
         )
-        sample.wait_for_func_value(value=True)
+        vm_obj.addvolume(volume_name=pvc.name, persist=persist, verify=False)
+
+        verify_hotplug_stages(
+            vm_obj=vm_obj,
+            pvc_name=pvc.name,
+            before_disks=before_disks,
+            persist=persist,
+        )
         logger.info(f"PVC '{pvc.name}' hotplugged successfully to VM '{vm_obj.name}'")
 
         if not cross_pvc:
@@ -69,19 +75,52 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
             )
             run_dd_io(vm_obj=vm_obj, file_path=file_paths[1], verify=True)
 
-    def unplug_disks_and_verify(self, vm_obj, pvc):
+    def unplug_disks_and_verify(self, vm_obj, pvc, persist=True):
         """
         Removes a PVC from the specified VM and verifies its detachment.
 
         Args:
             vm_obj (CnvWorkload): The VM object from which to remove the PVC.
             pvc (Pvc): The PVC object to be removed from the VM.
+            persist (bool): True if the volume was hotplugged with --persist and
+                has to be removed from the VM spec as well.
 
         Returns:
             None
         """
         logger.info(f"Unplugging PVC '{pvc.name}' from VM '{vm_obj.name}'")
-        vm_obj.removevolume(volume_name=pvc.name, persist=True, verify=True)
+        if persist:
+            vm_obj.removevolume(volume_name=pvc.name, persist=True, verify=True)
+            logger.info(
+                f"PVC '{pvc.name}' unplugged and verified for VM '{vm_obj.name}'"
+            )
+            return
+
+        # A volume which was hotplugged without --persist is not part of the VM
+        # spec, so the detachment has to be verified on the VMI and in the guest.
+        before_disks = vm_obj.run_ssh_cmd("lsblk -o NAME,SIZE,MOUNTPOINT -P")
+        vm_obj.removevolume(volume_name=pvc.name, persist=False, verify=False)
+        wait_for_hotplug_stage(
+            func=lambda: verify_volume_in_vmi(
+                vm_obj.name, volume_name=pvc.name, namespace=vm_obj.namespace
+            ),
+            description=f"PVC '{pvc.name}' to be removed from the VMI "
+            f"'{vm_obj.name}'",
+            vm_obj=vm_obj,
+            pvc_name=pvc.name,
+            expected_value=False,
+            timeout=120,
+            soft=True,
+        )
+        wait_for_hotplug_stage(
+            func=lambda: verify_hotplug(
+                vm_obj=vm_obj, disks_before_hotplug=before_disks
+            ),
+            description=f"the disk of PVC '{pvc.name}' to disappear from the guest "
+            f"of VM '{vm_obj.name}'",
+            vm_obj=vm_obj,
+            pvc_name=pvc.name,
+        )
         logger.info(f"PVC '{pvc.name}' unplugged and verified for VM '{vm_obj.name}'")
 
     def test_vm_hotpl_unplg_snap_clone(
@@ -121,7 +160,7 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
             namespace=proj_obj.namespace,
             volume_interface=constants.VM_VOLUME_PVC,
         )
-        pvc_name = (f"pvc-hotplug-vm1-{vm_obj_pvc.name}")[:35]
+        pvc_name = shorten_hotplug_pvc_name(f"pvc-hotplug-vm1-{vm_obj_pvc.name}")
         pvc_obj = pvc_factory(
             project=proj_obj,
             storageclass=sc_obj_def,
@@ -139,7 +178,7 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
             namespace=proj_obj.namespace,
             volume_interface=constants.VM_VOLUME_DVT,
         )
-        pvc_name = (f"pvc-hotplug-vm2-{vm_obj_dvt.name}")[:35]
+        pvc_name = shorten_hotplug_pvc_name(f"pvc-hotplug-vm2-{vm_obj_dvt.name}")
         dvt_obj = pvc_factory(
             project=proj_obj,
             storageclass=sc_obj_def,
@@ -155,7 +194,7 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
         vms_pvc = [(vm_obj_pvc, pvc_obj), (vm_obj_dvt, dvt_obj)]
 
         logger.test_step("Hotplug disks, run I/O, reboot, and verify persistence")
-        for i, (vm_obj, pvc) in enumerate(vms_pvc):
+        for vm_obj, pvc in vms_pvc:
             try:
                 disks_before_hotplug = vm_obj.run_ssh_cmd(
                     "lsblk -o NAME,SIZE,MOUNTPOINT -P"
@@ -201,16 +240,19 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
         logger.test_step("Create PVC clones and attach to opposite VMs")
         try:
             clone_obj_pvc = pvc_clone_factory(
-                pvc_obj, clone_name=f"clone-{pvc_obj.name}"
+                pvc_obj, clone_name=shorten_hotplug_pvc_name(f"clone-{pvc_obj.name}")
             )
             clone_obj_dvt = pvc_clone_factory(
-                dvt_obj, clone_name=f"clone-{dvt_obj.name}"
+                dvt_obj, clone_name=shorten_hotplug_pvc_name(f"clone-{dvt_obj.name}")
             )
             logger.info(
                 f"Created clones: '{pvc_obj.name}' -> '{clone_obj_pvc.name}', "
                 f"'{dvt_obj.name}' -> '{clone_obj_dvt.name}'"
             )
 
+            # The clones are hotplugged without --persist: they are detached
+            # again at the end of the test, and the ephemeral hotplug is applied
+            # straight to the running VMI instead of going through the VM spec.
             logger.info(
                 f"Attaching clone '{clone_obj_dvt.name}' to VM '{vm_obj_pvc.name}'"
             )
@@ -219,7 +261,12 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
             )
 
             self.hotplug_and_run_io(
-                vm_obj_pvc, clone_obj_dvt, file_paths, before_disks_pvc, cross_pvc=True
+                vm_obj_pvc,
+                clone_obj_dvt,
+                file_paths,
+                before_disks_pvc,
+                cross_pvc=True,
+                persist=False,
             )
 
             logger.info(
@@ -230,7 +277,12 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
             )
 
             self.hotplug_and_run_io(
-                vm_obj_dvt, clone_obj_pvc, file_paths, before_disks_dvt, cross_pvc=True
+                vm_obj_dvt,
+                clone_obj_pvc,
+                file_paths,
+                before_disks_dvt,
+                cross_pvc=True,
+                persist=False,
             )
 
         except Exception as e:
@@ -239,10 +291,10 @@ class TestVmHotPlugUnplugSnapClone(E2ETest):
 
         logger.test_step("Unplug all hotplugged disks and verify detachment")
         try:
-            self.unplug_disks_and_verify(vm_obj_pvc, clone_obj_dvt)
-            self.unplug_disks_and_verify(vm_obj_dvt, clone_obj_pvc)
+            self.unplug_disks_and_verify(vm_obj_pvc, clone_obj_dvt, persist=False)
+            self.unplug_disks_and_verify(vm_obj_dvt, clone_obj_pvc, persist=False)
 
-            for i, (vm_obj, pvc) in enumerate(vms_pvc):
+            for vm_obj, pvc in vms_pvc:
                 self.unplug_disks_and_verify(vm_obj, pvc)
             logger.info("All hotplugged disks unplugged and verified")
         except Exception as e:
