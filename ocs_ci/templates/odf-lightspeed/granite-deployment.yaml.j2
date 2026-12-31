@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: granite
+  namespace: granite-qe
+  labels:
+    app: granite
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: granite
+  template:
+    metadata:
+      labels:
+        app: granite
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        node-role.kubernetes.io/worker: ""
+        kubernetes.io/arch: amd64
+      volumes:
+        - name: model
+          persistentVolumeClaim:
+            claimName: granite-model
+        - name: tls
+          secret:
+            secretName: granite-tls
+        - name: key
+          secret:
+            secretName: granite-qe-api
+      initContainers:
+        - name: model-download
+          image: "{{ granite_download_image }}"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              cd /models
+              checksum='{{ granite_model_sha256 }}'
+              if [ -f granite.gguf ] && echo "$checksum  granite.gguf" | sha256sum -c -; then
+                exit 0
+              fi
+              curl -fLsS --retry 3 --connect-timeout 20 --max-time 900 \
+                -o granite.partial '{{ granite_model_url }}'
+              echo "$checksum  granite.partial" | sha256sum -c -
+              mv granite.partial granite.gguf
+          volumeMounts:
+            - name: model
+              mountPath: /models
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      containers:
+        - name: granite
+          image: "{{ granite_server_image }}"
+          args: [
+            "--model", "/models/granite.gguf",
+            "--alias", "{{ granite_model_name }}",
+            "--ctx-size", "{{ granite_context_window }}",
+            "--threads", "4",
+            "--threads-batch", "4",
+            "--parallel", "1",
+            "--host", "0.0.0.0",
+            "--port", "8080",
+            "--no-ui",
+            "--api-key-file", "/etc/granite/auth/apitoken",
+            "--ssl-key-file", "/etc/granite/tls/tls.key",
+            "--ssl-cert-file", "/etc/granite/tls/tls.crt",
+            "--jinja"
+          ]
+          ports:
+            - name: https
+              containerPort: 8080
+          env:
+            - name: HOME
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: "4"
+              memory: 6Gi
+            limits:
+              cpu: "6"
+              memory: 8Gi
+          volumeMounts:
+            - name: model
+              mountPath: /models
+              readOnly: true
+            - name: tls
+              mountPath: /etc/granite/tls
+              readOnly: true
+            - name: key
+              mountPath: /etc/granite/auth
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+              scheme: HTTPS
+            periodSeconds: 10
+            timeoutSeconds: 5

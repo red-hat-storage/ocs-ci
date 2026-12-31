@@ -128,6 +128,26 @@ OCP_MULTI_ARCH_QUAY_API_URL = (
     "https://quay.io/api/v1/repository/openshift-release-dev/ocp-release/tag/"
 )
 
+# ODF Lightspeed deployment
+GRANITE_MODEL_NAME = "granite-4.0-micro"
+GRANITE_CONTEXT_WINDOW = 8192
+GRANITE_MODEL_URL = (
+    f"https://huggingface.co/ibm-granite/{GRANITE_MODEL_NAME}-GGUF/resolve/"
+    "55cded3dcb8ab9f0fdd5373f4e960ffb7fda1c61/"
+    f"{GRANITE_MODEL_NAME}-Q4_K_M.gguf"
+)
+GRANITE_MODEL_SHA256 = (
+    "97c417dcc0534b0737c74016fb2af083cb17c3b51eaac621192d23961b7024eb"
+)
+GRANITE_DOWNLOAD_IMAGE = (
+    "registry.access.redhat.com/ubi9/ubi-minimal@sha256:"
+    "09568b994cc2a95c84ec65403f4456880b7d917b5c2f96d24648ab41bd445c3b"
+)
+GRANITE_SERVER_IMAGE = (
+    "ghcr.io/ggml-org/llama.cpp@sha256:"
+    "718b36c05850675e9c7a19e7f57ee21497556e83fbb58a2b81f2ac3119eee4ee"
+)
+
 # Statuses
 STATUS_READY = "Ready"
 STATUS_PROGRESSING = "Progressing"
