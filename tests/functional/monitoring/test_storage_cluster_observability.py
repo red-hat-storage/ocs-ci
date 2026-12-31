@@ -42,10 +42,10 @@ def test_storage_cluster_observability(prometheus_session):
     assert cluster_namespace, "cluster_namespace not configured in ENV_DATA"
 
     noobaa_disabled = config.COMPONENTS.get("disable_noobaa", False)
-
     mcg_only_deployment = config.ENV_DATA.get("mcg_only_deployment", False)
+    external_mode = config.DEPLOYMENT.get("external_mode", False)
 
-    if mcg_only_deployment:
+    if mcg_only_deployment or external_mode:
         cr_configs = [c for c in metrics.CR_STATUS_PHASES if not _is_ceph_resource(c)]
     else:
         cr_configs = list(metrics.CR_STATUS_PHASES)
@@ -55,7 +55,7 @@ def test_storage_cluster_observability(prometheus_session):
 
     verify_storage_cluster()
 
-    if not mcg_only_deployment:
+    if not mcg_only_deployment and not external_mode:
         crs_to_validate = [
             (constants.CEPH_CLUSTER, "CephCluster"),
             (constants.CEPHBLOCKPOOL, "CephBlockPool"),
@@ -98,7 +98,7 @@ def test_storage_cluster_observability(prometheus_session):
     missing = expected_metrics - result_metrics
     assert not missing, f"Missing metrics: {sorted(missing)}"
 
-    if mcg_only_deployment:
+    if mcg_only_deployment or external_mode:
         mandatory_metrics = set()
     else:
         mandatory_metrics = {
