@@ -483,9 +483,13 @@ class PVC(OCS):
         snapshot_obj.parent_volume_mode = self.get()["spec"]["volumeMode"]
         return snapshot_obj
 
-    def create_reclaim_space_job(self):
+    def create_reclaim_space_job(self, operations=None):
         """
         Create ReclaimSpaceJob to invoke reclaim space operation on RBD volume
+
+        Args:
+            operations (list): List of operations e.g. ["Node"], ["Controller"],
+                or ["Controller", "Node"]. Defaults to ["Node"] if not specified.
 
         Returns:
             ocs_ci.ocs.resources.ocs.OCS: An OCS object representing ReclaimSpaceJob
@@ -494,12 +498,19 @@ class PVC(OCS):
         assert (
             self.provisioner == constants.RBD_PROVISIONER
         ), "Only RBD PVC is supported"
-        reclaim_space_job = helpers.create_reclaim_space_job(self.name)
+        reclaim_space_job = helpers.create_reclaim_space_job(
+            self.name, operations=operations
+        )
         return reclaim_space_job
 
-    def create_reclaim_space_cronjob(self, schedule=None):
+    def create_reclaim_space_cronjob(self, schedule=None, operations=None):
         """
         Create ReclaimSpaceCronJob to invoke reclaim space operation on RBD volume
+
+        Args:
+            schedule (str): Type of schedule
+            operations (list): List of operations e.g. ["Node"], ["Controller"],
+                or ["Controller", "Node"]. Defaults to ["Node"] if not specified.
 
         Returns:
             ocs_ci.ocs.resources.ocs.OCS: An OCS object representing ReclaimSpaceCronJob
@@ -509,7 +520,7 @@ class PVC(OCS):
             self.provisioner == constants.RBD_PROVISIONER
         ), "Only RBD PVC is supported"
         reclaim_space_job = helpers.create_reclaim_space_cronjob(
-            self.name, schedule=schedule
+            self.name, schedule=schedule, operations=operations
         )
         return reclaim_space_job
 
