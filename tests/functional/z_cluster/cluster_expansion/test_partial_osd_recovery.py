@@ -46,7 +46,7 @@ from ocs_ci.ocs.exceptions import CommandFailed, UnexpectedBehaviour
 from ocs_ci.ocs.node import get_node_boot_id
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources import pod, storage_cluster
-from ocs_ci.ocs.resources.job import get_all_jobs
+from ocs_ci.ocs.resources.job import get_all_jobs, wait_for_job_completion
 from ocs_ci.ocs.resources.pv import get_pv_in_status
 from ocs_ci.ocs.resources.pvc import get_osd_node_pvc_pv_map, get_pvc_pv_uids
 from ocs_ci.utility.utils import TimeoutSampler
@@ -255,22 +255,18 @@ class TestPartialOSDRecovery(ManageTest):
             prepare_pod.data["metadata"]["ownerReferences"][0]["uid"]
         ]
 
-    def _verify_paused_prepare_state(self, prepare_pod):
-        """
-        Verify that the prepare pod is held paused without container restarts,
-        and no replacement jobs or pods have been created.
-
-        Args:
-            prepare_pod (Pod): The initial prepare Pod object
-        """
-        (current_pod,) = self._get_target_prepare_pods()
-        assert (
-            current_pod.data["metadata"]["uid"] == prepare_pod.data["metadata"]["uid"]
-        )
-        assert current_pod.data["status"]["containerStatuses"][0]["restartCount"] == 0
-
+    def _verify_original_prepare(self, prepare_pod):
+        """Verify the original pod and job and return the prepare container state."""
+        pods = self._get_target_prepare_pods()
+        assert len(pods) == 1, "Expected exactly one prepare pod for the PVC"
+        current = pods[0].data
+        uid = prepare_pod.data["metadata"]["uid"]
+        assert current["metadata"]["uid"] == uid, "Prepare pod replaced"
         self._verify_prepare_job(prepare_pod)
-        log.info(f"Prepare pod {prepare_pod.name} remains paused without restarts")
+        containers = current["status"].get("containerStatuses", [])
+        assert len(containers) == 1, "Cannot confirm prepare container status"
+        assert containers[0].get("restartCount") == 0, "Prepare container restarted"
+        return containers[0].get("state", {})
 
     def _wait_for_prepare_retry_logs(self, target_device, timeout=300):
         """
@@ -390,16 +386,30 @@ class TestPartialOSDRecovery(ManageTest):
         assert get_node_boot_id(self.node) == self.boot_id, "Target node rebooted"
         assert self.original_bindings.items() <= get_osd_node_pvc_pv_map().items()
 
-    def _verify_expansion_and_data(self):
+    def _verify_missed_interruption(self, prepare_pod):
+        """Require the original prepare attempt to succeed without a retry."""
+        for current in TimeoutSampler(300, 10, prepare_pod.get):
+            phase = current.get("status", {}).get("phase")
+            if phase not in (constants.STATUS_PENDING, constants.STATUS_RUNNING):
+                assert phase == constants.STATUS_SUCCEED, f"Prepare pod phase: {phase}"
+                break
+
+        job = prepare_pod.data["metadata"]["ownerReferences"][0]["name"]
+        wait_for_job_completion(job, prepare_pod.namespace, timeout=60, sleep_time=5)
+        state = self._verify_original_prepare(prepare_pod)
+        code = state.get("terminated", {}).get("exitCode")
+        assert code == 0, f"Prepare container exit code: {code}"
+        self._verify_expansion()
+
+    def _verify_expansion(self):
         """Check recovery before teardown can restore the original wipe policy."""
-        recovered_osds = verify_osd_recovery(
+        return verify_osd_recovery(
             original_osds=self.original_osds,
             target_node=self.node,
             claim_uid=self.claim["uid"],
             spare_pv_uid=self.spare_pv_uid,
             encrypted=self.encrypted,
         )
-        self._verify_workloads_and_cluster_stability_after_recovery(recovered_osds)
 
     @polarion_id("OCS-8510")
     def test_partial_osd_recovery_after_prepare_interruption(
@@ -439,8 +449,10 @@ class TestPartialOSDRecovery(ManageTest):
 
         # Step 2 & 3: Wait for the interrupter to verify the partial OSD state
         log.info("Step 2 & 3: Waiting for the interrupter to verify the partial OSD")
-        wait_for_interrupter_state(interrupter_pod.name, "paused")
-        self._verify_paused_prepare_state(prepare_pod)
+        if wait_for_interrupter_state(interrupter_pod.name, "paused") == "blocked":
+            self._verify_missed_interruption(prepare_pod)
+            pytest.skip("OSD preparation succeeded before we could interrupt mkfs")
+        self._verify_original_prepare(prepare_pod)
         self._verify_wipe_flag_and_log_operator_activity(prepare_pod)
         assert get_node_boot_id(self.node) == self.boot_id, "Target node rebooted"
         pv = OCP(kind=constants.PV).get(self.pv_name)
@@ -454,7 +466,7 @@ class TestPartialOSDRecovery(ManageTest):
         evidence = pod.get_pod_logs(interrupter_pod.name)
         log.info(f"Interrupter logs:\n{evidence}")
         assert "INFO Simulated torn label" in evidence.splitlines()
-        self._verify_paused_prepare_state(prepare_pod)
+        self._verify_original_prepare(prepare_pod)
         assert get_node_boot_id(self.node) == self.boot_id, "Target node rebooted"
 
         # Step 4: Resume the paused prepare to allow automatic cleanup and OSD preparation
@@ -475,4 +487,5 @@ class TestPartialOSDRecovery(ManageTest):
         self._wait_for_prepare_retry_logs(target[1])
 
         log.info("Step 6: Verifying expansion, cluster stability and workload data")
-        self._verify_expansion_and_data()
+        recovered_osds = self._verify_expansion()
+        self._verify_workloads_and_cluster_stability_after_recovery(recovered_osds)

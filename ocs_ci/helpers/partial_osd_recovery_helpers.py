@@ -94,6 +94,9 @@ def wait_for_interrupter_state(
         timeout (int): Timeout in seconds
         namespace (str): Cluster namespace
 
+    Returns:
+        str: The expected state, or "blocked" if mkfs exited before the pause.
+
     Raises:
         RuntimeError: If the interrupter reports an error
         TimeoutExpiredError: If the expected state is not reported within the timeout
@@ -105,11 +108,13 @@ def wait_for_interrupter_state(
         states = [
             line.split()[1] for line in logs.splitlines() if line.startswith("WATCH ")
         ]
+        if expected_state == "paused" and states and states[-1] == "blocked":
+            return "blocked"
         if states and states[-1] == "error":
             raise RuntimeError(f"Interrupter failed. Pod logs:\n{logs}")
         if states and states[-1] == expected_state:
             log.info(f"Interrupter pod {interrupter_pod_name} is {expected_state}")
-            return
+            return expected_state
 
 
 def resume_paused_osd_prepare(interrupter_pod):

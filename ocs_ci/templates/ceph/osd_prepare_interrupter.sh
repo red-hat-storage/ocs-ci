@@ -38,7 +38,9 @@ resume() {
     in_pod "$1" && kill -CONT "$1" || return 1
     for _ in {1..10}; do
         case $(state "$1") in
-            R*|S*|D*) in_pod "$1"; return ;;
+            R*|S*|D*) in_pod "$1" || [[ ! -d /proc/$1 ]]; return ;;
+            Z*) return 0 ;;
+            '') [[ ! -d /proc/$1 ]]; return ;;
             T*) sleep 0.1 ;;
             *) return 1 ;;
         esac
@@ -161,12 +163,11 @@ show_label() {
 
 echo "WATCH armed"
 until mkfs=$(pgrep -of "$MKFS"); do sleep 0.1; done
-until compgen -G '/tmp/target-*' >/dev/null; do
-    alive "$mkfs" || die "mkfs exited before pod validation"
-    sleep 0.05
-done
+# Keep the pod available for the marker write even if mkfs finishes first.
+until compgen -G '/tmp/target-*' >/dev/null; do sleep 0.05; done
 targets=(/tmp/target-*)
 (( ${#targets[@]} == 1 )) || die "Ambiguous prepare pod"
+alive "$mkfs" || { result=blocked; exit 0; }
 uid=${targets[0]#/tmp/target-}
 volume=$(parent "$mkfs")
 check_tree
