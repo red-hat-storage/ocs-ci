@@ -1701,14 +1701,20 @@ def close_browser():
             f"  ├─ AI fallback  : ${fallback_cost:.4f}  ({fallback_requests} requests)\n"
             f"  └─ Other LLM    : ${other_cost:.4f}  ({other_requests} requests)"
         )
+    # Diagnostics are best-effort so a capture failure never skips quit()
     try:
         take_screenshot("close_browser")
+    except WebDriverException as ex:
+        logger.warning(f"close_browser screenshot failed: {ex}")
+    try:
         copy_dom("close_browser")
+    except WebDriverException as ex:
+        logger.warning(f"close_browser copy_dom failed: {ex}")
+    try:
         SeleniumDriver().quit()
-    except InvalidSessionIdException:
-        # when browser session is closed unexpectedly or session timeout occurs take_screenshot or copy_dom will fail
-        logger.error("InvalidSessionIdException occurred")
-        pass
+    except (InvalidSessionIdException, WebDriverException) as ex:
+        # Session may already be dead (timeout / unexpected close)
+        logger.warning(f"close_browser quit failed: {ex}")
     SeleniumDriver.remove_instance()
     time.sleep(10)
     garbage_collector_webdriver()

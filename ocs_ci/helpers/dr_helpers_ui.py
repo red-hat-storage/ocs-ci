@@ -6,13 +6,16 @@ import logging
 import time
 
 from typing import List
+from urllib.parse import urlparse
 
 from ocs_ci.utility.version import compare_versions
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
+    InvalidSessionIdException,
     NoSuchElementException,
     StaleElementReferenceException,
     TimeoutException as SeleniumTimeoutException,
+    WebDriverException,
 )
 
 from ocs_ci.framework import config
@@ -25,6 +28,8 @@ from ocs_ci.ocs.exceptions import (
     UnexpectedBehaviour,
 )
 from ocs_ci.ocs.ui.base_ui import (
+    SeleniumDriver,
+    close_browser,
     wait_for_element_to_be_clickable,
     wait_for_element_to_be_visible,
 )
@@ -1787,6 +1792,77 @@ def check_or_assign_drpolicy_for_discovered_vms_via_ui(
     return True
 
 
+def _is_openshift_oauth_url(url):
+    """
+    Return True if URL is the OpenShift OAuth authentication endpoint.
+
+    Matches the default oauth-openshift route host. Avoids false positives from
+    unrelated hostnames that merely contain the substring "oauth"
+    (e.g. apps.oauth-dr.example.com).
+    """
+    host = (urlparse(url or "").hostname or "").lower()
+    return host == "oauth-openshift" or host.startswith("oauth-openshift.")
+
+
+def ensure_acm_ui_logged_in(acm_obj=None):
+    """
+    Ensure the ACM UI browser session is authenticated.
+
+    Re-logs in via login_to_acm() if the session expired or the OCP login page
+    is shown. Optionally refreshes acm_obj.driver after re-login.
+
+    Args:
+        acm_obj (AcmAddClusters, optional): ACM page object whose driver should
+            be rebound after re-login
+
+    Returns:
+        bool: True if re-login was performed, False if the session was still valid
+    """
+    from ocs_ci.ocs.acm.acm import login_to_acm
+
+    need_relogin = False
+    page_title = ""
+    try:
+        driver = SeleniumDriver()
+        page_title = (driver.title or "").strip()
+        login_loc = locators_for_current_ocp_version()["login"]
+        known_login_titles = set()
+        for key in ("login_page_title", "pre_login_page_title"):
+            if login_loc.get(key):
+                known_login_titles.add(login_loc[key])
+
+        if page_title in known_login_titles or _is_openshift_oauth_url(
+            driver.current_url
+        ):
+            need_relogin = True
+    except (InvalidSessionIdException, WebDriverException) as ex:
+        log.warning(f"ACM UI driver not usable ({ex}); will re-login")
+        need_relogin = True
+
+    if not need_relogin:
+        log.info(f"ACM UI session still valid (title='{page_title}')")
+        return False
+
+    log.warning(
+        f"ACM UI session expired or on login page (title='{page_title}'); "
+        "closing browser and re-logging into ACM"
+    )
+    try:
+        close_browser()
+    except (InvalidSessionIdException, WebDriverException) as ex:
+        log.warning(f"close_browser during ACM re-login failed: {ex}")
+        try:
+            SeleniumDriver().quit()
+        except (InvalidSessionIdException, WebDriverException):
+            pass
+        SeleniumDriver.remove_instance()
+
+    login_to_acm()
+    if acm_obj is not None:
+        acm_obj.driver = SeleniumDriver()
+    return True
+
+
 def navigate_using_fleet_virtualization(acm_obj):
     """
     Starting ACM 2.15, VMs page from the ACM console has been removed and is integrated
@@ -1805,6 +1881,9 @@ def navigate_using_fleet_virtualization(acm_obj):
     Returns:
         True if VM is found on the selected managed cluster and function executes successfully, False otherwise
     """
+    # Long CLI work before this call often expires the session-scoped ACM login
+    ensure_acm_ui_logged_in(acm_obj)
+
     acm_version_str = ".".join(get_running_acm_version().split(".")[:2])
     acm_loc = locators_for_current_ocp_version()["acm_page"]
     log.info("Navigate to VMs console using Fleet Virtulization dropdown")
