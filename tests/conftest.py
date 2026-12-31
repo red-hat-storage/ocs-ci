@@ -6682,12 +6682,33 @@ def pv_encryption_kmip_setup_factory(request):
 
     """
     kmip = KMS.KMIP()
+    gklm_owned = {"connection": False, "secret": False}
 
     def factory():
         """
         Returns:
             object: KMIP (KMS) object
         """
+        if kmip.is_gklm():
+            namespace = ocsci_config.ENV_DATA["cluster_namespace"]
+            kmip.kmsid = kmip.gklm_connection_name()
+            listed = kmip._oc_quiet(
+                [
+                    "get",
+                    "secrets",
+                    "-n",
+                    namespace,
+                    "-o",
+                    "jsonpath={.items[*].metadata.name}",
+                ]
+            )
+            kmip.kmip_secret_name = kmip.create_kmip_secret(type="csi")
+            gklm_owned["secret"] = kmip.kmip_secret_name not in set(listed.split())
+            if not kmip.gklm_csi_connection_exists(kmip.kmsid):
+                kmip.create_kmip_csi_kms_connection_details()
+                gklm_owned["connection"] = True
+                kmip.kmsid = kmip.gklm_connection_name()
+            return kmip
         kmip.update_kmip_env_vars()
         get_ksctl_cli()
         kmip.kmsid = create_unique_resource_name("test", "kmip")
@@ -6729,6 +6750,15 @@ def pv_encryption_kmip_setup_factory(request):
         Remove the kmip config from csi-kms-connection-details configMap
 
         """
+        if kmip.is_gklm():
+            if gklm_owned["connection"] and len(KMS.get_encryption_kmsid()) > 1:
+                KMS.remove_kmsid(kmip.kmsid)
+            if gklm_owned["secret"] and kmip.kmip_secret_name:
+                exec_cmd(
+                    f"oc delete secret {kmip.kmip_secret_name} -n"
+                    f" {ocsci_config.ENV_DATA['cluster_namespace']}"
+                )
+            return
         if len(KMS.get_encryption_kmsid()) > 1:
             KMS.remove_kmsid(kmip.kmsid)
         if kmip.kmip_secret_name:
