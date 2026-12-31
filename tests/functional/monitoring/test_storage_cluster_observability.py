@@ -9,20 +9,32 @@ import pytest
 import math
 
 from ocs_ci.framework import config
-from ocs_ci.framework.pytest_customization.marks import blue_squad, polarion_id
-from ocs_ci.framework.testlib import tier2, skipif_managed_service, skipif_external_mode
+from ocs_ci.framework.pytest_customization.marks import (
+    blue_squad,
+    polarion_id,
+    metrics_for_external_mode_required,
+    post_ocp_upgrade,
+)
+from ocs_ci.framework.testlib import tier2, skipif_managed_service
 from ocs_ci.ocs import constants, monitoring, metrics
+from ocs_ci.ocs.cluster import is_hci_provider_cluster
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.storage_cluster import verify_storage_cluster
 
 logger = logging.getLogger(__name__)
 
 
+def _is_ceph_resource(cr_config):
+    """Check if CR is Ceph-related (vs NooBaa)."""
+    return cr_config.kind.startswith("Ceph")
+
+
+@post_ocp_upgrade
 @polarion_id("OCS-8506")
 @blue_squad
 @tier2
 @skipif_managed_service
-@skipif_external_mode
+@metrics_for_external_mode_required
 def test_storage_cluster_observability(prometheus_session):
     """Validate StorageCluster health, CR status phase metrics, and Prometheus alert rules."""
 
@@ -30,13 +42,26 @@ def test_storage_cluster_observability(prometheus_session):
     assert cluster_namespace, "cluster_namespace not configured in ENV_DATA"
 
     noobaa_disabled = config.COMPONENTS.get("disable_noobaa", False)
+    mcg_only_deployment = config.ENV_DATA.get("mcg_only_deployment", False)
+    external_mode = config.DEPLOYMENT.get("external_mode", False)
+
+    if mcg_only_deployment or external_mode:
+        cr_configs = [c for c in metrics.CR_STATUS_PHASES if not _is_ceph_resource(c)]
+    else:
+        cr_configs = list(metrics.CR_STATUS_PHASES)
+
+    if noobaa_disabled:
+        cr_configs = [c for c in cr_configs if c.kind != constants.NOOBAA_KIND]
 
     verify_storage_cluster()
 
-    crs_to_validate = [
-        (constants.CEPH_CLUSTER, "CephCluster"),
-        (constants.CEPHBLOCKPOOL, "CephBlockPool"),
-    ]
+    if not mcg_only_deployment and not external_mode:
+        crs_to_validate = [
+            (constants.CEPH_CLUSTER, "CephCluster"),
+            (constants.CEPHBLOCKPOOL, "CephBlockPool"),
+        ]
+    else:
+        crs_to_validate = []
 
     if not noobaa_disabled:
         crs_to_validate.append((constants.NOOBAA_KIND, "NooBaa"))
@@ -68,20 +93,24 @@ def test_storage_cluster_observability(prometheus_session):
         metrics_result, dict
     ), f"get_cr_status_phase_metrics returned {type(metrics_result).__name__}, expected dict"
 
-    expected_metrics = {cr_config.metric for cr_config in metrics.CR_STATUS_PHASES}
+    expected_metrics = {cr_config.metric for cr_config in cr_configs}
     result_metrics = set(metrics_result.keys())
     missing = expected_metrics - result_metrics
     assert not missing, f"Missing metrics: {sorted(missing)}"
 
-    mandatory_metrics = {
-        "ocs_cephblockpool_status_phase",
-        "ocs_cephcluster_status_phase",
-    }
+    if mcg_only_deployment or external_mode:
+        mandatory_metrics = set()
+    else:
+        mandatory_metrics = {
+            "ocs_cephblockpool_status_phase",
+            "ocs_cephcluster_status_phase",
+        }
+
     if not noobaa_disabled:
         mandatory_metrics.add("ocs_noobaa_status_phase")
 
     missing_mandatory = []
-    for cr_config in metrics.CR_STATUS_PHASES:
+    for cr_config in cr_configs:
         metric_data = metrics_result[cr_config.metric]
 
         if metric_data is None:
@@ -150,12 +179,12 @@ def test_storage_cluster_observability(prometheus_session):
             if rule.get("type") == "alerting":
                 alert_rules.append(rule)
 
-    expected_alerts = {cr_config.alert for cr_config in metrics.CR_STATUS_PHASES}
+    expected_alerts = {cr_config.alert for cr_config in cr_configs}
     deployed_alerts = {rule.get("name") for rule in alert_rules}
     missing_alerts = expected_alerts - deployed_alerts
     assert not missing_alerts, f"Missing alerts: {', '.join(sorted(missing_alerts))}"
 
-    for cr_config in metrics.CR_STATUS_PHASES:
+    for cr_config in cr_configs:
         matching_rule = next(
             (r for r in alert_rules if r.get("name") == cr_config.alert), None
         )
@@ -183,7 +212,10 @@ def test_storage_cluster_observability(prometheus_session):
             r"==\s*2(?:\s|$|[^\d.])", primary_expr
         ), f"Alert {cr_config.alert}: failure condition '== 2' not in primary expression"
 
-        if cr_config.alert != "OCSCephClusterPhaseFailure":
+        if (
+            _is_ceph_resource(cr_config)
+            and cr_config.alert != "OCSCephClusterPhaseFailure"
+        ):
             suppression_pattern = (
                 r"unless\s+on\s*\(\s*namespace\s*\)\s+"
                 r"ocs_cephcluster_status_phase(?:\s*\{[^}]*\})?"
@@ -192,5 +224,15 @@ def test_storage_cluster_observability(prometheus_session):
             assert re.search(
                 suppression_pattern, rule_expr
             ), f"Alert {cr_config.alert}: suppression pattern not matched in expression"
+
+    if is_hci_provider_cluster():
+        provider_mode_alerts = {
+            constants.ALERT_STORAGECLIENTHEARTBEATMISSED,
+            constants.ALERT_STORAGECLIENTINCOMPATIBLEOPERATORVERSION,
+        }
+        missing_provider_alerts = provider_mode_alerts - deployed_alerts
+        assert (
+            not missing_provider_alerts
+        ), f"Missing provider mode alerts: {', '.join(sorted(missing_provider_alerts))}"
 
     logger.info("All StorageCluster observability checks passed")
