@@ -1879,42 +1879,44 @@ class IBMCloudObjectStorage:
 
     def delete_objects(self, bucket_name):
         """
-        Delete objects in a bucket
+        Delete all objects in a bucket.
+
+        Objects are listed and deleted page by page (max 1000 keys per page),
+        so memory usage stays constant even for buckets with a huge number of
+        objects (listing everything first caused OOM kills of the destroy job).
 
         Args:
             bucket_name (str): Name of the bucket
 
         """
-        MAX_DELETE_OBJECTS = 1000
-        objects = self.get_bucket_objects(bucket_name)
-        if objects:
-            try:
-                total_objects = len(objects)
-                logger.info(
-                    f"Attempting to delete {total_objects} objects from {bucket_name}"
+        logger.info(f"Deleting objects from {bucket_name}")
+        total_deleted = 0
+        try:
+            paginator = self.cos_client.get_paginator("list_objects_v2")
+            for page_num, page in enumerate(
+                paginator.paginate(Bucket=bucket_name), start=1
+            ):
+                keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+                if not keys:
+                    continue
+                response = self.cos_client.delete_objects(
+                    Bucket=bucket_name, Delete={"Objects": keys, "Quiet": True}
                 )
-                for i in range(0, total_objects, MAX_DELETE_OBJECTS):
-                    batch = objects[i : i + MAX_DELETE_OBJECTS]
-                    # Form the delete request
-                    delete_request = {"Objects": [{"Key": obj} for obj in batch]}
-                    response = self.cos_client.delete_objects(
-                        Bucket=bucket_name, Delete=delete_request
+                errors = response.get("Errors", [])
+                total_deleted += len(keys) - len(errors)
+                if errors:
+                    logger.error(
+                        f"Errors occurred during delete: {json.dumps(errors, indent=4)}"
                     )
-                    deleted = response.get("Deleted", [])
-                    errors = response.get("Errors", [])
+                if page_num % 100 == 0:
                     logger.info(
-                        f"Deleted {len(deleted)} objects in batch {i // MAX_DELETE_OBJECTS + 1}"
+                        f"Deleted {total_deleted} objects so far from {bucket_name}"
                     )
-                    if errors:
-                        logger.error(
-                            f"Errors occurred during delete: {json.dumps(errors, indent=4)}"
-                        )
-                    logger.debug(json.dumps(deleted, indent=4))
-                logger.info(f"Deleted objects for {bucket_name}")
-            except ClientError as ce:
-                logger.error(f"CLIENT ERROR during deleting objects: {ce}")
-            except Exception as e:
-                logger.error(f"Unable to delete objects: {e}")
+            logger.info(f"Deleted {total_deleted} objects from {bucket_name}")
+        except ClientError as ce:
+            logger.error(f"CLIENT ERROR during deleting objects: {ce}")
+        except Exception as e:
+            logger.error(f"Unable to delete objects: {e}")
 
     def delete_bucket(self, bucket_name):
         """
