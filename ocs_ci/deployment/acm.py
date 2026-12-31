@@ -309,7 +309,20 @@ class Submariner(object):
         """
         This is a prereq for downstream unreleased submariner
 
+        Returns:
+            bool: True if IDMS was newly applied, False if already present (skipped)
         """
+        idms_obj = ocp.OCP(
+            kind=constants.IMAGEDIGESTMIRRORSET, resource_name="brew-registry"
+        )
+        if idms_obj.check_resource_existence(
+            timeout=10, should_exist=True, resource_name="brew-registry"
+        ):
+            logger.info(
+                "ImageDigestMirrorSet 'brew-registry' already present, waiting for MCP readiness"
+            )
+            wait_for_machineconfigpool_status(node_type="all")
+            return False
         idms_data = templating.load_yaml(constants.SUBMARINER_DOWNSTREAM_BREW_IDMS)
         idms_data_yaml = tempfile.NamedTemporaryFile(
             mode="w+", prefix="acm_idms", delete=False
@@ -317,6 +330,7 @@ class Submariner(object):
         templating.dump_data_to_temp_yaml(idms_data, idms_data_yaml.name)
         run_cmd(f"oc apply -f {idms_data_yaml.name}", timeout=300)
         wait_for_machineconfigpool_status(node_type="all")
+        return True
 
     def download_binary(self):
         if self.source == "upstream":
