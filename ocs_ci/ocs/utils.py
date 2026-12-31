@@ -37,7 +37,7 @@ from ocs_ci.ocs.ocp import OCP, get_images
 from ocs_ci.ocs.openstack import CephVMNode
 from ocs_ci.ocs.parallel import parallel
 from ocs_ci.ocs.resources.ocs import OCS
-from ocs_ci.utility import templating, version
+from ocs_ci.utility import phased_gates, templating, version
 from ocs_ci.utility.prometheus import PrometheusAPI
 from ocs_ci.utility.retry import retry
 from ocs_ci.utility.utils import (
@@ -952,6 +952,7 @@ def run_must_gather(
     timeout=defaults.MUST_GATHER_TIMEOUT,
     mg_options=None,
     since_time=None,
+    run_phased_gates=False,
 ):
     """
     Runs the must-gather tool against the cluster
@@ -970,6 +971,9 @@ def run_must_gather(
         timeout (int): Max timeout to wait for MG to complete before aborting the MG execution.
         mg_options (str): Options of must gather command For example "--host_network=True"
         since_time (str): Only return logs after a specific date (RFC3339). For example "2024-01-15T10:30:00Z"
+        run_phased_gates (bool): True to run the optional Phased Gates ODF rules against the collected
+            must-gather (before it is packed). It is best effort, it never fails the must-gather collection
+            and does nothing when the Phased Gates are not available. See ocs_ci.utility.phased_gates.
 
     Returns:
         mg_output (str): must-gather cli output
@@ -1027,6 +1031,15 @@ def run_must_gather(
         if mg_output:
             log.error(f"Must-Gather Output: {mg_output}")
         export_mg_pods_logs(log_dir_path=log_dir_path)
+
+    if run_phased_gates:
+        # Must run before the packing, which might delete the must-gather directory.
+        # The function never raises.
+        phased_gates.run_phased_gates_odf(
+            log_dir_path,
+            os.path.join(os.path.dirname(log_dir_path), phased_gates.REPORT_DIR_NAME),
+            cluster_name=cluster_config.ENV_DATA.get("cluster_name"),
+        )
 
     if config.REPORTING.get("tarball_mg_logs"):
         tarball_path = f"{log_dir_path}.tar.gz"
@@ -1336,6 +1349,7 @@ def _collect_ocs_logs(
             timeout=timeout,
             mg_options=mg_options,
             since_time=since_time,
+            run_phased_gates=True,
         )
         mg_collected_types.add("ocs")
         if (

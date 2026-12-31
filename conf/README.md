@@ -233,6 +233,24 @@ Reporting related config. (Do not store secret data in the repository!).
 * `backup_assignee` - Backup assignee name to be added as an attribute in ReportPortal. This allows filtering runs by the backup assignee in RP
 * `tarball_mg_logs` - pack MG files to tarball
 * `delete_packed_mg_logs` - applicable only if `tarball_mg_logs` is True, delete the individual MG files in case they were successfully packed
+* `phased_gates` - Subsection for the optional run of the Red Hat internal
+  [Phased Gates](https://gitlab.cee.redhat.com/support-insights/phased-gates)
+  ODF rules against the ODF must-gather. The rules are executed right after the
+  ODF must-gather is collected (before it is packed to tarball) and the reports
+  are stored in the `phased_gates` directory next to the must-gather. It is
+  best effort only: if the Phased Gates are not available or anything fails, a
+  message is logged and the execution continues. The Phased Gates are not
+  an ocs-ci dependency (the repository is reachable only from the Red Hat
+  network), they have to be cloned to `external/phased-gates` together with
+  a virtual environment in `external/phased-gates/venv` with its requirements
+  installed (the ocs4-jenkins pipelines do that automatically).
+    * `enabled` - Run the Phased Gates after the ODF must-gather collection (Default: true). Does
+      nothing if the Phased Gates are not installed.
+    * `print_summary` - Log the short summary (counts of results, warnings and failures) of the Phased Gates
+      run (Default: true)
+    * `path` - Location of the Phased Gates checkout (Default: empty, which means `external/phased-gates`)
+    * `insights_cmd` - Path to the `insights` executable (Default: empty, which means `<path>/venv/bin/insights`)
+    * `timeout` - Timeout in seconds for each `insights run` execution (Default: 300)
 
 #### ENV_DATA
 

@@ -189,6 +189,20 @@ REPORTING:
   max_mg_fail_attempts: 3
   tarball_mg_logs: true
   delete_packed_mg_logs: true
+  # Optional run of the Red Hat internal Phased Gates ODF rules against the ODF
+  # must-gather (before it is packed). It is best effort and it does nothing
+  # unless the phased-gates repository (with its venv) is checked out in
+  # external/phased-gates, see ocs_ci/utility/phased_gates.py.
+  phased_gates:
+    enabled: true
+    # Log the short summary (counts of results, warnings and failures)
+    print_summary: true
+    # Checkout location, default is external/phased-gates
+    path: ""
+    # insights executable, default is <path>/venv/bin/insights
+    insights_cmd: ""
+    # Timeout in seconds for each insights run
+    timeout: 300
 
 # This is the default information about environment.
 ENV_DATA:
