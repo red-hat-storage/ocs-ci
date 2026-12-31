@@ -1,29 +1,83 @@
 import base64
 import logging
 import re
+import time
+from datetime import datetime, timezone
 
 import pytest
 
 from ocs_ci.framework import config
 from ocs_ci.framework.pytest_customization.marks import (
+    jira,
     mcg,
     red_squad,
     runs_on_provider,
+    skipif_noobaa_external_pgsql,
     tier2,
+    polarion_id,
+    vsphere_platform_required,
 )
 from ocs_ci.framework.testlib import MCGTest
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import TimeoutExpiredError
+from ocs_ci.ocs.bucket_utils import (
+    rm_object_recursive,
+    write_random_test_objects_to_bucket,
+)
+from ocs_ci.ocs.cluster import get_percent_used_capacity
+from ocs_ci.ocs.exceptions import (
+    CommandFailed,
+    ResourceNotFoundError,
+    TimeoutExpiredError,
+)
 from ocs_ci.ocs.ocp import OCP
 from ocs_ci.ocs.resources.pod import (
     get_noobaa_bg_workers_pods,
     get_noobaa_core_pods,
     get_noobaa_db_pod,
+    get_pod_ip,
     get_pod_logs,
 )
-from ocs_ci.utility.utils import TimeoutSampler
+from ocs_ci.utility.utils import (
+    TimeoutSampler,
+    exec_nb_db_query,
+    get_primary_nb_db_pod,
+)
 
 logger = logging.getLogger(__name__)
+
+# Runtime log module names for the reclaimer/cleaner background workers. From
+# ODF 5.1 these run in the dedicated noobaa-bg-workers pod, not noobaa-core.
+NOOBAA_RECLAIMER_RUNTIME_WORKERS = (
+    "objects_reclaimer",
+    "buckets_reclaimer",
+    "lifecycle_reclaimer",
+    "agent_blocks_reclaimer",
+    "db_cleaner",
+)
+NOOBAA_RECLAIMER_LOG_REGEX = (
+    r"core\.server\.bg_services\.("
+    + "|".join(NOOBAA_RECLAIMER_RUNTIME_WORKERS)
+    + r")::"
+)
+# Reclaimers that must demonstrably resume after a CNPG failover. Kept narrow
+# (and excluding the slow db_cleaner cycle) so the DB-HA resume assertion is
+# meaningful in a short window; agent_blocks_reclaimer is the direct
+# DFBUGS-13730 signal (it was the worker that hung on the in-flight query).
+DFBUGS_13730_REQUIRED_RECLAIMERS = (
+    "objects_reclaimer",
+    "agent_blocks_reclaimer",
+)
+# Counts deleted-but-not-reclaimed objectmds rows for a single bucket.
+NOOBAA_RECLAIM_BACKLOG_SQL = (
+    "SELECT count(*) FROM objectmds "
+    "WHERE data ? 'deleted' AND NOT (data ? 'reclaimed') "
+    "AND data->>'bucket' = "
+    "(SELECT _id FROM buckets WHERE data->>'name' = '{bucket}' LIMIT 1);"
+)
+# Counts connections on the current primary coming from a given client IP.
+PG_STAT_ACTIVITY_FROM_IP_SQL = (
+    "SELECT count(*) FROM pg_stat_activity WHERE client_addr = '{ip}';"
+)
 
 
 @mcg
@@ -364,4 +418,559 @@ class TestNoobaaBgWorkersPod(MCGTest):
             dbname,
             host,
             int(str(system_rows).strip()),
+        )
+
+
+@mcg
+@red_squad
+@runs_on_provider
+@skipif_noobaa_external_pgsql
+class TestNoobaaBgWorkersReclaim(MCGTest):
+    """
+    Delete/reclaim coverage for the noobaa-bg-workers reclaim pipeline (ODF 5.1+).
+
+    From ODF 5.1 the reclaimer/cleaner workers (objects_reclaimer,
+    buckets_reclaimer, lifecycle_reclaimer, agent_blocks_reclaimer, db_cleaner)
+    run in the dedicated noobaa-bg-workers statefulset instead of noobaa-core.
+    This suite builds a delete/reclaim backlog by churning objects and proves the
+    workers drain it - both under steady state and across a CNPG DB failover.
+    """
+
+    @pytest.fixture(scope="class", autouse=True)
+    def shorten_reclaimer_cycles(self, add_env_vars_to_noobaa_config_class):
+        """
+        Speed up the reclaimer/cleaner cycles so a backlog builds and drains
+        within the test (and so a post-failover stall is observable quickly).
+        The knob lives on the shared noobaa-config ConfigMap, which reaches the
+        workers wherever they run (bg-workers pod in 5.1+).
+
+        Class-scoped and autoused so it applies to every test in the suite
+        without being wired in explicitly, consistent with other MCG suites
+        (e.g. test_object_expiration.py).
+        """
+        add_env_vars_to_noobaa_config_class(
+            [
+                (constants.OBJECT_RECLAIMER_INTERVAL, 10 * 1000),
+                (constants.DB_CLEANER_INTERVAL, 5 * 60 * 1000),
+            ]
+        )
+
+    # ------------------------------------------------------------------ #
+    # Shared helpers
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _bg_workers_pod(namespace=None):
+        """Return the single noobaa-bg-workers pod (asserting there is one)."""
+        namespace = namespace or config.ENV_DATA["cluster_namespace"]
+        bg_pods = get_noobaa_bg_workers_pods(namespace=namespace)
+        assert len(bg_pods) == 1, (
+            f"Expected exactly one noobaa-bg-workers pod, found {len(bg_pods)}: "
+            f"{[p.name for p in bg_pods]}"
+        )
+        return bg_pods[0]
+
+    @staticmethod
+    def _primary_scalar_sql(sql):
+        """
+        Run a scalar (single-count) SQL query on the current CNPG primary DB.
+
+        Args:
+            sql (str): A query that returns exactly one row with one value,
+                e.g. a ``SELECT count(*) ...``.
+
+        Returns:
+            int: The single integer value returned by the query (0 if the
+                query yields no rows).
+
+        This reuses ``exec_nb_db_query`` (rather than a bespoke psql invocation)
+        so there is a single place that resolves the primary dynamically - which
+        keeps it working across a failover - and talks to the DB. The only
+        reason for the thin wrapper is that ``exec_nb_db_query`` returns a list
+        of row strings, while every caller here wants one integer count.
+        """
+        rows = exec_nb_db_query(sql)
+        return int(rows[0].strip()) if rows else 0
+
+    def _reclaim_backlog(self, bucket_name):
+        """
+        Count deleted-but-not-reclaimed objectmds rows for a single bucket.
+
+        Scoped to the test bucket so unrelated churn on a shared/parallel
+        cluster cannot pollute the count. Resolves the primary dynamically, so
+        it keeps working across a failover.
+        """
+        return self._primary_scalar_sql(
+            NOOBAA_RECLAIM_BACKLOG_SQL.format(bucket=bucket_name)
+        )
+
+    @staticmethod
+    def _churn_batch(io_pod, bucket, origin_dir, prefix, amount, bs, mcg_obj):
+        """Write a batch of objects then recursively delete them (one churn cycle)."""
+        # Write each batch to its own local sub-directory. sync_object_directory
+        # syncs the whole file_dir, so a shared origin_dir would re-upload every
+        # previous batch under the new prefix - inflating the real churn/capacity
+        # pressure far beyond what the test reports.
+        write_random_test_objects_to_bucket(
+            io_pod,
+            bucket,
+            f"{origin_dir}/{prefix}",
+            amount=amount,
+            pattern=f"{prefix}-",
+            prefix=prefix,
+            bs=bs,
+            mcg_obj=mcg_obj,
+        )
+        rm_object_recursive(io_pod, bucket, mcg_obj, prefix=prefix)
+
+    @staticmethod
+    def _reclaimers_active_since(bg_pod_name, namespace, since=None, since_time=None):
+        """Set of reclaimer workers that logged activity within the window.
+
+        ``since`` is a relative duration (e.g. "120s"); ``since_time`` is a fixed
+        RFC3339 boundary. Prefer ``since_time`` around a failover so the window
+        does not reach back before the kill.
+        """
+        regex = re.compile(NOOBAA_RECLAIMER_LOG_REGEX)
+        bg_log = get_pod_logs(
+            pod_name=bg_pod_name,
+            container=constants.NOOBAA_BG_WORKERS_CONTAINER,
+            namespace=namespace,
+            since=since,
+            since_time=since_time,
+        )
+        return set(regex.findall(bg_log))
+
+    @staticmethod
+    def _assert_no_reclaimer_errors(
+        bg_pod_name, namespace, since=None, since_time=None
+    ):
+        """Fail if the bg-workers log shows reclaimer errors or missing frags."""
+        regex = re.compile(NOOBAA_RECLAIMER_LOG_REGEX)
+        bg_log = get_pod_logs(
+            pod_name=bg_pod_name,
+            container=constants.NOOBAA_BG_WORKERS_CONTAINER,
+            namespace=namespace,
+            since=since,
+            since_time=since_time,
+        )
+        reclaimer_errors = [
+            ln
+            for ln in bg_log.splitlines()
+            if regex.search(ln)
+            and any(tok in ln.upper() for tok in ("ERROR", "FAILED", "EXCEPTION"))
+        ]
+        assert not reclaimer_errors, (
+            f"Found {len(reclaimer_errors)} reclaimer error line(s) in "
+            f"{bg_pod_name}. Sample: {reclaimer_errors[:3]}"
+        )
+        frags = [ln for ln in bg_log.splitlines() if "missing data frags" in ln]
+        assert not frags, (
+            f"Found 'missing data frags' in {bg_pod_name} during reclaim: "
+            f"{frags[:3]}"
+        )
+
+    def _wait_for_capacity_drain(self, target_pct, timeout, poll, bucket_name):
+        """Wait until Ceph raw-used % drops to target (reclaimer freeing space)."""
+        try:
+            for used_pct in TimeoutSampler(
+                timeout=timeout, sleep=poll, func=get_percent_used_capacity
+            ):
+                logger.info(
+                    "pacing: raw-used=%.1f%% (target <= %.1f%%) backlog=%d",
+                    used_pct,
+                    target_pct,
+                    self._reclaim_backlog(bucket_name),
+                )
+                if used_pct <= target_pct:
+                    return
+        except TimeoutExpiredError:
+            logger.warning(
+                "Capacity did not drain to %.1f%% within %ss; continuing",
+                target_pct,
+                timeout,
+            )
+
+    def _wait_for_backlog_drain(self, bucket, baseline, timeout, poll, err_msg):
+        """Wait until the bucket-scoped reclaim backlog drains to <= baseline."""
+        try:
+            for backlog in TimeoutSampler(timeout, poll, self._reclaim_backlog, bucket):
+                logger.info("  backlog=%d (baseline=%d)", backlog, baseline)
+                if backlog <= baseline:
+                    return
+        except TimeoutExpiredError:
+            raise AssertionError(err_msg)
+
+    # ------------------------------------------------------------------ #
+    # Tests
+    # ------------------------------------------------------------------ #
+    @tier2
+    @vsphere_platform_required
+    @polarion_id("OCS-8509")
+    def test_object_reclaim_backlog(
+        self,
+        mcg_obj,
+        bucket_factory,
+        awscli_pod_session,
+        test_directory_setup,
+    ):
+        """
+        Churn objects to build a delete/reclaim backlog and prove the
+        noobaa-bg-workers reclaimers drain it (ODF 5.1+).
+
+        Restricted to vSphere: the churn is paced against the Ceph raw-used
+        ratio (``get_percent_used_capacity``), which assumes an internal-mode
+        Ceph-backed deployment.
+
+        1. Create the churn bucket and record its (zero) scoped backlog baseline.
+        2. Churn: for each batch, write OBJECTS_PER_BATCH small objects then
+           recursively delete them, pacing against Ceph capacity, until
+           NUM_BATCHES batches are done. Track the peak bucket-scoped backlog
+           and assert it actually grew (so a vacuous no-backlog pass can't
+           happen).
+        3. Confirm the reclaimer/cleaner workers are active in the
+           noobaa-bg-workers pod.
+        4. Wait for the bucket-scoped delete/reclaim backlog to drain.
+        5. Confirm the bg-workers log shows no reclaimer errors / missing frags.
+        """
+        OBJECTS_PER_BATCH = 500
+        NUM_BATCHES = 4
+        CHURN_OBJECT_SIZE = "1M"
+        PAUSE_PCT = 70.0
+        RESUME_PCT = 60.0
+        MAX_PCT = 80.0
+        DRAIN_TIMEOUT = 2400
+        DRAIN_POLL = 30
+        PACE_DRAIN_TIMEOUT = 1200
+
+        namespace = config.ENV_DATA["cluster_namespace"]
+        bg_pod = self._bg_workers_pod(namespace)
+
+        # --- Step 1: baseline ---------------------------------------------
+        baseline_pct = get_percent_used_capacity()
+        bucket = bucket_factory(amount=1, interface="OC")[0].name
+        baseline_backlog = self._reclaim_backlog(bucket)
+        logger.info(
+            "Step 1 baseline: raw-used=%.1f%%, bucket=%s, scoped backlog=%d",
+            baseline_pct,
+            bucket,
+            baseline_backlog,
+        )
+
+        # --- Step 2: cumulative churn (add batch -> delete batch) ----------
+        total_churned = 0
+        peak_backlog = baseline_backlog
+        for batch in range(NUM_BATCHES):
+            used_pct = get_percent_used_capacity()
+            assert used_pct < MAX_PCT, (
+                f"Ceph raw-used {used_pct:.1f}% exceeded MAX {MAX_PCT}% - "
+                "reclaimer is not keeping up with churn; aborting to protect "
+                "the cluster"
+            )
+            if used_pct > PAUSE_PCT:
+                logger.info(
+                    "raw-used=%.1f%% > %.1f%%: pausing churn for reclaimer drain",
+                    used_pct,
+                    PAUSE_PCT,
+                )
+                self._wait_for_capacity_drain(
+                    RESUME_PCT, PACE_DRAIN_TIMEOUT, DRAIN_POLL, bucket
+                )
+
+            self._churn_batch(
+                awscli_pod_session,
+                bucket,
+                test_directory_setup.origin_dir,
+                prefix=f"churn-b{batch:03d}",
+                amount=OBJECTS_PER_BATCH,
+                bs=CHURN_OBJECT_SIZE,
+                mcg_obj=mcg_obj,
+            )
+            total_churned += OBJECTS_PER_BATCH
+            backlog_now = self._reclaim_backlog(bucket)
+            peak_backlog = max(peak_backlog, backlog_now)
+            logger.info(
+                "Step 2 batch %d/%d done: churned=%d objects, raw-used=%.1f%%, "
+                "backlog=%d",
+                batch + 1,
+                NUM_BATCHES,
+                total_churned,
+                get_percent_used_capacity(),
+                backlog_now,
+            )
+
+        # The test is only meaningful if a real backlog accumulated for the
+        # reclaimer to process - otherwise a "drained" result is vacuous.
+        assert peak_backlog >= baseline_backlog + OBJECTS_PER_BATCH, (
+            f"Churn did not build a meaningful reclaim backlog (peak="
+            f"{peak_backlog}, baseline={baseline_backlog}); the reclaim drain "
+            "below would be vacuous. Increase churn or check object deletion."
+        )
+        logger.info("Step 2 passed: peak scoped backlog reached %d", peak_backlog)
+
+        # --- Step 3: reclaimers are active in the bg-workers pod -----------
+        active_workers = self._reclaimers_active_since(bg_pod.name, namespace)
+        logger.info(
+            "Step 3 active reclaimer/cleaner workers: %s", sorted(active_workers)
+        )
+        assert "objects_reclaimer" in active_workers, (
+            "objects_reclaimer did not run in the noobaa-bg-workers pod during "
+            f"the churn - reclaim backlog would never drain. Active: {active_workers}"
+        )
+
+        # --- Step 4: backlog drains ---------------------------------------
+        logger.info("Step 4: waiting for delete/reclaim backlog to drain")
+        self._wait_for_backlog_drain(
+            bucket,
+            baseline_backlog,
+            DRAIN_TIMEOUT,
+            DRAIN_POLL,
+            err_msg=(
+                f"Delete/reclaim backlog did not drain to <= baseline "
+                f"({baseline_backlog}) within {DRAIN_TIMEOUT}s after churning "
+                f"{total_churned} objects - the bg-workers reclaimer is not "
+                "clearing the backlog"
+            ),
+        )
+        logger.info("Step 4 passed: backlog drained to baseline")
+
+        # --- Step 5: no reclaimer errors in the bg-workers pod ------------
+        self._assert_no_reclaimer_errors(bg_pod.name, namespace)
+        logger.info(
+            "Step 5 passed: churned %d objects, backlog drained in bg-workers, "
+            "no reclaimer errors",
+            total_churned,
+        )
+
+    @tier2
+    @jira("DFBUGS-13730")
+    @polarion_id("OCS-8515")
+    def test_bg_worker_reclaim_survives_db_failover(
+        self,
+        mcg_obj,
+        bucket_factory,
+        awscli_pod_session,
+        test_directory_setup,
+    ):
+        """
+        Fail the CNPG primary while a delete/reclaim backlog is draining and
+        prove the bg-workers reclaim pipeline survives the failover (DFBUGS-13730).
+
+        Regression test for DFBUGS-13730: when the CNPG primary of
+        noobaa-db-pg-cluster fails over while the reclaim pipeline has a DB query
+        in flight, agent_blocks_reclaimer could hang on that query (no
+        application-level statement timeout) and stall for ~16 min, freezing
+        datablock reclaim with no crash and no alert.
+
+        1. Build a steady delete/reclaim backlog by churning objects; confirm the
+           reclaimers are active and that reclaim work is still pending at the
+           failure boundary (so the failover actually hits in-flight reclaim).
+        2. Record pre-failover state (primary pod, bg-workers restartCount,
+           bg-workers pod IP) and force-delete the CNPG primary pod.
+        3. Wait for CNPG to promote a new primary.
+        4. Assert the bg-workers pod resumes:
+           - pg_stat_activity re-establishes from the bg-workers pod IP on the
+             new primary,
+           - the required reclaimer workers (incl. agent_blocks_reclaimer) resume
+             logging within RECONNECT_TIMEOUT (catches the DFBUGS-13730 stall).
+        5. Assert reclaim totals stay consistent and the worker survived in place:
+           the backlog drains to baseline (nothing lost) with no reclaimer errors
+           / missing frags (nothing reclaimed twice), and the bg-workers pod never
+           restarted/was recreated at any point during recovery.
+        """
+        OBJECTS_PER_BATCH = 400
+        NUM_BATCHES = 3
+        CHURN_OBJECT_SIZE = "256K"
+        # New primary must be promoted within this window after the kill.
+        PROMOTION_TIMEOUT = 300
+        # bg-workers must reconnect + resume all reclaimers within this window.
+        # Deliberately far below the ~16 min DFBUGS-13730 stall so a regression
+        # fails here instead of silently self-healing via a kernel TCP timeout.
+        RECONNECT_TIMEOUT = 360
+        RECONNECT_POLL = 20
+        DRAIN_TIMEOUT = 1200
+        DRAIN_POLL = 30
+
+        namespace = config.ENV_DATA["cluster_namespace"]
+        bg_pod = self._bg_workers_pod(namespace)
+        bg_ip = get_pod_ip(bg_pod)
+        logger.info("bg-workers pod=%s ip=%s", bg_pod.name, bg_ip)
+
+        # --- Step 1: build a steady delete/reclaim backlog -----------------
+        bucket = bucket_factory(amount=1, interface="OC")[0].name
+        baseline_backlog = self._reclaim_backlog(bucket)
+        for batch in range(NUM_BATCHES):
+            self._churn_batch(
+                awscli_pod_session,
+                bucket,
+                test_directory_setup.origin_dir,
+                prefix=f"churn-b{batch:03d}",
+                amount=OBJECTS_PER_BATCH,
+                bs=CHURN_OBJECT_SIZE,
+                mcg_obj=mcg_obj,
+            )
+        active = self._reclaimers_active_since(bg_pod.name, namespace, since="120s")
+        assert "objects_reclaimer" in active, (
+            "Reclaimers were not active in the bg-workers pod before the "
+            f"failover; backlog would never drain. Active: {sorted(active)}"
+        )
+        # DFBUGS-13730 only triggers if reclaim work is in flight when the
+        # primary dies. A historical peak isn't enough - the backlog may have
+        # drained again by kill time, making the failover check vacuous. Sample
+        # the live backlog at the failure boundary and require pending work.
+        pending_backlog = self._reclaim_backlog(bucket)
+        assert pending_backlog > baseline_backlog, (
+            f"No reclaim work was pending at the failure boundary (backlog="
+            f"{pending_backlog}, baseline={baseline_backlog}); the failover "
+            "check would be vacuous. The churn drained before the kill - "
+            "increase churn volume (OBJECTS_PER_BATCH/NUM_BATCHES)."
+        )
+        logger.info(
+            "Step 1: %d reclaim rows pending at failure boundary, "
+            "active reclaimers=%s",
+            pending_backlog,
+            sorted(active),
+        )
+
+        # --- Step 2: fail the CNPG primary --------------------------------
+        old_primary = get_primary_nb_db_pod()
+        pre_restarts = self._bg_restart_count()
+        logger.info(
+            "Step 2: failing primary=%s (bg restarts=%d)",
+            old_primary.name,
+            pre_restarts,
+        )
+        # Fixed RFC3339 boundary so post-failover log scans start exactly at the
+        # kill and never reach back to pre-kill reclaimer activity/errors.
+        failover_since_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        failover_t0 = time.time()
+        OCP(kind=constants.POD, namespace=namespace).delete(
+            resource_name=old_primary.name, wait=False, force=True
+        )
+
+        # --- Step 3: wait for a new primary to be promoted ----------------
+        new_primary = None
+        try:
+            for primary in TimeoutSampler(PROMOTION_TIMEOUT, 10, get_primary_nb_db_pod):
+                if primary is not None and primary.name != old_primary.name:
+                    new_primary = primary
+                    logger.info(
+                        "Step 3: promoted new primary=%s in %.0fs",
+                        new_primary.name,
+                        time.time() - failover_t0,
+                    )
+                    break
+        except (TimeoutExpiredError, ResourceNotFoundError, CommandFailed):
+            raise AssertionError(
+                f"CNPG did not promote a new primary (was {old_primary.name}) "
+                f"within {PROMOTION_TIMEOUT}s after the failover"
+            )
+
+        # --- Step 4: bg-workers reconnects and resumes --------------------
+        # Within RECONNECT_TIMEOUT: pg_stat_activity re-establishes from the
+        # worker IP AND the required reclaimers resume logging.
+        # agent_blocks_reclaimer resuming here is the direct DFBUGS-13730 signal.
+        # (The no-crash-loop / restartCount check is deferred to the end of
+        # recovery - see Step 5 - so a restart at any point during reconnect or
+        # drain is caught, not just one that happened before this probe.)
+        expected_workers = set(DFBUGS_13730_REQUIRED_RECLAIMERS)
+        reconnected = False
+        resumed = set()
+        try:
+            for _ in TimeoutSampler(RECONNECT_TIMEOUT, RECONNECT_POLL, lambda: True):
+                # The DB is briefly unavailable right after the kill; treat
+                # transient query failures as "not yet reconnected" and keep
+                # retrying within RECONNECT_TIMEOUT rather than aborting.
+                try:
+                    if not reconnected:
+                        conns = self._primary_scalar_sql(
+                            PG_STAT_ACTIVITY_FROM_IP_SQL.format(ip=bg_ip)
+                        )
+                        reconnected = conns > 0
+                    resumed = self._reclaimers_active_since(
+                        bg_pod.name, namespace, since_time=failover_since_time
+                    )
+                except (CommandFailed, ResourceNotFoundError) as ex:
+                    logger.info("reconnect poll: transient failure, retrying: %s", ex)
+                    continue
+                logger.info(
+                    "reconnect poll: pg_stat_activity_from_worker=%s resumed=%s",
+                    reconnected,
+                    sorted(resumed),
+                )
+                if reconnected and expected_workers.issubset(resumed):
+                    break
+        except TimeoutExpiredError:
+            pass
+        assert reconnected, (
+            "pg_stat_activity shows no connection from the bg-workers pod IP "
+            f"{bg_ip} on the new primary {new_primary.name} within "
+            f"{RECONNECT_TIMEOUT}s - worker did not reconnect"
+        )
+        missing = expected_workers - resumed
+        assert not missing, (
+            f"Reclaimer worker(s) did not resume within {RECONNECT_TIMEOUT}s "
+            f"after the failover: {sorted(missing)} (DFBUGS-13730). "
+            f"Resumed: {sorted(resumed)}"
+        )
+        logger.info("Step 4: bg-workers reconnected and required reclaimers resumed")
+
+        # --- Step 5: reclaim totals consistent (nothing lost / doubled) ---
+        self._wait_for_backlog_drain(
+            bucket,
+            baseline_backlog,
+            DRAIN_TIMEOUT,
+            DRAIN_POLL,
+            err_msg=(
+                f"Reclaim backlog did not drain to <= baseline ({baseline_backlog}) "
+                f"within {DRAIN_TIMEOUT}s after the failover - reclaim did not fully "
+                "resume"
+            ),
+        )
+        self._assert_no_reclaimer_errors(
+            bg_pod.name, namespace, since_time=failover_since_time
+        )
+
+        # No crash loop - checked only now, after reconnect and drain, so a
+        # restart at any point during recovery is caught. restartCount is
+        # cumulative, and asserting against the pre-failover pod identity means a
+        # recreated pod (whose counter resets to 0) can't masquerade as "never
+        # restarted".
+        post_restarts = self._bg_restart_count(expected_pod_name=bg_pod.name)
+        assert post_restarts == pre_restarts, (
+            "noobaa-bg-workers restarted during the DB failover "
+            f"(restartCount {pre_restarts} -> {post_restarts}); it must reconnect "
+            "in place, not crash-loop"
+        )
+        logger.info(
+            "Step 5: backlog drained to baseline with no reclaimer errors and no "
+            "worker restart - reclaim totals consistent across the DB failover"
+        )
+
+    def _bg_restart_count(self, expected_pod_name=None):
+        """
+        Current restartCount of the (single) noobaa-bg-workers pod.
+
+        Args:
+            expected_pod_name (str, optional): If given, assert the current pod
+                still has this identity before reading the counter. A pod that
+                was recreated (rather than reconnecting in place) gets a fresh
+                restartCount of 0, which would otherwise mask a crash during a
+                failover.
+
+        Returns:
+            int: The container's restartCount.
+        """
+        bg_pod = self._bg_workers_pod()
+        if expected_pod_name is not None:
+            assert bg_pod.name == expected_pod_name, (
+                "noobaa-bg-workers pod identity changed during the failover "
+                f"({expected_pod_name} -> {bg_pod.name}); it must reconnect in "
+                "place, not be recreated"
+            )
+        for cs in bg_pod.get().get("status", {}).get("containerStatuses", []):
+            if cs["name"] == constants.NOOBAA_BG_WORKERS_CONTAINER:
+                return cs["restartCount"]
+        raise AssertionError(
+            f"{constants.NOOBAA_BG_WORKERS_CONTAINER} container not found in "
+            f"{bg_pod.name}"
         )
