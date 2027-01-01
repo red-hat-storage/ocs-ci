@@ -220,7 +220,7 @@ class TestFailoverAndRelocate:
                 failover_relocate_ui(
                     acm_obj,
                     scheduling_interval=scheduling_interval,
-                    workload_to_move=f"{wl.workload_name}-1",
+                    workload_to_move=wl.workload_namespace,
                     policy_name=wl.dr_policy_name,
                     failover_or_preferred_cluster=secondary_cluster_name,
                     workload_type=wl.workload_type,
@@ -341,7 +341,7 @@ class TestFailoverAndRelocate:
                 failover_relocate_ui(
                     acm_obj,
                     scheduling_interval=scheduling_interval,
-                    workload_to_move=f"{wl.workload_name}-1",
+                    workload_to_move=wl.workload_namespace,
                     policy_name=wl.dr_policy_name,
                     failover_or_preferred_cluster=primary_cluster_name,
                     action=constants.ACTION_RELOCATE,
