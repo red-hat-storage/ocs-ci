@@ -660,7 +660,8 @@ mcg_stores = {
     ),
     "store_dropdown_option": (
         "//ul[contains(@class, 'c-dropdown__menu')]//a[normalize-space()='{value}'] | "
-        "//ul[contains(@class, 'c-menu__list')]//button[@id='{value}']",
+        "//ul[contains(@class, 'c-menu__list')]//button[@id='{value}' "
+        "or @id='select-typeahead-{value}']",
         By.XPATH,
     ),
     "store_secret_option": ("//*[contains(text(), '{}')]", By.XPATH),
