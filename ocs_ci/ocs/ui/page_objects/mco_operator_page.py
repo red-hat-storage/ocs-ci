@@ -70,7 +70,7 @@ class MCOOperatorPage(AcmPageNavigator):
         except TimeoutException:
             logger.error(
                 "MCO operator with expected name "
-                "'DF Multicluster Orchestrator' "
+                "'DR Multicluster Orchestrator' "
                 "not found in Installed Operators"
             )
             self.take_screenshot()
@@ -80,7 +80,7 @@ class MCOOperatorPage(AcmPageNavigator):
                     "Operator still displays old name "
                     "'ODF Multicluster Orchestrator' "
                     "instead of rebranded name "
-                    "'DF Multicluster Orchestrator'"
+                    "'DR Multicluster Orchestrator'"
                 )
             raise AssertionError(
                 "MCO operator not found in Installed Operators "

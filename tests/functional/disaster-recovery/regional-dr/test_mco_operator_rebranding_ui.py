@@ -3,7 +3,7 @@ UI Test Case for MCO Operator Rebranding Validation
 
 This test validates the rebranding of the Multicluster Orchestrator
 (MCO) operator from "ODF MCO" to the vendor-neutral
-"DF Multicluster Orchestrator".
+"DR Multicluster Orchestrator".
 
 Test ID: MCO-UI-001 (from RHSTOR-8246 test plan)
 """
@@ -32,7 +32,7 @@ class TestMCOOperatorRebrandingUI:
     Test class for MCO operator rebranding validation on hub cluster UI
 
     This test validates that the MCO operator is displayed with the
-    correct rebranded name "DF Multicluster Orchestrator" instead of
+    correct rebranded name "DR Multicluster Orchestrator" instead of
     "ODF MCO".
     """
 
@@ -43,7 +43,7 @@ class TestMCOOperatorRebrandingUI:
         in OperatorHub
 
         This test validates:
-        1. Operator name is "DF Multicluster Orchestrator"
+        1. Operator name is "DR Multicluster Orchestrator"
         2. Provider is "Red Hat"
         3. Description is vendor-neutral (no ODF-specific branding)
         4. Operator is in installed state
@@ -54,7 +54,7 @@ class TestMCOOperatorRebrandingUI:
         """
         logger.test_step("Navigate to Installed Operators page on hub cluster")
 
-        expected_operator_name = "DF Multicluster Orchestrator"
+        expected_operator_name = "DR Multicluster Orchestrator"
         expected_provider = "Red Hat"
         expected_description_keywords = [
             "Orchestrator for Data Foundation",

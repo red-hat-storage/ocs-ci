@@ -423,11 +423,11 @@ deployment_4_22 = {
     ),
     # MCO operator locators for rebranding validation
     "mco_search_operators": (
-        "//input[@data-test='name-filter-input']",
-        By.XPATH,
+        'input[data-test-id="item-filter"]',
+        By.CSS_SELECTOR,
     ),
     "mco_operator_row": (
-        "//a[@data-test-operator-row='DF Multicluster Orchestrator']",
+        "//a[@data-test-operator-row='DR Multicluster Orchestrator']",
         By.XPATH,
     ),
     "mco_operator_row_old_name": (
