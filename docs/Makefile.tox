@@ -12,12 +12,12 @@ BUILDDIR      = _build
 help:
 	@$(SPHINXBUILD) -M help "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) $(O)
 
-.PHONY: help Makefile
+.PHONY: help Makefile Makefile.tox html
 
-# Catch-all target: route all unknown targets to Sphinx using the new
-# "make mode" option.  $(O) is meant as a shortcut for $(SPHINXOPTS).
+# Explicit html target (avoid `%: Makefile.tox` circular dependency when this
+# file is passed as -f Makefile.tox).
 # -q: quiet mode (only show warnings and errors)
 # -W: treat warnings as errors
 # -E: don't use a saved environment, always read all files
-%: Makefile.tox
-	@$(SPHINXBUILD) -M $@ "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) -q -W -E $(O)
+html:
+	@$(SPHINXBUILD) -M html "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) -q -W -E $(O)

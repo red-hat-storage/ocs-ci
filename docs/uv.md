@@ -44,3 +44,27 @@ uv run vsphere-cleanup --help
 Now that uv is handling the project dependencies, when adding or updating dependencies we will want to do so through uv. This is to ensure that our files get updated properly, as well as ensure we are using compatible versions.
 
 For in depth information on adding, removing, or updating dependencies, please refer to the uv [dependency documentation](https://docs.astral.sh/uv/concepts/projects/dependencies/)
+
+### Git dependencies (`ocp-network-split`)
+
+`ocp-network-split` is installed from `requirements.txt` as a **non-editable** git URL:
+
+```
+git+https://github.com/red-hat-storage/ocp-network-split.git#egg=ocp-network-split
+```
+
+uv rejects `-e git+...` (editable installs are for local paths only). pip accepts the non-editable form as well, so this line works for both. The local ocs-ci package stays editable via `-e .` on the next line.
+
+Do **not** add `src/ocp-network-split` (or similar) as a git submodule / gitlink unless you also commit a matching `.gitmodules` entry. An orphan mode-`160000` gitlink with no `.gitmodules` makes `actions/checkout` fail its post-checkout step (`git` exit 128) on every PR Checks run.
+
+To detect an orphan gitlink:
+
+```
+git ls-files -s src/ocp-network-split
+```
+
+A `160000` mode with no `.gitmodules` means remove it:
+
+```
+git rm src/ocp-network-split
+```
