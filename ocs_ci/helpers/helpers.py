@@ -3,6 +3,7 @@ Helper functions file for OCS QE
 """
 
 import base64
+import copy
 import random
 import datetime
 import hashlib
@@ -43,7 +44,7 @@ from ocs_ci.ocs.utils import (
     get_nb_db_psql_version_from_image,
     query_nb_db_psql_version,
 )
-from ocs_ci.ocs import constants, defaults, node, ocp, exceptions
+from ocs_ci.ocs import constants, node, ocp, exceptions
 from ocs_ci.ocs.exceptions import (
     CommandFailed,
     NoRunningCephToolBoxException,
@@ -1055,7 +1056,7 @@ def default_thick_storage_class():
 def create_storage_class(
     interface_type,
     interface_name,
-    secret_name,
+    secret_name=None,
     reclaim_policy=constants.RECLAIM_POLICY_DELETE,
     sc_name=None,
     provisioner=None,
@@ -1072,7 +1073,10 @@ def create_storage_class(
     data_pool_name=None,
 ):
     """
-    Create a storage class
+    Create a storage class by cloning the cluster's default StorageClass
+    (secrets, clusterID and other CSI parameters are inherited) and applying
+    the given overrides.
+
     ** This method should not be used anymore **
     ** This method is for internal testing only **
 
@@ -1080,7 +1084,8 @@ def create_storage_class(
         interface_type (str): The type of the interface
             (e.g. CephBlockPool, CephFileSystem)
         interface_name (str): The name of the interface
-        secret_name (str): The name of the secret
+        secret_name (str): Optional secret name. If not set, the default
+            StorageClass secrets are kept.
         sc_name (str): The name of storage class to create
         reclaim_policy (str): Type of reclaim policy. Defaults to 'Delete'
             (eg., 'Delete', 'Retain')
@@ -1102,20 +1107,41 @@ def create_storage_class(
     Returns:
         OCS: An OCS instance for the storage class
     """
+    if interface_type == constants.CEPHBLOCKPOOL:
+        interface = constants.RBD_INTERFACE
+    elif interface_type == constants.CEPHFILESYSTEM:
+        interface = constants.CEPHFS_INTERFACE
+    else:
+        raise ValueError(f"Unsupported interface_type: {interface_type}")
 
-    yamls = {
-        constants.CEPHBLOCKPOOL: constants.CSI_RBD_STORAGECLASS_YAML,
-        constants.CEPHFILESYSTEM: constants.CSI_CEPHFS_STORAGECLASS_YAML,
+    sc_data = copy.deepcopy(default_storage_class(interface_type).get())
+
+    # Do not inherit metadata (labels, annotations, ownerReferences, uid etc.)
+    # from the default StorageClass; only parameters and other spec fields.
+    sc_data["metadata"] = {
+        "name": (
+            sc_name
+            if sc_name
+            else create_unique_resource_name(f"test-{interface}", "storageclass")
+        ),
+        "namespace": config.ENV_DATA["cluster_namespace"],
     }
-    sc_data = dict()
-    sc_data = templating.load_yaml(yamls[interface_type])
+    if annotations:
+        sc_data["metadata"]["annotations"] = annotations
+
+    if provisioner:
+        sc_data["provisioner"] = provisioner
+
+    sc_data["parameters"]["pool"] = interface_name
+    if data_pool_name:
+        sc_data["parameters"]["dataPool"] = data_pool_name
+    else:
+        # Avoid inheriting an EC dataPool from the default StorageClass when
+        # creating a non-EC StorageClass.
+        sc_data["parameters"].pop("dataPool", None)
 
     if interface_type == constants.CEPHBLOCKPOOL:
         sc_data["parameters"]["encrypted"] = "false"
-        interface = constants.RBD_INTERFACE
-        sc_data["provisioner"] = (
-            provisioner if provisioner else defaults.RBD_PROVISIONER
-        )
         if rbd_thick_provision:
             sc_data["parameters"]["thickProvision"] = "true"
         if encrypted:
@@ -1126,47 +1152,28 @@ def create_storage_class(
             sc_data["parameters"]["encryptionKMSID"] = (
                 encryption_kms_id if encryption_kms_id else get_encryption_kmsid()[0]
             )
-
     elif interface_type == constants.CEPHFILESYSTEM:
-        interface = constants.CEPHFS_INTERFACE
-        sc_data["parameters"]["fsName"] = fs_name if fs_name else get_cephfs_name()
-        sc_data["provisioner"] = (
-            provisioner if provisioner else defaults.CEPHFS_PROVISIONER
-        )
-    sc_data["parameters"]["pool"] = interface_name
-    if data_pool_name:
-        sc_data["parameters"]["dataPool"] = data_pool_name
+        if fs_name:
+            sc_data["parameters"]["fsName"] = fs_name
 
-    sc_data["metadata"]["name"] = (
-        sc_name
-        if sc_name
-        else create_unique_resource_name(f"test-{interface}", "storageclass")
-    )
     if kernelMountOptions:
         sc_data["parameters"]["kernelMountOptions"] = kernelMountOptions
-    sc_data["metadata"]["namespace"] = config.ENV_DATA["cluster_namespace"]
-    for key in ["node-stage", "provisioner", "controller-expand"]:
-        sc_data["parameters"][f"csi.storage.k8s.io/{key}-secret-name"] = secret_name
-        sc_data["parameters"][f"csi.storage.k8s.io/{key}-secret-namespace"] = (
-            config.ENV_DATA["cluster_namespace"]
-        )
 
-    if annotations:
-        sc_data["metadata"]["annotations"] = annotations
+    if secret_name:
+        for key in ["node-stage", "provisioner", "controller-expand"]:
+            sc_data["parameters"][f"csi.storage.k8s.io/{key}-secret-name"] = secret_name
+            sc_data["parameters"][f"csi.storage.k8s.io/{key}-secret-namespace"] = (
+                config.ENV_DATA["cluster_namespace"]
+            )
 
     if mapOptions and mounter:
         sc_data["parameters"]["mapOptions"] = mapOptions
         sc_data["parameters"]["mounter"] = mounter
 
-    sc_data["parameters"]["clusterID"] = config.ENV_DATA["cluster_namespace"]
     sc_data["reclaimPolicy"] = reclaim_policy
     sc_data["volumeBindingMode"] = volume_binding_mode
     sc_data["allowVolumeExpansion"] = allow_volume_expansion
 
-    try:
-        del sc_data["parameters"]["userid"]
-    except KeyError:
-        pass
     return create_resource(**sc_data)
 
 
